@@ -1,53 +1,52 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
-"""Fail-closed Performance Non-Regression, ISA/ABI/Stack & Spec-Anchor Gate for Serval.
+"""Fail-closed Performance Non-Regression, ISA/ABI/Stack & Spec-Anchor Gate for Unified Serval.
 
 Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Release Gates):
   1. `--self-test`:
-       Runs 36 deterministic in-memory positive & negative self-tests proving seeded
-       instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 2,048 B),
-       .text/.rodata budget, 101-symbol SERVAL_1.0 ABI, strict `.gnu.version_d` section
-       matching, banned 0x11B / block-fountain / exception / RTTI symbols, hot-path heap
-       allocations, dead v2_stream kernel-dispatch slots, nullptr KernelTable bindings,
-       missing documented-engine callers, deleted CSV rows, duplicate/malformed CSV headers,
-       disallowed/unverified CSV row statuses, row-specific active/inactive zero parity,
-       7.4a verification-latency direction, pinned historical portability L99 exemptions,
-       normalized duplicate numeric losses, >5% CSV regressions, and <0.70x L99 loss cliffs
-       all FAIL CLOSED.
+       Runs deterministic in-memory positive & negative self-tests proving seeded
+       instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 1,824 B),
+       UEP stack-usage (>= 4,096 B), library stack-usage (> 12,288 B),
+       .text (<= 1.5 MB) / .rodata (<= 320 KB) budgets, exact 22-symbol SERVAL_1.0 ABI,
+       strict single-block `src/serval.map` & `.gnu.version_d` section matching,
+       banned 0x11B / block-fountain / legacy v1-v2-cheetah_rateless / exception / RTTI symbols,
+       hot-path heap allocations, dead or drifted 17-op v2_stream kernel-dispatch slots,
+       nullptr or drifted 9-slot KernelTable bindings, missing documented-engine callers
+       (R4, Cauchy overflow, M2-DEC, T32 renewal, Priority UEP + GF8->GF32 promotion),
+       deleted CSV rows, duplicate/malformed CSV headers, unverified CSV rows,
+       pinned historical portability L99 exemptions, normalized duplicate numeric/decimal keys,
+       >5% CSV regressions, and <0.70x L99 loss cliffs all FAIL CLOSED.
   2. `--check-source [repo_root]`:
-       Enforces AGENTS.md Repo Spec Anchor synchronization, 0 banned symbols / exceptions /
-       RTTI, 0 hot-path heap allocations in SIMD leaves & v2 streaming engines, 0 nullptr
-       slots across all 8 ISA 51-slot KernelTable initializers, 0 dead dispatch_* slots in
-       v2_stream_kernels_dispatch.hpp, and >= 1 non-test production caller in src/ for
-       every documented engine & fastpath.
+       Enforces AGENTS.md Repo Spec Anchor synchronization, 22-symbol SERVAL_1.0 manifest
+       equality across `include/serval/serval.h`, `cmake/c_api.cmake`, and `src/serval.map`,
+       0 banned legacy/fountain/0x11B/exception/RTTI symbols, 0 hot-path heap allocations,
+       exact 9 KernelTable slots across all 8 ISA TUs with 0 nullptr bindings, exact 17
+       live dispatch_* slots in v2_stream_kernels_dispatch.hpp, and >= 1 production caller
+       in src/ for every documented engine & fastpath.
   3. `--check-build <build_dir>` (and optional `--baseline-build <base_dir>`):
        - Invokes `tests/audit_isa.py --build-dir <build_dir> --hooks-off --require-shared --check-linked-elfs`
-         and verifies `101/101` `SERVAL_1.0` exports.
-       - Enforces `-fstack-usage <= 2,048 B` across `*m2_dec*.su` and `< 4,096 B` across `*uep_stream*.su`.
-       - Enforces `.text` and `.rodata` section budgets on `libserval.so` (and 0-byte EP growth
-         vs `--baseline-build` when `SERVAL_ENABLE_EXPERIMENTAL_V2=OFF`).
-       - Enforces user-space instruction parity on EP v1 & v2 (`R4`, `M2-DEC`, `T32`):
-         * Static ELF `objdump -d` disassembled instruction-count parity across EP v1/v2 TUs
-           vs `--baseline-build` (`<= --max-insn-drift-pct`), AND
-         * Dynamic `perf stat -e instructions:u -x,` parity when Linux PMU access is open
-           (`perf_event_paranoid <= 2`, or required via `--require-pmu`).
-       - Runs paired interleaved ABBA throughput comparison on `bench_serval_v2` (`r4`, `m2`, `t32`)
-         when `--baseline-build` and `--run-ab` are supplied (`<= --ab-max-regression-pct`, 95% CI).
+         and verifies `22/22` `SERVAL_1.0` exports and complete `libserval.a`.
+       - Verifies compiled object relocation/symbol reachability from `serval_c.cpp.o` to all
+         unified backends (`R4` + Cauchy overflow, `M2-DEC`, `T32`, `UEP`).
+       - Enforces `-fstack-usage <= 1,824 B` across `*m2_dec*.su`, `< 4,096 B` across `*uep_stream*.su`,
+         and `<= 12,288 B` across all compiled library `.su` files.
+       - Enforces `.text <= 1,500,000 B` and `.rodata <= 320,000 B` on `libserval.so`.
+       - Enforces static SIMD-leaf instruction parity, dynamic PMU `instructions:u` parity,
+         and paired interleaved ABBA throughput non-regression vs `--baseline-build`.
   4. `--results-dir <dir>` / `--baseline-dir <base> --candidate-dir <cand>`:
-       Validates canonical `results/*.csv` schemas (unique headers, exact complete registered
-       columns, exact per-row width), per-schema allowed active (`verified == 1`) vs historical
-       inactive (`verified == 0`) statuses, row-specific active (`> 0`) vs inactive (`== 0.0`)
-       metric parity, multi-loss `L99` non-collapse (`L99 >= 0.70 * L_ref` across all usable
-       `L5`/`L10`/`L50` reference points, with single-point exemptions restricted strictly to
-       the 16 pinned historical portability rows), ratchet-only row preservation (`0` deleted
-       or de-verified rows), and finite `[0.0, 5.0]%` noise band vs baseline CSVs.
+       Validates all 3 mandatory `0x11D` benchmark CSVs (`serval_v2_benchmarks.csv`,
+       `r4_stage3_multi_isa_sr_ab.csv`, and `r4_stage1_sfu_multistream.csv`) with per-engine
+       matrix coverage, active L99/L10 tail-cliff checks, and zero loosened performance floors.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import importlib.util
+import io
 import math
 import os
 import re
@@ -56,29 +55,26 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 FROZEN_MAX_NOISE_PCT = 5.0
 FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
-M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 2049  # Tightened R4-K08 bound: <= 2048 B (<= 2 KiB)
-UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE = 4096  # Strictly < 4096 B (< 4 KiB) on uep_stream.cpp
-EXPECTED_ABI_EXPORTS = 101
-DEFAULT_TEXT_MAX_BYTES = 4_600_000
+M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 1825       # Tightened unified M2-DEC bound: <= 1,824 B
+UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE = 4096   # Strictly < 4,096 B on uep_stream.cpp
+ALL_TU_MAX_STACK_BYTES_EXCLUSIVE = 12289      # <= 12,288 B across all library TUs
+EXPECTED_ABI_EXPORTS = 22
+EXPECTED_KERNEL_TABLE_SLOTS = 9
+EXPECTED_STREAM_DISPATCH_OPS = 17
+DEFAULT_TEXT_MAX_BYTES = 1_500_000            # Unified reachable x86/ARM64 .text <= 1.5 MB
 DEFAULT_RODATA_MAX_BYTES = 320_000
 DEFAULT_MAX_INSN_DRIFT_PCT = 0.5
+FROZEN_MAX_INSN_DRIFT_CEILING_PCT = 2.0
 DEFAULT_AB_MAX_REGRESSION_PCT = 2.0
+FROZEN_MAX_AB_REGRESSION_CEILING_PCT = 5.0
+FROZEN_MAX_SECTION_GROWTH_BYTES = 0
 
-# Complete per-schema metric registries across ALL 15 canonical results/*.csv files (incl. serval_montecarlo.csv):
-#   - CANONICAL_CSV_SPECS defines (fname, key_cols, req_cols, tput_cols) [higher-is-better]
-#   - CANONICAL_CSV_LATENCY_COLS defines lower-is-better latency/cycle/workspace/RAM columns
-#   - _expected_zero_metric_columns(fname, row, row_idx) defines the exact row-specific inactive/submode-off
-#     metric cells that MUST equal +0.0 (while requiring > 0.0 on every other populated metric cell and ALWAYS
-#     rejecting -0.0, < 0, NaN, Inf, and any 0 -> nonzero or nonzero -> 0 drift across throughput and latency).
-#   - CANONICAL_CSV_META_COLS enumerates non-metric metadata/count columns so load_csv_rows mechanically verifies
-#     100% exact schema equality (key_cols | meta_cols | tput_cols | lat_cols == CSV header) on every canonical CSV!
 CANONICAL_CSV_LATENCY_COLS: Dict[str, Tuple[str, ...]] = {
     "serval_v2_benchmarks.csv": (
         "enc_p50_us",
@@ -97,160 +93,65 @@ CANONICAL_CSV_LATENCY_COLS: Dict[str, Tuple[str, ...]] = {
         "logical_ram_bytes",
         "ram_ratio",
     ),
-    "serval_stream_m2_progressive.csv": (
-        "reset_p50_us",
-        "add_src_p50_us",
-        "add_src_p99_us",
-        "add_src_p999_us",
-        "emit_rep_p50_us",
-        "emit_rep_p99_us",
-        "emit_rep_p999_us",
-        "staggered_first_rec_p50_us",
-        "staggered_first_rec_p99_us",
-        "e1_first_rec_p50_us",
-        "e1_first_rec_p99_us",
-    ),
-    "serval_stream_m2_bursts.csv": (
-        "burst_rec_p50_us",
-        "burst_rec_p99_us",
-    ),
-    "serval_mode2_vs_cauchy.csv": (
-        "repair_emit_p50_us",
-        "repair_emit_p99_us",
-        "burst_rec_p50_us",
-        "burst_rec_p99_us",
-        "cauchy_rep_p50_us",
-        "cauchy_rep_p99_us",
-    ),
-    "serval_stream_m1_recovery.csv": (
-        "dec_p50_us",
-        "dec_p99_us",
-    ),
-    "serval_stream_m1_repair_gen.csv": (
-        "seq_single_us_per_sym",
-        "seq_batch_us_per_sym",
-        "rand_single_us_per_sym",
-    ),
-    "serval_stream_m1_setup.csv": (
-        "reset_p50_us",
-        "bulk_p50_us",
-        "bulk_p99_us",
-        "prog_add_p50_us",
-        "prog_add_p99_us",
-        "prog_add_p999_us",
-        "prog_post_last_p50_us",
-        "prog_post_last_p99_us",
-        "prog_total_p50_us",
-    ),
-    "serval_ttfr.csv": (
-        "stream_post_last_p50_us",
-        "stream_post_last_p99_us",
-        "stream_total_p50_us",
-        "bulk_ttfr_p50_us",
-        "bulk_ttfr_p99_us",
-    ),
-    "serval_diode.csv": (
-        "setup_us",
-        "rebase_us",
+    "r4_stage3_multi_isa_sr_ab.csv": (
+        "enc_ws_bytes",
+        "dec_ws_bytes",
         "p50_us",
+        "p95_us",
         "p99_us",
-        "batch_p50_us",
-        "batch_p95_us",
-        "batch_p99_us",
-        "batch_p999_us",
-        "batch_max_us",
-        "cold_first_batch_us",
+        "p999_us",
     ),
-    "serval_horizon.csv": (
-        "decode_us_p50",
-        "decode_us_p99",
-    ),
-    "serval_mode1_scaling.csv": (
-        "setup_us_p50",
-        "encode_us_p50",
-        "encode_us_p99",
-        "decode_us_p50",
-        "decode_us_p99",
-    ),
-    "next_wave_highlights.csv": (
-        "median_us",
-        "p10_us",
-        "p90_us",
-        "virtual_bytes",
-        "resident_bytes",
-    ),
-    "serval_montecarlo.csv": (
-        "wall_ms",
+    "r4_stage1_sfu_multistream.csv": (
+        "enc_ws_bytes",
+        "dec_ws_bytes",
+        "p50_us",
+        "p95_us",
+        "p99_us",
+        "p999_us",
     ),
 }
 
-# wave_d_r2_highlights.csv metric directions per feature:
-#   - feature "7.4a" stores `verify_p50_us` in `primary_metric` (lower-is-better latency; R44-P0-1)
-#   - features {"7.5a", "F3-Alt"} store throughput (GB/s) in `secondary_metric` (higher-is-better)
-#   - all other features store higher-is-better throughput/speedup in `primary_metric` and
-#     lower-is-better latency/overhead% in `secondary_metric`.
-WAVE_D_KNOWN_FEATURES: FrozenSet[str] = frozenset({
-    "F3-Alt",
-    "F2-A",
-    "F1-A1/A2/C",
-    "7.4a",
-    "7.5a",
-    "4B.1/4B.2/4B.4",
-    "R2-2A-Enc-Surgical",
-})
-WAVE_D_PRIMARY_LAT_FEATURES: FrozenSet[str] = frozenset({"7.4a"})
-WAVE_D_SECONDARY_TPUT_FEATURES: FrozenSet[str] = frozenset({"7.5a", "F3-Alt"})
-
-# Per-schema allowed `(active_statuses, inactive_statuses)` (R44-P1-2).
-# Schemas without a `status` column map to `(frozenset({""}), frozenset())`.
 CANONICAL_CSV_ALLOWED_STATUSES: Dict[str, Tuple[FrozenSet[str], FrozenSet[str]]] = {
     "serval_v2_benchmarks.csv": (frozenset({""}), frozenset()),
-    "serval_stream_m2_progressive.csv": (frozenset({""}), frozenset()),
-    "serval_stream_m2_bursts.csv": (frozenset({"ok"}), frozenset()),
-    "serval_mode2_vs_cauchy.csv": (frozenset({"ok"}), frozenset({"infeasible_window"})),
-    "serval_stream_m1_recovery.csv": (frozenset({""}), frozenset()),
-    "serval_stream_m1_repair_gen.csv": (frozenset({""}), frozenset()),
-    "serval_stream_m1_setup.csv": (frozenset({""}), frozenset()),
-    "serval_ttfr.csv": (frozenset({""}), frozenset()),
-    "serval_diode.csv": (frozenset({"ok"}), frozenset()),
-    "serval_horizon.csv": (frozenset({""}), frozenset()),
-    "serval_mode1_scaling.csv": (frozenset({"ok"}), frozenset({"skipped_slow"})),
-    "serval_scalar_portability.csv": (frozenset({""}), frozenset()),
-    "next_wave_highlights.csv": (frozenset({"ok"}), frozenset({"unsupported_W"})),
-    "wave_d_r2_highlights.csv": (frozenset({""}), frozenset()),
-    "serval_montecarlo.csv": (frozenset({""}), frozenset()),
+    "r4_stage3_multi_isa_sr_ab.csv": (frozenset({""}), frozenset()),
+    "r4_stage1_sfu_multistream.csv": (frozenset({""}), frozenset()),
 }
 
-# Integer-valued key columns normalized before duplicate-key and loss-curve checks (R44-P2-3).
 CANONICAL_CSV_INT_KEY_COLS: Dict[str, FrozenSet[str]] = {
-    "serval_v2_benchmarks.csv": frozenset({"K", "W", "S", "loss", "reorder", "cadence", "burst"}),
-    "serval_stream_m2_progressive.csv": frozenset({"W", "S"}),
-    "serval_stream_m2_bursts.csv": frozenset({"W", "S", "burst_e"}),
-    "serval_mode2_vs_cauchy.csv": frozenset({"threads", "W", "S", "loss_param"}),
-    "serval_stream_m1_recovery.csv": frozenset({"K", "S", "e0", "max_coord"}),
-    "serval_stream_m1_repair_gen.csv": frozenset({"K", "S"}),
-    "serval_stream_m1_setup.csv": frozenset({"threads", "K", "S"}),
-    "serval_ttfr.csv": frozenset({"K", "S"}),
-    "serval_diode.csv": frozenset({"threads", "K", "S", "start_coord", "batch_or_e0"}),
-    "serval_horizon.csv": frozenset({"K", "S", "e0", "max_packet_id"}),
-    "serval_mode1_scaling.csv": frozenset({"threads", "K", "S", "horizon_start_id"}),
-    "serval_scalar_portability.csv": frozenset({"threads", "K_or_W", "S"}),
-    "next_wave_highlights.csv": frozenset({"threads", "K_or_W", "S"}),
-    "wave_d_r2_highlights.csv": frozenset(),
-    "serval_montecarlo.csv": frozenset({"K", "S", "threads"}),
+    "serval_v2_benchmarks.csv": frozenset({"K", "W", "S", "loss", "reorder", "cadence", "burst", "threads"}),
+    "r4_stage3_multi_isa_sr_ab.csv": frozenset({"threads", "streams_per_thread", "total_concurrent_streams"}),
+    "r4_stage1_sfu_multistream.csv": frozenset({"threads", "streams_per_thread", "total_concurrent_streams"}),
 }
 
-# Decimal-valued percentage key columns canonicalized via exact finite Decimal parsing (PUB-P2-5).
 CANONICAL_CSV_DECIMAL_KEY_COLS: Dict[str, FrozenSet[str]] = {
-    "serval_stream_m2_progressive.csv": frozenset({"repair_rate_pct"}),
-    "serval_stream_m2_bursts.csv": frozenset({"repair_rate_pct"}),
-    "serval_mode2_vs_cauchy.csv": frozenset({"repair_rate_pct"}),
-    "serval_horizon.csv": frozenset({"loss_pct"}),
-    "serval_mode1_scaling.csv": frozenset({"loss_pct"}),
-    "serval_montecarlo.csv": frozenset({"loss_pct"}),
+    "serval_v2_benchmarks.csv": frozenset(),
+    "r4_stage3_multi_isa_sr_ab.csv": frozenset(),
+    "r4_stage1_sfu_multistream.csv": frozenset(),
 }
 
-# Per-suite required non-empty columns in serval_v2_benchmarks.csv (PUB-P2-5).
+# Explicit Archive-to-Unified (SERVAL_1.0) Row Mapping (Design §17.2 / P0-01):
+#   - 100% of active unified suites & engines are mandatory & fail-closed.
+#   - Only documented retired historical suites / tournament SR engines may be omitted
+#     in refreshed unified CSVs (never active m2, r4, t32, or active UEP rows!).
+ACTIVE_UNIFIED_V2_SUITES: FrozenSet[str] = frozenset({"m2", "r4", "t32"})
+RETIRED_ARCHIVE_V2_SUITES: FrozenSet[str] = frozenset({
+    "b32_heavy", "cauchy32", "cauchy_small", "p32", "pc", "t64",
+})
+ACTIVE_UNIFIED_UEP_ENGINES: FrozenSet[str] = frozenset({
+    "V2_STREAM_R4",
+    "V2_STREAM_R4_FullSlot1204",
+    "V2_UEP_GF16_M3",
+    "V2_UEP_GF8_M1_Schur",
+    "V2_UEP_GF8_M1_Schur_FullScope",
+})
+RETIRED_ARCHIVE_UEP_ENGINES: FrozenSet[str] = frozenset({
+    "V2_UEP_GF32_M4",
+    "V2_UEP_GF8_JeffReid_SR4",
+    "V2_UEP_GF8_JeffReid_SR4_HFirst",
+    "V2_UEP_GF8_JeffReid_SR6",
+    "V2_UEP_GF8_JeffReid_SR6_MatchedK24",
+})
+
 _V2_BLOCK_REQ_COLS: FrozenSet[str] = frozenset({
     "suite", "isa", "K", "S", "loss",
     "enc_gbs", "dec_gbs", "enc_p50_us", "dec_p50_us", "dec_p99_us",
@@ -280,14 +181,11 @@ V2_SUITE_REQUIRED_COLS: Dict[str, FrozenSet[str]] = {
     }),
 }
 
-# Strict allowlist of bounded GCC/Clang `-fstack-usage` qualifiers (PUB-P1-3).
-# Standalone `dynamic` is unbounded per GCC documentation and MUST fail closed.
 ALLOWED_BOUNDED_SU_QUALIFIERS: FrozenSet[str] = frozenset({
     "static",
     "dynamic,bounded",
 })
 
-# Two-sided 95% Student's t critical values t_{0.975, df} for df = 1..30 (PUB-P2-13).
 STUDENT_T_975: Dict[int, float] = {
     1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
     6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
@@ -297,9 +195,6 @@ STUDENT_T_975: Dict[int, float] = {
     26: 2.0555, 27: 2.0518, 28: 2.0484, 29: 2.0452, 30: 2.0423,
 }
 
-# Exact 16 historical non-primary portability single-point L99 spot-check groups in serval_v2_benchmarks.csv
-# (`(suite, isa, K, W, S, reorder, cadence, burst)`). Every other L99 group MUST provide >= 1 usable
-# reference loss in {5, 10, 50} covering the exact same throughput metric(s) (R44-P2-2).
 HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS: FrozenSet[Tuple[str, ...]] = frozenset({
     ("p32", "avx2", "4096", "", "1408", "", "", ""),
     ("p32", "avx2_gfni", "4096", "", "1408", "", "", ""),
@@ -319,140 +214,49 @@ HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS: FrozenSet[Tuple[str, ...]] = frozenset
     ("pc", "ssse3", "4096", "", "1408", "", "", ""),
 })
 
-# Workload-defining invariant columns that MUST match exactly between baseline and candidate (PUB-P1-4).
 CANONICAL_CSV_WORKLOAD_COLS: Dict[str, Tuple[str, ...]] = {
     "serval_v2_benchmarks.csv": (),
-    "serval_stream_m2_progressive.csv": ("staggered_e",),
-    "serval_stream_m2_bursts.csv": (),
-    "serval_mode2_vs_cauchy.csv": (
-        "num_source_pkts",
-        "num_repair_pkts",
-        "recovered_pkts",
-        "per_worker_source_pkts",
-        "per_worker_repair_pkts",
-        "per_worker_recovered_pkts",
-    ),
-    "serval_stream_m1_recovery.csv": ("tier", "regime"),
-    "serval_stream_m1_repair_gen.csv": ("start_coord", "tier", "batch_count", "fresh_count"),
-    "serval_stream_m1_setup.csv": ("file_bytes",),
-    "serval_ttfr.csv": (),
-    "serval_diode.csv": ("tier", "regime", "timed_batches", "epoch_rebase_batches"),
-    "serval_horizon.csv": ("tier", "regime"),
-    "serval_mode1_scaling.csv": ("tier", "regime", "samples"),
-    "serval_scalar_portability.csv": (),
-    "next_wave_highlights.csv": (),
-    "wave_d_r2_highlights.csv": (),
-    "serval_montecarlo.csv": ("trials", "fail_at_K", "verified_trials"),
+    "r4_stage3_multi_isa_sr_ab.csv": ("verified_pkts",),
+    "r4_stage1_sfu_multistream.csv": ("verified_pkts",),
 }
 
 CANONICAL_CSV_META_COLS: Dict[str, Tuple[str, ...]] = {
     "serval_v2_benchmarks.csv": ("verified",),
-    "serval_stream_m2_progressive.csv": ("verified",),
-    "serval_stream_m2_bursts.csv": ("status", "verified", "notes"),
-    "serval_mode2_vs_cauchy.csv": ("status", "verified", "notes"),
-    "serval_stream_m1_recovery.csv": ("verified",),
-    "serval_stream_m1_repair_gen.csv": ("verified",),
-    "serval_stream_m1_setup.csv": ("verified",),
-    "serval_ttfr.csv": ("verified",),
-    "serval_diode.csv": ("status", "verified", "notes"),
-    "serval_horizon.csv": ("verified",),
-    "serval_mode1_scaling.csv": ("horizon_start_id", "status", "verified", "notes"),
-    "serval_scalar_portability.csv": ("verified",),
-    "next_wave_highlights.csv": ("status", "verified", "notes"),
-    "wave_d_r2_highlights.csv": ("secondary_metric", "verified", "details_json"),
-    "serval_montecarlo.csv": (),
+    "r4_stage3_multi_isa_sr_ab.csv": ("ci95_offered_GBps", "git_sha", "bin_sha256"),
+    "r4_stage1_sfu_multistream.csv": ("ci95_offered_GBps", "git_sha", "bin_sha256"),
 }
+
+CANONICAL_CSV_OPTIONAL_KEY_COLS: Dict[str, Tuple[str, ...]] = {
+    "serval_v2_benchmarks.csv": ("threads", "cache_regime"),
+}
+
+ALLOWED_CACHE_REGIMES: FrozenSet[str] = frozenset({
+    "L1_L2_warm",
+    "LLC_warm_8x",
+    "Cold_SFU_32x",
+})
 
 CANONICAL_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
     (
         "serval_v2_benchmarks.csv",
-        ("suite", "isa", "K", "W", "S", "loss", "reorder", "cadence", "burst"),
+        ("suite", "isa", "K", "W", "S", "loss", "reorder", "cadence", "burst", "threads", "cache_regime"),
         ("suite", "isa", "S", "verified"),
         ("enc_gbs", "dec_gbs"),
     ),
+)
+
+UEP_MANDATORY_CSV_SPECS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
     (
-        "serval_stream_m2_progressive.csv",
-        ("isa", "W", "S", "repair_rate_pct", "output_copy_mode"),
-        ("isa", "W", "S", "repair_rate_pct", "add_src_gbps", "emit_rep_mpps", "emit_rep_gbps", "uniform_dec_gbps", "verified"),
-        ("add_src_gbps", "emit_rep_mpps", "emit_rep_gbps", "uniform_dec_gbps", "staggered_dec_gbps"),
+        "r4_stage3_multi_isa_sr_ab.csv",
+        ("engine", "operation", "cache_regime", "threads", "streams_per_thread", "total_concurrent_streams", "isa"),
+        ("engine", "operation", "cache_regime", "threads", "offered_media_GBps", "wire_GBps", "p50_us", "p99_us", "isa"),
+        ("offered_media_GBps", "mean_offered_GBps", "recovered_media_GBps", "wire_GBps"),
     ),
     (
-        "serval_stream_m2_bursts.csv",
-        ("isa", "W", "S", "repair_rate_pct", "burst_e", "output_copy_mode"),
-        ("isa", "W", "S", "repair_rate_pct", "burst_e", "status", "decode_gbps", "verified"),
-        ("decode_gbps",),
-    ),
-    (
-        "serval_mode2_vs_cauchy.csv",
-        ("isa", "threads", "W", "S", "repair_rate_pct", "loss_pattern", "loss_param", "placement", "output_copy_mode"),
-        ("isa", "threads", "W", "S", "encode_mpps", "encode_gbps", "decode_gbps", "verified"),
-        ("encode_mpps", "encode_gbps", "decode_gbps", "cauchy_enc_gbps", "enc_speedup_vs_cauchy", "rep_p99_speedup_vs_cauchy"),
-    ),
-    (
-        "serval_stream_m1_recovery.csv",
-        ("isa", "K", "S", "pattern", "e0", "max_coord"),
-        ("isa", "K", "S", "pattern", "dec_gbps", "verified"),
-        ("dec_gbps",),
-    ),
-    (
-        "serval_stream_m1_repair_gen.csv",
-        ("isa", "K", "S", "tier_label"),
-        ("isa", "K", "S", "tier_label", "seq_single_gbps", "seq_batch_gbps", "verified"),
-        ("seq_single_mpps", "seq_single_gbps", "seq_batch_mpps", "seq_batch_gbps", "rand_single_mpps", "rand_single_gbps"),
-    ),
-    (
-        "serval_stream_m1_setup.csv",
-        ("isa", "threads", "K", "S"),
-        ("isa", "threads", "K", "S", "bulk_gbps", "prog_total_gbps", "verified"),
-        ("bulk_gbps", "prog_total_gbps"),
-    ),
-    (
-        "serval_ttfr.csv",
-        ("isa", "K", "S"),
-        ("isa", "K", "S", "speedup", "verified"),
-        ("speedup",),
-    ),
-    (
-        "serval_diode.csv",
-        ("isa", "role", "threads", "scale_mode", "K", "S", "scenario", "start_coord", "batch_or_e0", "placement"),
-        ("isa", "role", "threads", "K", "S", "steady_gbps", "sustained_gbps", "epoch_payload_gbps", "verified"),
-        ("steady_gbps", "sustained_gbps", "epoch_payload_gbps"),
-    ),
-    (
-        "serval_horizon.csv",
-        ("isa", "kind", "K", "S", "loss_pct", "e0", "max_packet_id"),
-        ("isa", "kind", "K", "S", "decode_gbps", "verified"),
-        ("decode_gbps",),
-    ),
-    (
-        "serval_mode1_scaling.csv",
-        ("isa", "threads", "scale_mode", "K", "S", "loss_pct", "horizon_start_id"),
-        ("isa", "threads", "K", "S", "loss_pct", "encode_gbps", "decode_gbps", "verified"),
-        ("encode_gbps", "decode_gbps"),
-    ),
-    (
-        "serval_scalar_portability.csv",
-        ("suite", "isa", "threads", "K_or_W", "S", "param"),
-        ("suite", "isa", "K_or_W", "S", "encode_gbps", "decode_gbps", "verified"),
-        ("encode_gbps", "decode_gbps"),
-    ),
-    (
-        "next_wave_highlights.csv",
-        ("feature", "subpath", "codec", "isa", "threads", "placement", "K_or_W", "S", "param", "op"),
-        ("feature", "subpath", "codec", "isa", "K_or_W", "S", "param", "op", "verified"),
-        ("encode_gbps", "decode_gbps", "throughput_metric"),
-    ),
-    (
-        "wave_d_r2_highlights.csv",
-        ("feature", "label"),
-        ("feature", "label", "primary_metric", "secondary_metric", "verified"),
-        ("primary_metric",),
-    ),
-    (
-        "serval_montecarlo.csv",
-        ("isa", "K", "S", "loss_pct", "threads"),
-        ("isa", "K", "S", "loss_pct", "trials", "fail_at_K", "verified_trials", "wall_ms", "threads"),
-        (),
+        "r4_stage1_sfu_multistream.csv",
+        ("engine", "operation", "cache_regime", "threads", "streams_per_thread", "total_concurrent_streams", "isa"),
+        ("engine", "operation", "cache_regime", "threads", "offered_media_GBps", "wire_GBps", "p50_us", "p99_us", "isa"),
+        ("offered_media_GBps", "mean_offered_GBps", "recovered_media_GBps", "wire_GBps"),
     ),
 )
 
@@ -461,6 +265,10 @@ BANNED_FOUNTAIN_RE = re.compile(
     r"\b(?:mode1_fountain|fountain_block_encode|fountain_block_decode|lt_luby_degree_sample)\b"
 )
 BANNED_EXC_RTTI_RE = re.compile(r"\b(?:throw|try|catch|dynamic_cast|typeid)\b")
+BANNED_LEGACY_API_RE = re.compile(
+    r"\b(?:cheetah_rateless|serval_stream_v2_|serval_stream_encoder|serval_stream_decoder|"
+    r"SERVAL_C_API|serval_v2_options_t|t64_encoder_|t64_decoder_)\b"
+)
 
 HOT_ALLOC_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
@@ -475,19 +283,48 @@ HOT_ALLOC_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("std::make_unique / make_shared", re.compile(r"\bstd::make_(?:unique|shared)\b")),
 )
 
-EP_OBJECT_SUFFIXES: Tuple[str, ...] = (
-    "src/internal/stream/stream_encoder.cpp.o",
-    "src/internal/stream/stream_decoder.cpp.o",
-    "src/internal/kernels/kernels_avx512_gfni.cpp.o",
+ACTIVE_ENGINE_OBJECT_SUFFIXES: Tuple[str, ...] = (
     "src/internal/v2_stream/r4_stream.cpp.o",
     "src/internal/v2_stream/m2_dec.cpp.o",
     "src/internal/v2_stream/t32_stream.cpp.o",
+    "src/internal/v2_stream/uep_stream.cpp.o",
+)
+
+X86_SIMD_LEAF_OBJECT_SUFFIXES: Tuple[str, ...] = (
+    "src/internal/kernels/kernels_avx512_gfni.cpp.o",
+    "src/internal/kernels/kernels_avx2_gfni.cpp.o",
+    "src/internal/v2_stream/v2_stream_avx512.cpp.o",
+    "src/internal/v2_stream/v2_stream_avx2.cpp.o",
     "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp.o",
+    "src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp.o",
+    "src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp.o",
+    "src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp.o",
+)
+
+ARM64_SIMD_LEAF_OBJECT_SUFFIXES: Tuple[str, ...] = (
+    "src/internal/kernels/kernels_neon.cpp.o",
+    "src/internal/v2_stream/v2_stream_neon.cpp.o",
+)
+
+ARM64_OPTIONAL_SHA3_LEAF_OBJECT_SUFFIXES: Tuple[str, ...] = (
+    "src/internal/kernels/kernels_neon_sha3.cpp.o",
+    "src/internal/v2_stream/v2_stream_neon_sha3.cpp.o",
 )
 
 
 class GateFailure(RuntimeError):
     """Raised when any fail-closed verification check fails."""
+
+
+def _default_cpuset_safe_cpu() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = sorted(os.sched_getaffinity(0))
+            if aff:
+                return 2 if 2 in aff else aff[0]
+        except OSError:
+            pass
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -538,9 +375,8 @@ def strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-
 def strip_comments_only(src: str) -> str:
-    """Strip C/C++ comments while preserving string/char literals and line numbers (R2-P2-2)."""
+    """Strip C/C++ comments while preserving string/char literals and line numbers."""
     out: List[str] = []
     i = 0
     n = len(src)
@@ -581,6 +417,7 @@ def strip_comments_only(src: str) -> str:
             i += 1
     return "".join(out)
 
+
 def strip_if0_blocks(code: str) -> str:
     """Blank out `#if 0 ... #endif` blocks while keeping line numbers intact."""
     lines = code.splitlines(keepends=True)
@@ -597,7 +434,6 @@ def strip_if0_blocks(code: str) -> str:
             if if0_depth is None and m_if.group(1) == "if" and m_if.group(2).strip() == "0":
                 if0_depth = depth
         elif if0_depth is not None and depth == if0_depth and elif_else_re.match(line):
-            # Conservative: `#if 0 ... #else` or `#elif <non-zero>` restores active code (PUB-P2-11)
             m_elif = re.match(r"^\s*#\s*elif\b(.*)$", line)
             if re.match(r"^\s*#\s*else\b", line) or (m_elif and m_elif.group(1).strip() != "0"):
                 if0_depth = None
@@ -622,13 +458,25 @@ def clean_cpp_source(raw: str) -> str:
     return strip_if0_blocks(strip_comments_and_strings(raw))
 
 
+def _load_audit_isa_module(repo_root: Path):
+    audit_py = repo_root / "tests" / "audit_isa.py"
+    if not audit_py.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("audit_isa_mod", audit_py)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 # ---------------------------------------------------------------------------
 # 2. Source Spec-Anchor Audit (`--check-source`)
 # ---------------------------------------------------------------------------
 
 
 def check_source_tree(repo_root: Path) -> List[str]:
-    """Verify AGENTS.md Spec Anchor, banned symbols, zero hot allocs, and kernel callers."""
+    """Verify AGENTS.md Spec Anchor, 22-symbol manifest, banned symbols, zero hot allocs, and callers."""
     notes: List[str] = []
     agents_md = repo_root / "AGENTS.md"
     if not agents_md.is_file():
@@ -662,8 +510,12 @@ def check_source_tree(repo_root: Path) -> List[str]:
     for label_cl, pat_cl in (
         ("0x11D", r"\b0x11D\b"),
         ("ARMv8.0-A", r"\bARMv8\.0-A\b"),
+        ("R4", r"\bR4\b"),
+        ("M2-DEC", r"\bM2-DEC\b"),
+        ("T32", r"\bT32\b"),
         ("UEP", r"\bUEP\b"),
-        ("101-symbol SERVAL_1.0 C99 ABI", r"\bexact\s+`?101`?-symbol\s+`?SERVAL_1\.0`?\s+C99\s+ABI\b"),
+        ("Cauchy", r"\bCauchy\b"),
+        ("22-symbol SERVAL_1.0 C99 ABI", r"\bexact\s+`?22`?-symbol\s+`?SERVAL_1\.0`?\s+C99\s+ABI\b"),
         ("SERVAL_1.0", r"\bSERVAL_1\.0\b"),
         ("audit_isa.py command", r"audit_isa\.py --hooks-off --require-shared --check-linked-elfs"),
         ("block-fountain", r"\bblock-fountain\b"),
@@ -681,6 +533,29 @@ def check_source_tree(repo_root: Path) -> List[str]:
     src_dir = repo_root / "src"
     if not inc_dir.is_dir() or not src_dir.is_dir():
         raise GateFailure(f"Missing include/ or src/ under {repo_root}")
+
+    for legacy_path in (
+        inc_dir / "serval" / "serval_c.h",
+        inc_dir / "cheetah_rateless.hpp",
+        inc_dir / "cheetah_rateless",
+    ):
+        if legacy_path.exists():
+            raise GateFailure(f"Forbidden legacy header path present: {legacy_path}")
+
+    # Verify 22-symbol SERVAL_1.0 manifest parity across serval.h, cmake/c_api.cmake, and src/serval.map
+    audit_mod = _load_audit_isa_module(repo_root)
+    if audit_mod is not None and (repo_root / "cmake" / "c_api.cmake").is_file():
+        try:
+            h_syms = audit_mod.parse_header_c_exports(inc_dir / "serval" / "serval.h")
+            c_syms = audit_mod.parse_cmake_c_manifest(repo_root / "cmake" / "c_api.cmake")
+            m_syms = audit_mod.parse_version_script_manifest(src_dir / "serval.map")
+        except RuntimeError as exc:
+            raise GateFailure(f"SERVAL_1.0 22-symbol manifest check failed: {exc}") from exc
+        if not (len(h_syms) == EXPECTED_ABI_EXPORTS and h_syms == c_syms == m_syms):
+            raise GateFailure(
+                f"SERVAL_1.0 manifest mismatch across serval.h ({len(h_syms)}), "
+                f"c_api.cmake ({len(c_syms)}), and serval.map ({len(m_syms)})"
+            )
 
     cpp_files = sorted(
         p for p in list(inc_dir.rglob("*")) + list(src_dir.rglob("*"))
@@ -705,17 +580,22 @@ def check_source_tree(repo_root: Path) -> List[str]:
         if m_exc:
             raise GateFailure(f"Banned exception/RTTI token {m_exc.group(0)!r} in {rel}")
 
-        # 3. Zero 0x11B polynomial literals in v2 sources/headers or serval_c.h
-        if rel.startswith("src/internal/v2_") or rel in ("src/serval_v2_c.cpp", "include/serval/serval_c.h"):
-            m_11b = BANNED_V2_0X11B_RE.search(code)
-            if m_11b:
-                raise GateFailure(f"Banned 0x11B polynomial literal {m_11b.group(0)!r} in {rel}")
+        # 3. Zero 0x11B polynomial literals anywhere in include/ or src/
+        m_11b = BANNED_V2_0X11B_RE.search(code)
+        if m_11b:
+            raise GateFailure(f"Banned 0x11B polynomial literal {m_11b.group(0)!r} in {rel}")
 
-        # 4. Zero hot-path heap allocations in SIMD leaves and v2 streaming engines
+        # 4. Zero legacy v1 / cheetah_rateless / T64 API or type identifiers in include/ or src/
+        m_leg = BANNED_LEGACY_API_RE.search(code)
+        if m_leg:
+            raise GateFailure(f"Banned legacy symbol {m_leg.group(0)!r} in {rel}")
+
+        # 5. Zero hot-path heap allocations in SIMD leaves, streaming engines, and C ABI entrypoints
         is_hot_leaf = (
             rel.startswith("src/internal/kernels/kernels_")
-            or rel.startswith("src/internal/core/fwht_")
             or rel.startswith("src/internal/v2_stream/")
+            or rel.startswith("src/internal/v2_common/")
+            or rel == "src/serval_c.cpp"
         )
         if is_hot_leaf and p.suffix in (".cpp", ".hpp", ".h"):
             for label, pat in HOT_ALLOC_PATTERNS:
@@ -725,18 +605,20 @@ def check_source_tree(repo_root: Path) -> List[str]:
                         f"Hot-path allocation ({label}: {m_alloc.group(0).strip()!r}) in {rel}"
                     )
 
-    # 5. Verify all 51 KernelTable slots have 0 nullptr bindings across all 8 ISA TUs
+    # 6. Verify exact 9 KernelTable slots have 0 nullptr bindings across all 8 ISA TUs
     kh_path = repo_root / "src/internal/kernels/kernels.hpp"
     if not kh_path.is_file():
         raise GateFailure("Missing src/internal/kernels/kernels.hpp")
     kh_clean = cleaned[kh_path]
     kt_slots = [s for s in re.findall(r"\bX\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)", kh_clean) if s != "slot"]
-    if len(kt_slots) < 51:
-        raise GateFailure(f"Expected >= 51 KernelTable slots in kernels.hpp, found {len(kt_slots)}")
+    if len(kt_slots) != EXPECTED_KERNEL_TABLE_SLOTS:
+        raise GateFailure(
+            f"Expected exact {EXPECTED_KERNEL_TABLE_SLOTS} KernelTable slots in kernels.hpp, found {len(kt_slots)}"
+        )
     isa_kernel_tus = sorted((repo_root / "src/internal/kernels").glob("kernels_*.cpp"))
     isa_table_tus = [p for p in isa_kernel_tus if p.name != "kernels_dispatch.cpp"]
-    if len(isa_table_tus) < 8:
-        raise GateFailure(f"Expected 8 ISA kernel TUs, found {len(isa_table_tus)}")
+    if len(isa_table_tus) != 9:
+        raise GateFailure(f"Expected 9 ISA kernel TUs, found {len(isa_table_tus)}")
     for p in isa_table_tus:
         rel = p.relative_to(repo_root).as_posix()
         active_with_strings = strip_if0_blocks(strip_comments_only(p.read_text(encoding="utf-8")))
@@ -761,7 +643,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
                         f"Nullptr slot (zero/invalid) binding at index {slot_i} ({slot_expr!r}) inside KernelTable initializer in {rel}"
                     )
 
-    # 6. Verify 0 dead dispatch_* slots in v2_stream_kernels_dispatch.hpp
+    # 7. Verify exact 17 dispatch_* slots in v2_stream_kernels_dispatch.hpp with 0 dead slots
     v2_disp_hdr = repo_root / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
     if not v2_disp_hdr.is_file():
         raise GateFailure("Missing src/internal/v2_stream/v2_stream_kernels_dispatch.hpp")
@@ -769,37 +651,38 @@ def check_source_tree(repo_root: Path) -> List[str]:
         r"\bstatic\s+inline\s+void\s+(dispatch_[a-zA-Z0-9_]+)\s*\(",
         cleaned[v2_disp_hdr],
     )
-    if not dispatch_fns:
-        raise GateFailure("No dispatch_* functions parsed in v2_stream_kernels_dispatch.hpp")
+    if len(dispatch_fns) != EXPECTED_STREAM_DISPATCH_OPS:
+        raise GateFailure(
+            f"Expected exact {EXPECTED_STREAM_DISPATCH_OPS} dispatch_* ops in v2_stream_kernels_dispatch.hpp, "
+            f"found {len(dispatch_fns)}"
+        )
     non_disp_srcs = [
         code for p, code in cleaned.items()
         if p.is_relative_to(src_dir)
         and p.suffix == ".cpp"
-        and p.name != "v2_stream_dispatch.cpp"
     ]
     for fn in dispatch_fns:
         call_re = re.compile(r"\b" + re.escape(fn) + r"\s*\(")
         if not any(call_re.search(c) for c in non_disp_srcs):
             raise GateFailure(f"Dead v2_stream kernel dispatch slot with 0 production callers: {fn}")
 
-    # 7. Verify >= 1 non-test, non-defining production caller in src/ for every documented engine & fastpath (PUB-P2-11)
+    # 8. Verify >= 1 non-defining production caller in src/ for every documented engine & fastpath
     src_cpp_by_name: Dict[str, str] = {
         p.name: code for p, code in cleaned.items() if p.is_relative_to(src_dir) and p.suffix == ".cpp"
     }
     required_callers: Tuple[Tuple[str, re.Pattern[str], FrozenSet[str]], ...] = (
-        ("v1 StreamEncoder", re.compile(r"\bStreamEncoder\b"), frozenset({"stream_encoder.cpp"})),
-        ("v1 StreamDecoder", re.compile(r"\bStreamDecoder\b"), frozenset({"stream_decoder.cpp"})),
-        ("v2 M2-DEC create", re.compile(r"\bm2_decoder_create\s*\("), frozenset({"m2_dec.cpp"})),
-        ("v2 M2-DEC add_repair", re.compile(r"\bm2_decoder_add_repair\s*\("), frozenset({"m2_dec.cpp"})),
-        ("v2 R4/stream encoder_emit_repair", re.compile(r"\bencoder_emit_repair\s*\("), frozenset({"v2_stream_dispatch.cpp"})),
-        ("v2 R4 r4_encoder_emit_repair", re.compile(r"\br4_encoder_emit_repair\s*\("), frozenset({"r4_stream.cpp"})),
-        ("v2 T32 t32_encoder_emit_repair", re.compile(r"\bt32_encoder_emit_repair\s*\("), frozenset({"t32_stream.cpp"})),
-        ("v2 UEP uep_encoder_emit_repair", re.compile(r"\buep_encoder_emit_repair\s*\("), frozenset({"uep_stream.cpp"})),
-        ("v2 UEP uep_decoder_add_repair", re.compile(r"\buep_decoder_add_repair\s*\("), frozenset({"uep_stream.cpp"})),
-        ("v2 T64 t64_encoder_emit_repair", re.compile(r"\bt64_encoder_emit_repair\s*\("), frozenset({"t64_stream.cpp"})),
-        ("v2 planar SIMD dispatch_stream_mul_add_gf32_1src", re.compile(r"\bdispatch_stream_mul_add_gf32_1src\s*\("), frozenset({"v2_stream_dispatch.cpp"})),
-        ("v2 R4 moments r4_row_moments", re.compile(r"\br4_row_moments\s*\("), frozenset({"v2_primitives.cpp"})),
-        ("v1 GF32 row SIMD fastpath", re.compile(r"(?:\.|->)mac4_rows_gf32\b"), frozenset()),
+        ("Rolling R4 r4_encoder_create", re.compile(r"\br4_encoder_create\s*\("), frozenset({"r4_stream.cpp"})),
+        ("Rolling R4 r4_encoder_emit_repair", re.compile(r"\br4_encoder_emit_repair\s*\("), frozenset({"r4_stream.cpp"})),
+        ("Overflow Cauchy r4_encoder_emit_cauchy_overflow", re.compile(r"\br4_encoder_emit_cauchy_overflow\s*\("), frozenset({"r4_stream.cpp"})),
+        ("M2-DEC m2_decoder_create", re.compile(r"\bm2_decoder_create\s*\("), frozenset({"m2_dec.cpp"})),
+        ("M2-DEC m2_decoder_add_repair", re.compile(r"\bm2_decoder_add_repair\s*\("), frozenset({"m2_dec.cpp"})),
+        ("M2-DEC m2_decoder_flush_horizon", re.compile(r"\bm2_decoder_flush_horizon\s*\("), frozenset({"m2_dec.cpp"})),
+        ("Tiny T32 t32_encoder_emit_next_repair", re.compile(r"\bt32_encoder_emit_next_repair\s*\("), frozenset({"t32_stream.cpp"})),
+        ("Tiny T32 t32_decoder_add_repair_wire", re.compile(r"\bt32_decoder_add_repair_wire\s*\("), frozenset({"t32_stream.cpp"})),
+        ("Priority UEP uep_encoder_emit_request", re.compile(r"\buep_encoder_emit_request\s*\("), frozenset({"uep_stream.cpp"})),
+        ("Priority UEP uep_decoder_add_repair_wire", re.compile(r"\buep_decoder_add_repair_wire\s*\("), frozenset({"uep_stream.cpp"})),
+        ("Planar SIMD dispatch_stream_mul_add_gf32_1src", re.compile(r"\bdispatch_stream_mul_add_gf32_1src\s*\("), frozenset()),
+        ("R4 moments r4_row_moments", re.compile(r"\br4_row_moments\s*\("), frozenset({"v2_primitives.cpp"})),
     )
     for label, pat, exclude_names in required_callers:
         caller_corpus = "\n".join(
@@ -808,9 +691,14 @@ def check_source_tree(repo_root: Path) -> List[str]:
         if not pat.search(caller_corpus):
             raise GateFailure(f"Documented engine/fastpath has 0 production callers in src/: {label}")
 
+    # Verify intra-TU GF8->GF32 promotion has both definition and >= 1 call inside uep_stream.cpp
+    uep_code = src_cpp_by_name.get("uep_stream.cpp", "")
+    if len(re.findall(r"\bpromote_uep_decoder_gf8_to_gf32\s*\(", uep_code)) < 2:
+        raise GateFailure("Documented Priority UEP GF8->GF32 promotion has 0 production callers in uep_stream.cpp")
+
     notes.append(
         f"Source clean ({len(cpp_files)} files, {len(isa_table_tus)} ISA tables x {len(kt_slots)} slots, "
-        f"{len(dispatch_fns)}/19+ v2 dispatch slots live)"
+        f"{len(dispatch_fns)}/{EXPECTED_STREAM_DISPATCH_OPS} stream dispatch slots live, 22/22 SERVAL_1.0 ABI)"
     )
     return notes
 
@@ -821,7 +709,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
 
 
 def parse_su_lines(su_text: str, source_label: str = "<su>") -> List[Tuple[str, int, str]]:
-    """Parse GCC/Clang `-fstack-usage` `.su` output strictly into `(func_loc, frame_bytes, qualifier)` (PUB-P1-3)."""
+    """Parse GCC/Clang `-fstack-usage` `.su` output strictly into `(func_loc, frame_bytes, qualifier)`."""
     entries: List[Tuple[str, int, str]] = []
     for lineno, raw in enumerate(su_text.splitlines(), 1):
         line = raw.rstrip("\r\n")
@@ -898,8 +786,8 @@ def check_section_budgets(
     max_text: int = DEFAULT_TEXT_MAX_BYTES,
     max_rodata: int = DEFAULT_RODATA_MAX_BYTES,
     baseline_secs: Optional[Dict[str, int]] = None,
-    experimental_v2_on: bool = False,
-    max_ep_growth_bytes: int = 0,
+    enforce_zero_growth: bool = False,
+    max_growth_bytes: int = 0,
 ) -> str:
     if ".text" not in secs or ".rodata" not in secs:
         raise GateFailure(f"ELF section map missing .text or .rodata: {secs}")
@@ -918,17 +806,21 @@ def check_section_budgets(
         b_ro = baseline_secs[".rodata"]
         if b_text <= 0 or b_ro <= 0:
             raise GateFailure(f"Invalid non-positive baseline ELF section size: {baseline_secs}")
-    if baseline_secs is not None and not experimental_v2_on:
-        if text_b - b_text > max_ep_growth_bytes:
-            raise GateFailure(
-                f"EP-only build .text grew by +{text_b - b_text} B vs baseline ({b_text} -> {text_b} B) "
-                f"exceeding +{max_ep_growth_bytes} B limit"
-            )
-        if ro_b - b_ro > max_ep_growth_bytes:
-            raise GateFailure(
-                f"EP-only build .rodata grew by +{ro_b - b_ro} B vs baseline ({b_ro} -> {ro_b} B) "
-                f"exceeding +{max_ep_growth_bytes} B limit"
-            )
+        if enforce_zero_growth:
+            if max_growth_bytes < 0 or max_growth_bytes > FROZEN_MAX_SECTION_GROWTH_BYTES:
+                raise GateFailure(
+                    f"Invalid max_growth_bytes={max_growth_bytes!r}: zero-growth gate requires [0, {FROZEN_MAX_SECTION_GROWTH_BYTES}]"
+                )
+            if text_b - b_text > max_growth_bytes:
+                raise GateFailure(
+                    f"Build .text grew by +{text_b - b_text} B vs baseline ({b_text} -> {text_b} B) "
+                    f"exceeding +{max_growth_bytes} B zero-growth limit"
+                )
+            if ro_b - b_ro > max_growth_bytes:
+                raise GateFailure(
+                    f"Build .rodata grew by +{ro_b - b_ro} B vs baseline ({b_ro} -> {ro_b} B) "
+                    f"exceeding +{max_growth_bytes} B zero-growth limit"
+                )
     return f".text={text_b} B (<= {max_text}), .rodata={ro_b} B (<= {max_rodata})"
 
 
@@ -970,6 +862,10 @@ def compare_instruction_counts(
     cand_insns: Dict[str, int],
     max_drift_pct: float = DEFAULT_MAX_INSN_DRIFT_PCT,
 ) -> List[str]:
+    if not math.isfinite(max_drift_pct) or not (0.0 <= max_drift_pct <= FROZEN_MAX_INSN_DRIFT_CEILING_PCT):
+        raise GateFailure(
+            f"Invalid max_drift_pct={max_drift_pct!r}: must be within [0.0, {FROZEN_MAX_INSN_DRIFT_CEILING_PCT:.1f}]"
+        )
     if not base_insns:
         raise GateFailure("Empty baseline instruction count map")
     notes: List[str] = []
@@ -991,9 +887,19 @@ def compare_instruction_counts(
     return notes
 
 
+def _resolve_objdump_for_elf(obj_path: Path) -> str:
+    hdr = subprocess.run(["readelf", "-h", str(obj_path)], capture_output=True, text=True, check=True).stdout
+    if "AArch64" in hdr:
+        for cand in ("aarch64-linux-gnu-objdump", "llvm-objdump", "objdump"):
+            if shutil.which(cand):
+                return cand
+    return shutil.which("objdump") or shutil.which("llvm-objdump") or "objdump"
+
+
 def count_objdump_instructions(obj_path: Path) -> int:
+    objdump_bin = _resolve_objdump_for_elf(obj_path)
     proc = subprocess.run(
-        ["objdump", "-d", "--no-show-raw-insn", str(obj_path)],
+        [objdump_bin, "-d", "--no-show-raw-insn", str(obj_path)],
         capture_output=True,
         text=True,
         check=True,
@@ -1002,15 +908,111 @@ def count_objdump_instructions(obj_path: Path) -> int:
     return sum(1 for line in proc.stdout.splitlines() if insn_re.match(line))
 
 
-def collect_ep_object_insns(build_dir: Path) -> Dict[str, int]:
+def _resolve_lib_obj_root(build_dir: Path) -> Path:
+    for cand_name in ("serval.dir", "cheetah_rateless.dir"):
+        p = build_dir / "CMakeFiles" / cand_name
+        if p.is_dir():
+            return p
+    raise GateFailure(f"Missing CMakeFiles/{{serval,cheetah_rateless}}.dir under {build_dir}")
+
+
+def _locate_obj_with_fallback(base: Path, suffix: str) -> Optional[Path]:
+    obj = base / suffix
+    if obj.is_file():
+        return obj
+    alt = base / suffix.replace("src/internal/", "src/")
+    if alt.is_file():
+        return alt
+    return None
+
+
+def collect_parity_object_insns(build_dir: Path) -> Dict[str, int]:
+    """Collect active engine TUs + architecture-appropriate (x86-64 or ARM64) SIMD leaf instruction counts."""
     out: Dict[str, int] = {}
-    base = build_dir / "CMakeFiles/cheetah_rateless.dir"
-    for suffix in EP_OBJECT_SUFFIXES:
-        obj = base / suffix
-        if not obj.is_file():
-            raise GateFailure(f"Missing EP object file {obj}")
+    base = _resolve_lib_obj_root(build_dir)
+    for suffix in ACTIVE_ENGINE_OBJECT_SUFFIXES:
+        obj = _locate_obj_with_fallback(base, suffix)
+        if obj is None:
+            raise GateFailure(f"Missing active engine object file {base / suffix}")
         out[Path(suffix).name] = count_objdump_instructions(obj)
+
+    has_x86 = _locate_obj_with_fallback(base, X86_SIMD_LEAF_OBJECT_SUFFIXES[0]) is not None
+    has_arm64 = _locate_obj_with_fallback(base, ARM64_SIMD_LEAF_OBJECT_SUFFIXES[0]) is not None
+    if not has_x86 and not has_arm64:
+        raise GateFailure(f"Build {build_dir} missing both x86-64 and ARM64 SIMD leaf objects for instruction parity")
+
+    if has_x86:
+        for suffix in X86_SIMD_LEAF_OBJECT_SUFFIXES:
+            obj = _locate_obj_with_fallback(base, suffix)
+            if obj is None:
+                raise GateFailure(f"Missing x86-64 SIMD leaf object file {base / suffix}")
+            out[Path(suffix).name] = count_objdump_instructions(obj)
+    else:
+        for suffix in ARM64_SIMD_LEAF_OBJECT_SUFFIXES:
+            obj = _locate_obj_with_fallback(base, suffix)
+            if obj is None:
+                raise GateFailure(f"Missing ARM64 NEON leaf object file {base / suffix}")
+            out[Path(suffix).name] = count_objdump_instructions(obj)
+        for suffix in ARM64_OPTIONAL_SHA3_LEAF_OBJECT_SUFFIXES:
+            obj = _locate_obj_with_fallback(base, suffix)
+            if obj is not None:
+                out[Path(suffix).name] = count_objdump_instructions(obj)
     return out
+
+
+def verify_compiled_backend_reachability(repo_root: Path, build_dir: Path) -> str:
+    """Verify 2-hop compiled relocation edges: serval_c.cpp.o -> all 4 active engines -> all 17 v2_stream leaf ops."""
+    base = _resolve_lib_obj_root(build_dir)
+    c_obj = base / "src/serval_c.cpp.o"
+    if not c_obj.is_file():
+        raise GateFailure(f"Missing compiled C ABI object {c_obj} for reachability check")
+    nm_bin = shutil.which("nm") or shutil.which("aarch64-linux-gnu-nm") or shutil.which("llvm-nm") or "nm"
+    nm_u = subprocess.run([nm_bin, "-C", "-u", str(c_obj)], capture_output=True, text=True, check=True).stdout
+    required_edges = (
+        "r4_encoder_create",
+        "r4_encoder_emit_repair",
+        "r4_encoder_emit_cauchy_overflow",
+        "m2_decoder_create",
+        "m2_decoder_add_repair",
+        "m2_decoder_flush_horizon",
+        "t32_encoder_create",
+        "t32_encoder_emit_next_repair",
+        "t32_decoder_add_repair_wire",
+        "uep_encoder_create",
+        "uep_encoder_emit_request",
+        "uep_decoder_add_repair_wire",
+    )
+    missing = [sym for sym in required_edges if sym not in nm_u]
+    if missing:
+        raise GateFailure(f"Compiled serval_c.cpp.o missing relocation edge(s) to unified backends: {missing}")
+
+    disp_hdr = repo_root / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
+    disp_txt = strip_if0_blocks(strip_comments_and_strings(disp_hdr.read_text(encoding="utf-8")))
+    op_bases = re.findall(r"\bstatic\s+inline\s+void\s+dispatch_([a-zA-Z0-9_]+)\s*\(", disp_txt)
+    if len(op_bases) != EXPECTED_STREAM_DISPATCH_OPS:
+        raise GateFailure(
+            f"Expected {EXPECTED_STREAM_DISPATCH_OPS} dispatch_* ops in {disp_hdr}, parsed {len(op_bases)}"
+        )
+
+    engine_u_parts: List[str] = []
+    for suffix in ACTIVE_ENGINE_OBJECT_SUFFIXES:
+        e_obj = _locate_obj_with_fallback(base, suffix)
+        if e_obj is None:
+            raise GateFailure(f"Missing compiled active engine object {base / suffix}")
+        engine_u_parts.append(
+            subprocess.run([nm_bin, "-C", "-u", str(e_obj)], capture_output=True, text=True, check=True).stdout
+        )
+    engine_u_all = "\n".join(engine_u_parts)
+    dead_compiled_ops = [op for op in op_bases if f"{op}_scalar" not in engine_u_all]
+    if dead_compiled_ops:
+        raise GateFailure(
+            f"Compiled active engine objects have 0 relocation edges to v2_stream leaf op(s): {dead_compiled_ops}"
+        )
+    return (
+        f"compiled 2-hop relocation reachability verified "
+        f"({len(required_edges)}/{len(required_edges)} C-ABI->engine edges, "
+        f"{len(op_bases)}/{EXPECTED_STREAM_DISPATCH_OPS} engine->v2_stream leaf ops)"
+    )
 
 
 def _student_t_975(df: int) -> float:
@@ -1018,7 +1020,6 @@ def _student_t_975(df: int) -> float:
         raise GateFailure(f"Invalid degrees of freedom df={df}")
     if df in STUDENT_T_975:
         return STUDENT_T_975[df]
-    # Cornish-Fisher approximation for df > 30 (accurate to < 1e-4)
     z = 1.959963984540054
     return z + (z ** 3 + z) / (4.0 * df) + (5.0 * z ** 5 + 16.0 * z ** 3 + 3.0 * z) / (96.0 * df * df)
 
@@ -1029,7 +1030,9 @@ def evaluate_paired_ab_samples(
     cand_gbs: Sequence[float],
     max_regression_pct: float = DEFAULT_AB_MAX_REGRESSION_PCT,
 ) -> str:
-    """Evaluate paired ABBA throughput ratios (`cand_i / base_i`) with paired median/GM gate and 95% Student's t CI (PUB-P2-13)."""
+    """Evaluate paired ABBA throughput ratios (`cand_i / base_i`) with paired median/GM gate and 95% Student's t CI."""
+    if not math.isfinite(max_regression_pct) or not (0.0 <= max_regression_pct <= FROZEN_MAX_AB_REGRESSION_CEILING_PCT):
+        raise GateFailure(f"Invalid max_regression_pct={max_regression_pct!r}: must be within [0.0, {FROZEN_MAX_AB_REGRESSION_CEILING_PCT:.1f}]")
     if len(base_gbs) != len(cand_gbs) or len(base_gbs) < 3:
         raise GateFailure(f"Paired A/B {label} requires >= 3 matched pairs, got {len(base_gbs)}")
     ratios: List[float] = []
@@ -1095,12 +1098,104 @@ def parse_bench_v2_gbs(stdout_txt: str) -> float:
     raise GateFailure(f"Could not parse verified throughput row from bench_serval_v2 output: {stdout_txt!r}")
 
 
-def detect_experimental_v2_flag(build_dir: Path) -> bool:
-    cache = build_dir / "CMakeCache.txt"
-    if not cache.is_file():
+BENCH_WORK_VOLUME_KEYS: Tuple[str, ...] = (
+    "suite",
+    "W",
+    "S",
+    "loss",
+    "reorder",
+    "cadence",
+    "burst",
+    "rollovers_done",
+    "emits",
+    "add_total",
+    "late_rx_n",
+    "lost",
+    "lost_recovered",
+    "lost_unrecovered",
+    "popped",
+    "add_src_n",
+    "add_rep_n",
+    "pop_n",
+    "t32_wire_bytes_emitted",
+    "len_mix_mask",
+    "verified",
+)
+
+
+def extract_bench_work_signature(stdout_txt: str) -> Dict[str, str]:
+    """Extract deterministic work-volume & verification counters from bench_serval stdout."""
+    for raw in stdout_txt.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("["):
+            continue
+        if "suite=" in line and "verified=" in line:
+            kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+            sig = {k: kv[k] for k in BENCH_WORK_VOLUME_KEYS if k in kv}
+            if not sig or "suite" not in sig or "verified" not in sig:
+                break
+            return sig
+    raise GateFailure(f"Could not extract benchmark work signature from stdout: {stdout_txt!r}")
+
+
+def assert_matching_bench_work(label: str, base_stdout: str, cand_stdout: str) -> None:
+    """Fail closed if baseline and candidate benchmark invocations executed unequal work."""
+    b_sig = extract_bench_work_signature(base_stdout)
+    c_sig = extract_bench_work_signature(cand_stdout)
+    # Require identical present work-volume keys and values across both runs
+    all_keys = sorted(set(b_sig) | set(c_sig))
+    mismatches = [
+        f"{k}: base={b_sig.get(k, '<missing>')!r} vs cand={c_sig.get(k, '<missing>')!r}"
+        for k in all_keys
+        if b_sig.get(k) != c_sig.get(k)
+    ]
+    if mismatches:
+        raise GateFailure(
+            f"Unequal benchmark invocation work on {label} ({', '.join(mismatches)}); "
+            f"use the same harness revision and flags across both libraries"
+        )
+
+
+def _bench_dynamically_links_serval_so(bench_bin: Path) -> bool:
+    readelf_bin = shutil.which("readelf") or shutil.which("aarch64-linux-gnu-readelf") or "readelf"
+    try:
+        proc = subprocess.run([readelf_bin, "-d", str(bench_bin)], capture_output=True, text=True, check=True)
+    except Exception:
         return False
-    txt = cache.read_text(encoding="utf-8", errors="replace")
-    return bool(re.search(r"^SERVAL_ENABLE_EXPERIMENTAL_V2:BOOL=(?:ON|TRUE|1)\s*$", txt, re.MULTILINE))
+    return bool(re.search(r"Shared library:\s*\[libserval\.so(?:\.[0-9]+)*\]", proc.stdout))
+
+
+def _prepare_same_harness_invocation(
+    baseline_build: Path,
+    cand_build: Path,
+    cand_bin: Path,
+) -> Tuple[Path, Dict[str, str], Path, Dict[str, str]]:
+    """Require driving BOTH libraries through the identical dynamically linked candidate harness via LD_PRELOAD."""
+    base_so_list = sorted(p for p in baseline_build.glob("libserval.so*") if not p.is_symlink() and p.is_file())
+    cand_so_list = sorted(p for p in cand_build.glob("libserval.so*") if not p.is_symlink() and p.is_file())
+    if not base_so_list:
+        raise GateFailure(
+            f"Common-harness parity requires shared libserval.so* in baseline build {baseline_build}"
+        )
+    if not cand_so_list:
+        raise GateFailure(
+            f"Common-harness parity requires shared libserval.so* in candidate build {cand_build}"
+        )
+    if not _bench_dynamically_links_serval_so(cand_bin):
+        raise GateFailure(
+            f"Common-harness parity requires candidate {cand_bin} dynamically linked to libserval.so "
+            f"(refusing separate-executable fallback across harness revisions)"
+        )
+    base_env = dict(os.environ)
+    cand_env = dict(os.environ)
+    base_ld = str(baseline_build.resolve())
+    cand_ld = str(cand_build.resolve())
+    old_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    base_env["LD_LIBRARY_PATH"] = f"{base_ld}:{old_ld}" if old_ld else base_ld
+    cand_env["LD_LIBRARY_PATH"] = f"{cand_ld}:{old_ld}" if old_ld else cand_ld
+    base_env["LD_PRELOAD"] = str(base_so_list[0].resolve())
+    cand_env["LD_PRELOAD"] = str(cand_so_list[0].resolve())
+    return cand_bin, base_env, cand_bin, cand_env
 
 
 def pmu_instructions_available() -> bool:
@@ -1128,7 +1223,7 @@ def check_build_dir(
     require_pmu: bool = False,
     run_ab: bool = False,
     ab_rounds: int = 5,
-    ab_cpu: int = 58,
+    ab_cpu: int = 2,
     max_insn_drift_pct: float = DEFAULT_MAX_INSN_DRIFT_PCT,
     ab_max_regression_pct: float = DEFAULT_AB_MAX_REGRESSION_PCT,
 ) -> List[str]:
@@ -1136,21 +1231,25 @@ def check_build_dir(
     if not build_dir.is_dir():
         raise GateFailure(f"Build directory does not exist: {build_dir}")
 
-    # 1. Invoke tests/audit_isa.py --hooks-off --require-shared --check-linked-elfs
+    # 1. Invoke tests/audit_isa.py --hooks-off --require-shared --check-linked-elfs (+ bench_serval if built)
     audit_py = repo_root / "tests/audit_isa.py"
     if not audit_py.is_file():
         raise GateFailure(f"Missing {audit_py}")
+    audit_cmd = [
+        sys.executable,
+        "-B",
+        str(audit_py),
+        "--build-dir",
+        str(build_dir),
+        "--hooks-off",
+        "--require-shared",
+        "--check-linked-elfs",
+    ]
+    cand_bench_elf = build_dir / "bench_serval"
+    if cand_bench_elf.is_file():
+        audit_cmd.extend(["--linked-elf", str(cand_bench_elf)])
     proc_isa = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(audit_py),
-            "--build-dir",
-            str(build_dir),
-            "--hooks-off",
-            "--require-shared",
-            "--check-linked-elfs",
-        ],
+        audit_cmd,
         capture_output=True,
         text=True,
     )
@@ -1161,58 +1260,85 @@ def check_build_dir(
     exports_n = parse_audit_isa_abi_count(proc_isa.stdout, EXPECTED_ABI_EXPORTS)
     notes.append(f"audit_isa.py clean ({exports_n}/{EXPECTED_ABI_EXPORTS} SERVAL_1.0 exports)")
 
-    # 2. Enforce M2-DEC stack frame <= 2048 B and UEP stack frame < 4096 B (R4-K08, B15)
+    # 2. Verify 2-hop compiled relocation reachability (serval_c -> 4 engines -> 17 v2_stream leaf ops)
+    notes.append(verify_compiled_backend_reachability(repo_root, build_dir))
+
+    # 3. Enforce M2-DEC <= 1824 B, UEP < 4096 B, and ALL library TUs <= 12288 B
     su_files = sorted(build_dir.rglob("*m2_dec*.su"))
     worst_stack, _worst_fn = check_m2_dec_stack_usage(su_files, M2_DEC_MAX_STACK_BYTES_EXCLUSIVE)
-    notes.append(f"M2-DEC stack frame max={worst_stack} B < {M2_DEC_MAX_STACK_BYTES_EXCLUSIVE} B (<= 2048 B)")
+    notes.append(f"M2-DEC stack frame max={worst_stack} B < {M2_DEC_MAX_STACK_BYTES_EXCLUSIVE} B (<= 1824 B)")
 
     uep_su_files = sorted(build_dir.rglob("*uep_stream*.su"))
     worst_uep_stack, _worst_uep_fn = check_m2_dec_stack_usage(
         uep_su_files, UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE, label="UEP-STREAM"
     )
+    notes.append(f"UEP-STREAM stack frame max={worst_uep_stack} B < {UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE} B")
+
+    all_lib_su: List[Path] = []
+    for tgt_d in ("serval.dir", "serval_shared.dir"):
+        td = build_dir / "CMakeFiles" / tgt_d
+        if td.is_dir():
+            all_lib_su.extend(sorted(td.rglob("*.su")))
+    worst_all_stack, worst_all_fn = check_m2_dec_stack_usage(
+        all_lib_su, ALL_TU_MAX_STACK_BYTES_EXCLUSIVE, label="ALL-LIB-TUS"
+    )
     notes.append(
-        f"UEP-STREAM stack frame max={worst_uep_stack} B < {UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE} B"
+        f"ALL-LIB-TUS stack frame max={worst_all_stack} B <= {ALL_TU_MAX_STACK_BYTES_EXCLUSIVE - 1} B ({worst_all_fn})"
     )
 
-    # 3. Enforce .text / .rodata budgets on libserval.so
+    # 4. Enforce .text / .rodata budgets on libserval.so
     so_candidates = sorted(p for p in build_dir.glob("libserval.so*") if not p.is_symlink() and p.is_file())
     if not so_candidates:
         raise GateFailure(f"No real libserval.so* binary found in {build_dir}")
-    proc_sz = subprocess.run(["size", "-A", str(so_candidates[0])], capture_output=True, text=True, check=True)
+    size_bin = shutil.which("size") or shutil.which("aarch64-linux-gnu-size") or shutil.which("llvm-size") or "size"
+    proc_sz = subprocess.run([size_bin, "-A", str(so_candidates[0])], capture_output=True, text=True, check=True)
     cand_secs = parse_elf_sections_size_a(proc_sz.stdout)
     base_secs: Optional[Dict[str, int]] = None
     if baseline_build is not None:
         base_so = sorted(p for p in baseline_build.glob("libserval.so*") if not p.is_symlink() and p.is_file())
         if not base_so:
             raise GateFailure(f"No real libserval.so* binary found in baseline {baseline_build}")
-        proc_bsz = subprocess.run(["size", "-A", str(base_so[0])], capture_output=True, text=True, check=True)
+        proc_bsz = subprocess.run([size_bin, "-A", str(base_so[0])], capture_output=True, text=True, check=True)
         base_secs = parse_elf_sections_size_a(proc_bsz.stdout)
-    exp_v2_on = detect_experimental_v2_flag(build_dir)
     sec_note = check_section_budgets(
         cand_secs,
         baseline_secs=base_secs,
-        experimental_v2_on=exp_v2_on,
-        max_ep_growth_bytes=0,
+        enforce_zero_growth=(base_secs is not None),
+        max_growth_bytes=FROZEN_MAX_SECTION_GROWTH_BYTES,
     )
-    notes.append(f"ELF sections clean ({sec_note}, EXPERIMENTAL_V2={'ON' if exp_v2_on else 'OFF'})")
+    if base_secs is not None and ".text" in base_secs:
+        notes.append(
+            f"ELF sections clean ({sec_note}; baseline .text={base_secs['.text']} B -> {cand_secs['.text']} B, "
+            f".rodata={base_secs['.rodata']} B -> {cand_secs['.rodata']} B, max_growth=+0 B)"
+        )
+    else:
+        notes.append(f"ELF sections clean ({sec_note})")
 
-    # 4. Static & PMU user-space instruction parity vs baseline_build
+    # 5. Static active-engine + arch SIMD-leaf & PMU instruction parity + Paired ABBA vs baseline_build
     has_pmu = pmu_instructions_available()
     if require_pmu and not has_pmu:
         raise GateFailure("Hardware PMU instructions:u unavailable (perf_event_paranoid > 2) with --require-pmu")
 
+    def _locate_bench_bin(bdir: Path) -> Optional[Path]:
+        for bname in ("bench_serval", "bench_serval_v2"):
+            p = bdir / bname
+            if p.is_file():
+                return p
+        return None
+
     if baseline_build is not None:
-        base_obj_insns = collect_ep_object_insns(baseline_build)
-        cand_obj_insns = collect_ep_object_insns(build_dir)
-        allowed_static_drift = max_insn_drift_pct if exp_v2_on else 0.0
-        insn_notes = compare_instruction_counts(base_obj_insns, cand_obj_insns, allowed_static_drift)
-        notes.append(f"Static EP object instruction parity PASS ({len(insn_notes)} TUs)")
+        base_obj_insns = collect_parity_object_insns(baseline_build)
+        cand_obj_insns = collect_parity_object_insns(build_dir)
+        insn_notes = compare_instruction_counts(base_obj_insns, cand_obj_insns, max_insn_drift_pct)
+        notes.append(f"Static active-engine & SIMD-leaf instruction parity PASS ({len(insn_notes)} TUs)")
 
         if has_pmu:
-            base_bin = baseline_build / "bench_serval_v2"
-            cand_bin = build_dir / "bench_serval_v2"
-            if not base_bin.is_file() or not cand_bin.is_file():
-                raise GateFailure("Missing bench_serval_v2 in baseline or candidate build for PMU parity")
+            cand_bin = _locate_bench_bin(build_dir)
+            if cand_bin is None:
+                raise GateFailure("Missing bench_serval in candidate build for PMU parity")
+            b_exe, b_env, c_exe, c_env = _prepare_same_harness_invocation(
+                baseline_build, build_dir, cand_bin
+            )
             workloads = {
                 "v2_r4": ["--suite", "r4", "--w", "1024", "--s", "1408", "--loss", "10", "--cadence", "4", "--warmup", "0", "--reps", "3"],
                 "v2_m2": ["--suite", "m2", "--w", "128", "--s", "1408", "--loss", "10", "--reorder", "0", "--warmup", "0", "--reps", "3"],
@@ -1221,28 +1347,44 @@ def check_build_dir(
             pmu_base: Dict[str, int] = {}
             pmu_cand: Dict[str, int] = {}
             for wname, wargs in workloads.items():
+                for tag_v, exe_v, env_v in (("baseline", b_exe, b_env), ("candidate", c_exe, c_env)):
+                    ver_proc = subprocess.run(
+                        [str(exe_v), *wargs, "--smoke"],
+                        capture_output=True,
+                        text=True,
+                        env=env_v,
+                        check=True,
+                    )
+                    if "verified=1" not in ver_proc.stdout:
+                        raise GateFailure(f"{tag_v.capitalize()} pre-PMU verification failed on {wname}: {ver_proc.stdout!r}")
+                pmu_args = [*wargs, "--no-verify"]
                 pb = subprocess.run(
-                    ["perf", "stat", "-e", "instructions:u", "-x,", str(base_bin), *wargs],
+                    ["perf", "stat", "-e", "instructions:u", "-x,", str(b_exe), *pmu_args],
                     capture_output=True,
                     text=True,
+                    env=b_env,
                     check=True,
                 )
                 pc = subprocess.run(
-                    ["perf", "stat", "-e", "instructions:u", "-x,", str(cand_bin), *wargs],
+                    ["perf", "stat", "-e", "instructions:u", "-x,", str(c_exe), *pmu_args],
                     capture_output=True,
                     text=True,
+                    env=c_env,
                     check=True,
                 )
+                assert_matching_bench_work(f"PMU:{wname}", pb.stdout, pc.stdout)
                 pmu_base[wname] = parse_perf_stat_instructions_csv(pb.stderr)
                 pmu_cand[wname] = parse_perf_stat_instructions_csv(pc.stderr)
             compare_instruction_counts(pmu_base, pmu_cand, max_insn_drift_pct)
-            notes.append("Dynamic PMU instructions:u parity PASS (v2_r4, v2_m2, v2_t32)")
+            notes.append("Dynamic PMU instructions:u parity PASS (same-harness pure-engine --no-verify: v2_r4, v2_m2, v2_t32)")
 
         if run_ab:
-            base_bin = baseline_build / "bench_serval_v2"
-            cand_bin = build_dir / "bench_serval_v2"
-            if not base_bin.is_file() or not cand_bin.is_file():
-                raise GateFailure("Missing bench_serval_v2 for --run-ab paired shootout")
+            cand_bin = _locate_bench_bin(build_dir)
+            if cand_bin is None:
+                raise GateFailure("Missing bench_serval in candidate build for --run-ab paired shootout")
+            b_exe, b_env, c_exe, c_env = _prepare_same_harness_invocation(
+                baseline_build, build_dir, cand_bin
+            )
             ab_workloads = (
                 ("v2_r4_W1024_S1408", ["--suite", "r4", "--w", "1024", "--s", "1408", "--loss", "10", "--cadence", "4", "--warmup", "2", "--reps", "15"]),
                 ("v2_m2_W128_S1408", ["--suite", "m2", "--w", "128", "--s", "1408", "--loss", "10", "--reorder", "0", "--warmup", "3", "--reps", "35"]),
@@ -1252,11 +1394,20 @@ def check_build_dir(
                 b_samples: List[float] = []
                 c_samples: List[float] = []
                 for r in range(ab_rounds):
-                    order = ((base_bin, b_samples), (cand_bin, c_samples)) if (r % 2 == 0) else ((cand_bin, c_samples), (base_bin, b_samples))
-                    for exe, bucket in order:
+                    pair_specs = (
+                        ((b_exe, b_env, b_samples), (c_exe, c_env, c_samples))
+                        if (r % 2 == 0)
+                        else ((c_exe, c_env, c_samples), (b_exe, b_env, b_samples))
+                    )
+                    round_outs: Dict[int, str] = {}
+                    for idx_p, (exe, env_p, bucket) in enumerate(pair_specs):
                         cmd_prefix = ["taskset", "-c", str(ab_cpu)] if (ab_cpu >= 0 and shutil.which("taskset")) else []
-                        proc = subprocess.run([*cmd_prefix, str(exe), *wargs], capture_output=True, text=True, check=True)
+                        proc = subprocess.run([*cmd_prefix, str(exe), *wargs], capture_output=True, text=True, env=env_p, check=True)
+                        round_outs[idx_p] = proc.stdout
                         bucket.append(parse_bench_v2_gbs(proc.stdout))
+                    b_out = round_outs[0] if (r % 2 == 0) else round_outs[1]
+                    c_out = round_outs[1] if (r % 2 == 0) else round_outs[0]
+                    assert_matching_bench_work(f"AB:{wname}", b_out, c_out)
                 notes.append(evaluate_paired_ab_samples(wname, b_samples, c_samples, ab_max_regression_pct))
 
     return notes
@@ -1275,8 +1426,9 @@ def _known_schema_columns(
     lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
     workload_cols = CANONICAL_CSV_WORKLOAD_COLS.get(fname, ())
     meta_cols = CANONICAL_CSV_META_COLS.get(fname, ())
+    opt_keys = frozenset(CANONICAL_CSV_OPTIONAL_KEY_COLS.get(fname, ()))
     return (
-        frozenset(key_cols)
+        (frozenset(key_cols) - opt_keys)
         | frozenset(workload_cols)
         | frozenset(meta_cols)
         | frozenset(tput_cols)
@@ -1288,9 +1440,10 @@ def load_csv_rows(
     csv_path: Path,
     required_cols: Sequence[str],
     expected_schema_cols: Optional[FrozenSet[str]] = None,
+    optional_schema_cols: FrozenSet[str] = frozenset(),
 ) -> List[Dict[str, str]]:
     """Parse canonical CSV strictly via `csv.reader`, rejecting duplicate/blank headers,
-    unregistered or missing registered schema columns, and any row width mismatch (R44-P1-1)."""
+    unregistered or missing registered schema columns, and any row width mismatch."""
     if not csv_path.is_file():
         raise GateFailure(f"Missing canonical benchmark CSV: {csv_path}")
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
@@ -1318,8 +1471,9 @@ def load_csv_rows(
             raise GateFailure(f"Duplicate CSV header column(s) in {csv_path.name}: {dup_hdr}")
 
         hdr_set = frozenset(header)
+        eff_opt = optional_schema_cols | frozenset(CANONICAL_CSV_OPTIONAL_KEY_COLS.get(csv_path.name, ()))
         if expected_schema_cols is not None:
-            unregistered = sorted(hdr_set - expected_schema_cols)
+            unregistered = sorted(hdr_set - (expected_schema_cols | eff_opt))
             if unregistered:
                 raise GateFailure(f"Unregistered columns in {csv_path.name} escaping gate registry: {unregistered}")
         missing_req = [c for c in required_cols if c not in hdr_set]
@@ -1345,7 +1499,7 @@ def load_csv_rows(
 
 
 def _canonicalize_decimal_token(raw_val: str, ctx: str) -> str:
-    """Context-independent exact canonicalization of finite non-negative decimals (R2-P2-1)."""
+    """Context-independent exact canonicalization of finite non-negative decimals."""
     val = (raw_val or "").strip()
     if not re.fullmatch(r"[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", val):
         raise GateFailure(f"Non-decimal key token {raw_val!r} at {ctx}")
@@ -1404,7 +1558,27 @@ def _canonical_row_key(
     row: Dict[str, str],
     row_idx: int,
 ) -> Tuple[str, ...]:
-    return tuple(_canonicalize_key_token(fname, col, row.get(col, ""), row_idx) for col in key_cols)
+    opt_cols = CANONICAL_CSV_OPTIONAL_KEY_COLS.get(fname, ())
+    toks: List[str] = []
+    for col in key_cols:
+        if col in opt_cols and col not in row:
+            toks.append("1" if col == "threads" else "L1_L2_warm")
+            continue
+        raw_v = row.get(col, "")
+        if col in opt_cols and not (raw_v or "").strip():
+            raise GateFailure(f"Blank primary-key column {col!r} at {fname} row {row_idx}")
+        ctok = _canonicalize_key_token(fname, col, raw_v, row_idx)
+        if col == "threads":
+            if not ctok or int(ctok, 10) <= 0:
+                raise GateFailure(f"Invalid non-positive threads={raw_v!r} at {fname} row {row_idx}")
+        elif col == "cache_regime":
+            if ctok not in ALLOWED_CACHE_REGIMES:
+                raise GateFailure(
+                    f"Unrecognized cache_regime={raw_v!r} at {fname} row {row_idx} "
+                    f"(allowed: {sorted(ALLOWED_CACHE_REGIMES)})"
+                )
+        toks.append(ctok)
+    return tuple(toks)
 
 
 def _validate_row_status_and_verified(
@@ -1412,7 +1586,6 @@ def _validate_row_status_and_verified(
     row: Dict[str, str],
     row_idx: int,
 ) -> Tuple[str, bool]:
-    """Enforce per-schema allowed active/inactive statuses and verified==1/0 parity (R44-P1-2)."""
     if fname not in CANONICAL_CSV_ALLOWED_STATUSES:
         raise GateFailure(f"Missing allowed-status registry for {fname}")
     active_st, inactive_st = CANONICAL_CSV_ALLOWED_STATUSES[fname]
@@ -1430,38 +1603,18 @@ def _validate_row_status_and_verified(
             raise GateFailure(f"{fname} row {row_idx} (status={st or 'ok'!r}) has verified={ver!r} != '1'")
         if (not is_active) and ver != "0":
             raise GateFailure(f"{fname} inactive row {row_idx} (status={st!r}) has verified={ver!r} != '0'")
-    if fname == "serval_montecarlo.csv":
+    if fname in ("r4_stage3_multi_isa_sr_ab.csv", "r4_stage1_sfu_multistream.csv"):
+        op = (row.get("operation") or "").strip()
         try:
-            trials_v = int((row.get("trials") or "0").strip())
-            fail_v = int((row.get("fail_at_K") or "-1").strip())
-            ver_v = int((row.get("verified_trials") or "0").strip())
+            ver_pkts = int((row.get("verified_pkts") or "-1").strip())
         except ValueError as exc:
-            raise GateFailure(f"Non-integer verification counter in {fname} row {row_idx}") from exc
-        if trials_v <= 0 or fail_v != 0 or ver_v != trials_v:
-            raise GateFailure(
-                f"serval_montecarlo.csv row {row_idx} failed verification: "
-                f"trials={trials_v}, fail_at_K={fail_v}, verified_trials={ver_v}"
-            )
+            raise GateFailure(f"Non-integer verified_pkts at {fname} row {row_idx}") from exc
+        if op == "Encode":
+            if ver_pkts != 0:
+                raise GateFailure(f"{fname} Encode row {row_idx} expected verified_pkts=0, got {ver_pkts}")
+        elif ver_pkts <= 0:
+            raise GateFailure(f"{fname} {op} row {row_idx} has non-positive verified_pkts={ver_pkts}")
     return st, is_active
-
-
-def _row_metric_columns(
-    fname: str,
-    row: Dict[str, str],
-    tput_cols: Tuple[str, ...],
-    lat_cols: Tuple[str, ...],
-    row_idx: int = 0,
-) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
-    if fname == "wave_d_r2_highlights.csv":
-        feat = (row.get("feature") or "").strip()
-        if feat not in WAVE_D_KNOWN_FEATURES:
-            raise GateFailure(f"Unregistered feature={feat!r} in {fname} row {row_idx}")
-        p_tput: Tuple[str, ...] = () if feat in WAVE_D_PRIMARY_LAT_FEATURES else ("primary_metric",)
-        p_lat: Tuple[str, ...] = ("primary_metric",) if feat in WAVE_D_PRIMARY_LAT_FEATURES else ()
-        s_tput: Tuple[str, ...] = ("secondary_metric",) if feat in WAVE_D_SECONDARY_TPUT_FEATURES else ()
-        s_lat: Tuple[str, ...] = () if feat in WAVE_D_SECONDARY_TPUT_FEATURES else ("secondary_metric",)
-        return p_tput + s_tput, p_lat + s_lat
-    return tput_cols, lat_cols
 
 
 def _expected_zero_metric_columns(
@@ -1469,116 +1622,13 @@ def _expected_zero_metric_columns(
     row: Dict[str, str],
     row_idx: int,
 ) -> FrozenSet[str]:
-    """Exact deterministic row-specific inactive/submode-off zero-metric bijection (R44-P2-1).
-
-    Every metric column in the returned set MUST equal +0.0 on this row; every other populated
-    metric column on this row MUST be strictly positive (> 0.0).
-    """
-    st = (row.get("status") or "").strip()
-    if fname == "serval_mode2_vs_cauchy.csv":
-        if st == "infeasible_window":
-            return frozenset({
-                "encode_mpps",
-                "encode_gbps",
-                "decode_gbps",
-                "cauchy_enc_gbps",
-                "enc_speedup_vs_cauchy",
-                "rep_p99_speedup_vs_cauchy",
-                "repair_emit_p50_us",
-                "repair_emit_p99_us",
-                "burst_rec_p50_us",
-                "burst_rec_p99_us",
-                "cauchy_rep_p50_us",
-                "cauchy_rep_p99_us",
-            })
-        threads = int(_canonicalize_key_token(fname, "threads", row.get("threads", ""), row_idx) or "0")
-        if threads > 1:
-            return frozenset({
-                "cauchy_enc_gbps",
-                "enc_speedup_vs_cauchy",
-                "rep_p99_speedup_vs_cauchy",
-                "repair_emit_p50_us",
-                "repair_emit_p99_us",
-                "burst_rec_p50_us",
-                "burst_rec_p99_us",
-                "cauchy_rep_p50_us",
-                "cauchy_rep_p99_us",
-            })
-        lp = (row.get("loss_pattern") or "").strip()
-        if lp == "uniform":
-            return frozenset({"burst_rec_p50_us", "burst_rec_p99_us"})
-        if lp == "burst":
-            return frozenset({
-                "cauchy_enc_gbps",
-                "enc_speedup_vs_cauchy",
-                "rep_p99_speedup_vs_cauchy",
-                "cauchy_rep_p50_us",
-                "cauchy_rep_p99_us",
-            })
-        raise GateFailure(f"Unregistered loss_pattern={lp!r} in {fname} row {row_idx}")
-
-    if fname == "serval_stream_m1_setup.csv":
-        threads = int(_canonicalize_key_token(fname, "threads", row.get("threads", ""), row_idx) or "0")
-        if threads > 1:
-            return frozenset({
-                "prog_total_gbps",
-                "prog_add_p50_us",
-                "prog_add_p99_us",
-                "prog_add_p999_us",
-                "prog_post_last_p50_us",
-                "prog_post_last_p99_us",
-                "prog_total_p50_us",
-            })
-        return frozenset()
-
-    if fname == "serval_diode.csv":
-        role = (row.get("role") or "").strip()
-        if role == "receiver":
-            return frozenset({"setup_us", "rebase_us", "cold_first_batch_us"})
-        if role == "sender":
+    if fname in ("r4_stage3_multi_isa_sr_ab.csv", "r4_stage1_sfu_multistream.csv"):
+        op = (row.get("operation") or "").strip()
+        if op == "Encode":
+            return frozenset({"recovered_media_GBps"})
+        if op in ("Decode", "SFU_Relay"):
             return frozenset()
-        raise GateFailure(f"Unregistered role={role!r} in {fname} row {row_idx}")
-
-    if fname == "serval_mode1_scaling.csv":
-        if st == "skipped_slow":
-            return frozenset({
-                "encode_gbps",
-                "decode_gbps",
-                "setup_us_p50",
-                "encode_us_p50",
-                "encode_us_p99",
-                "decode_us_p50",
-                "decode_us_p99",
-            })
-        return frozenset()
-
-    if fname == "next_wave_highlights.csv":
-        if st == "unsupported_W":
-            return frozenset({
-                "encode_gbps",
-                "decode_gbps",
-                "throughput_metric",
-                "median_us",
-                "p10_us",
-                "p90_us",
-                "virtual_bytes",
-                "resident_bytes",
-            })
-        feat = (row.get("feature") or "").strip()
-        op = (row.get("op") or "").strip()
-        if feat == "NW-1_M2_Scale" and op == "enc_dec_stream":
-            return frozenset({"virtual_bytes", "resident_bytes"})
-        if feat == "NW-1_RSS" and op == "hot_rss":
-            return frozenset({"encode_gbps", "decode_gbps", "median_us", "p10_us", "p90_us"})
-        if feat in ("NW-4_2A", "NW-4_2B"):
-            if op == "plan_init":
-                return frozenset({"encode_gbps", "decode_gbps", "resident_bytes"})
-            if op in ("oneshot_decode", "plan_stripe"):
-                return frozenset({"encode_gbps", "resident_bytes"})
-        if feat == "NW-4_EXP7" and op in ("c2m", "m2c"):
-            return frozenset({"decode_gbps", "virtual_bytes", "resident_bytes"})
-        raise GateFailure(f"Unregistered feature/op ({feat!r}/{op!r}) in {fname} row {row_idx}")
-
+        raise GateFailure(f"Unregistered operation={op!r} in {fname} row {row_idx}")
     return frozenset()
 
 
@@ -1608,20 +1658,90 @@ def _parse_and_validate_metric_cell(
     return mv
 
 
+def _is_retired_archive_row(fname: str, row: Dict[str, str], row_idx: int) -> bool:
+    """Classify a CSV row as active unified vs retired archive using the explicit frozen mapping."""
+    if fname == "serval_v2_benchmarks.csv":
+        suite = (row.get("suite") or "").strip()
+        if suite in ACTIVE_UNIFIED_V2_SUITES:
+            return False
+        if suite in RETIRED_ARCHIVE_V2_SUITES:
+            return True
+        raise GateFailure(f"Unclassified suite={suite!r} at {fname} row {row_idx}")
+    if fname in ("r4_stage3_multi_isa_sr_ab.csv", "r4_stage1_sfu_multistream.csv"):
+        eng = (row.get("engine") or "").strip()
+        if eng in ACTIVE_UNIFIED_UEP_ENGINES:
+            return False
+        if eng in RETIRED_ARCHIVE_UEP_ENGINES:
+            return True
+        raise GateFailure(f"Unclassified engine={eng!r} at {fname} row {row_idx}")
+    return False
+
+
+def _resolve_active_csv_specs(
+    results_dir: Path,
+) -> List[Tuple[Path, str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]]:
+    """Resolve ALL mandatory canonical 0x11D Serval CSVs (never silently omitting UEP/MT/cold CSVs!)."""
+    specs: List[Tuple[Path, str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]] = []
+    for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
+        cpath = results_dir / fname
+        if not cpath.is_file():
+            raise GateFailure(f"Missing mandatory canonical benchmark CSV: {cpath}")
+        specs.append((cpath, fname, key_cols, req_cols, tput_cols))
+    for uep_fname, uep_keys, uep_req, uep_tput in UEP_MANDATORY_CSV_SPECS:
+        if (results_dir / uep_fname).is_file():
+            specs.append((results_dir / uep_fname, uep_fname, uep_keys, uep_req, uep_tput))
+        else:
+            sib = results_dir.parent / "simulations" / "uep_eval" / "results" / uep_fname
+            if not sib.is_file():
+                raise GateFailure(
+                    f"Missing mandatory UEP/multi-thread/cache-regime CSV {uep_fname} "
+                    f"(checked {results_dir / uep_fname} and {sib})"
+                )
+            specs.append((sib, uep_fname, uep_keys, uep_req, uep_tput))
+    return specs
+
+
+REQUIRED_THREAD_CACHE_CELLS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("1T", "L1_L2_warm"),
+    ("1T", "Cold_SFU_32x"),
+    ("MT", "L1_L2_warm"),
+    ("MT", "Cold_SFU_32x"),
+})
+REQUIRED_UEP_OPERATIONS: FrozenSet[str] = frozenset({"Encode", "Decode", "SFU_Relay"})
+
+
 def check_results_dir(
     results_dir: Path,
     loss_cliff_min_ratio: float = FROZEN_LOSS_CLIFF_MIN_RATIO,
+    *,
+    allow_historical_baseline: bool = False,
 ) -> List[str]:
     notes: List[str] = []
     total_rows = 0
     active_verified_rows = 0
-    verified_flag_rows = 0
-    montecarlo_rows = 0
     inactive_rows = 0
     checked_loss_pairs = 0
+    checked_active_l99_pairs = 0
+    checked_active_m2_loss_pairs = 0
     single_point_l99_groups = 0
-    for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
-        cpath = results_dir / fname
+    saw_retired_rows = False
+    seen_active_v2_suites: Set[str] = set()
+    seen_active_uep_engines: Set[str] = set()
+
+    # Joint coverage maps (P0-01: never accumulate threads, caches, ops, or ISAs independently!)
+    v2_joint_thread_cache: Dict[str, Set[Tuple[str, str]]] = {}
+    baseline_sfu_thread_cache: Dict[str, Set[Tuple[str, str]]] = {}
+    uep_joint_cell_isas: Dict[Tuple[str, str, str, str], Set[str]] = {}
+
+    v2_suite_windows: Dict[str, Set[str]] = {}
+    v2_suite_isas: Dict[str, Set[str]] = {}
+    v2_suite_losses: Dict[str, Set[int]] = {}
+    v2_suite_reorders: Set[str] = set()
+    v2_suite_cadences: Set[str] = set()
+    v2_suite_bursts: Set[str] = set()
+
+    resolved_specs = _resolve_active_csv_specs(results_dir)
+    for cpath, fname, key_cols, req_cols, tput_cols in resolved_specs:
         known_cols = _known_schema_columns(fname, key_cols, tput_cols)
         rows = load_csv_rows(cpath, req_cols, expected_schema_cols=known_cols)
         total_rows += len(rows)
@@ -1637,17 +1757,12 @@ def check_results_dir(
             _st, is_active = _validate_row_status_and_verified(fname, r, idx)
             if is_active:
                 active_verified_rows += 1
-                if fname == "serval_montecarlo.csv":
-                    montecarlo_rows += 1
-                else:
-                    verified_flag_rows += 1
             else:
                 inactive_rows += 1
 
-            row_tput_cols, row_lat_cols = _row_metric_columns(fname, r, tput_cols, lat_cols_base, idx)
             exp_zeros = _expected_zero_metric_columns(fname, r, idx)
             has_positive_metric = False
-            for mc in row_tput_cols:
+            for mc in tput_cols:
                 ms = (r.get(mc) or "").strip()
                 if ms:
                     mv = _parse_and_validate_metric_cell(
@@ -1657,7 +1772,7 @@ def check_results_dir(
                         has_positive_metric = True
                 elif fname != "serval_v2_benchmarks.csv":
                     raise GateFailure(f"Blank throughput metric {mc} at {fname} row {idx}")
-            for mc in row_lat_cols:
+            for mc in lat_cols_base:
                 ms = (r.get(mc) or "").strip()
                 if ms:
                     mv = _parse_and_validate_metric_cell(
@@ -1671,9 +1786,51 @@ def check_results_dir(
             if is_active and not has_positive_metric:
                 raise GateFailure(f"{fname} row {idx} ({rk}) has zero strictly positive throughput or latency metrics")
 
+            if _is_retired_archive_row(fname, r, idx):
+                if not allow_historical_baseline:
+                    raise GateFailure(
+                        f"Retired historical archive row {rk} at {fname} row {idx} is forbidden in candidate results; "
+                        f"archive exemptions apply strictly to baseline validation"
+                    )
+                saw_retired_rows = True
+            else:
+                if fname == "serval_v2_benchmarks.csv":
+                    sn = r["suite"].strip()
+                    seen_active_v2_suites.add(sn)
+                    v2_suite_isas.setdefault(sn, set()).add(r["isa"].strip())
+                    w_tok = _canonicalize_key_token(fname, "W", r.get("W", ""), idx)
+                    if w_tok:
+                        v2_suite_windows.setdefault(sn, set()).add(w_tok)
+                    l_tok = _canonicalize_key_token(fname, "loss", r.get("loss", ""), idx)
+                    if l_tok:
+                        v2_suite_losses.setdefault(sn, set()).add(int(l_tok, 10))
+                    if sn == "m2":
+                        v2_suite_reorders.add(_canonicalize_key_token(fname, "reorder", r.get("reorder", ""), idx))
+                    elif sn == "r4":
+                        v2_suite_cadences.add(_canonicalize_key_token(fname, "cadence", r.get("cadence", ""), idx))
+                    elif sn == "t32":
+                        v2_suite_bursts.add(_canonicalize_key_token(fname, "burst", r.get("burst", ""), idx))
+                    th_tok = "1" if "threads" not in r else _canonicalize_key_token(fname, "threads", r.get("threads", ""), idx)
+                    cr_tok = "L1_L2_warm" if "cache_regime" not in r else (r.get("cache_regime") or "").strip()
+                    t_bucket = "1T" if int(th_tok, 10) == 1 else "MT"
+                    v2_joint_thread_cache.setdefault(sn, set()).add((t_bucket, cr_tok))
+                elif fname in ("r4_stage3_multi_isa_sr_ab.csv", "r4_stage1_sfu_multistream.csv"):
+                    eng = r["engine"].strip()
+                    op = r["operation"].strip()
+                    seen_active_uep_engines.add(eng)
+                    th_i = int(_canonicalize_key_token(fname, "threads", r.get("threads", ""), idx), 10)
+                    t_reg = "1T" if th_i == 1 else "MT"
+                    creg = (r.get("cache_regime") or "").strip()
+                    isa_tok = r["isa"].strip()
+                    if creg and isa_tok:
+                        uep_joint_cell_isas.setdefault((eng, op, t_reg, creg), set()).add(isa_tok)
+                    # Cross-CSV SFU inheritance is restricted strictly to historical baseline validation!
+                    if allow_historical_baseline and eng == "V2_STREAM_R4" and creg:
+                        mapped_fam = "r4" if op == "Encode" else ("m2" if op == "Decode" else "")
+                        if mapped_fam:
+                            baseline_sfu_thread_cache.setdefault(mapped_fam, set()).add((t_reg, creg))
+
         if fname == "serval_v2_benchmarks.csv":
-            # Enforce registered v2 suites and complete per-suite required columns (PUB-P2-5),
-            # while allowing the dedicated loss-indexed blank-throughput diagnostic to run cleanly.
             for r_idx, r in enumerate(rows, 1):
                 sname = (r.get("suite") or "").strip()
                 if sname not in V2_SUITE_REQUIRED_COLS:
@@ -1696,21 +1853,19 @@ def check_results_dir(
                         f"Incomplete v2 suite={sname!r} row {r_idx} in {fname}: "
                         f"missing required columns {missing_suite_cols}"
                     )
-            # Enforce L99 >= 0.70 * L_ref across all multi-point (suite, isa, K, W, S, reorder, cadence, burst)
-            # loss curves (including decoder-only rows where enc_gbs is blank), pin reference-free L99 exemptions
-            # strictly to HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS (R44-P2-2), and reject duplicate numeric losses
-            # within any group (R44-P2-3).
-            by_group: Dict[Tuple[str, ...], Dict[int, Tuple[float, float]]] = {}
+
+            by_group: Dict[Tuple[str, ...], Dict[int, Tuple[float, float, float]]] = {}
             for r_idx, r in enumerate(rows, 1):
                 loss_s = _canonicalize_key_token(fname, "loss", r.get("loss", ""), r_idx)
                 if not loss_s:
                     continue
                 enc_s = (r.get("enc_gbs") or "").strip()
                 dec_s = (r.get("dec_gbs") or "").strip()
-                if not enc_s and not dec_s:
-                    raise GateFailure(
-                        f"Loss-indexed row {r_idx} (loss={loss_s}) in {fname} missing both enc_gbs and dec_gbs"
-                    )
+                rep_ns_s = (r.get("add_rep_p50_ns") or "").strip()
+                s_bytes = float(_canonicalize_key_token(fname, "S", r.get("S", ""), r_idx))
+                rep_tput = (s_bytes / float(rep_ns_s)) if (rep_ns_s and float(rep_ns_s) > 0.0) else 0.0
+                th_k = "1" if "threads" not in r else _canonicalize_key_token(fname, "threads", r.get("threads", ""), r_idx)
+                cr_k = "L1_L2_warm" if "cache_regime" not in r else (r.get("cache_regime") or "").strip()
                 gkey = (
                     r["suite"].strip(),
                     r["isa"].strip(),
@@ -1720,6 +1875,8 @@ def check_results_dir(
                     _canonicalize_key_token(fname, "reorder", r.get("reorder", ""), r_idx),
                     _canonicalize_key_token(fname, "cadence", r.get("cadence", ""), r_idx),
                     _canonicalize_key_token(fname, "burst", r.get("burst", ""), r_idx),
+                    th_k,
+                    cr_k,
                 )
                 loss_int = int(loss_s, 10)
                 grp_map = by_group.setdefault(gkey, {})
@@ -1728,20 +1885,53 @@ def check_results_dir(
                 grp_map[loss_int] = (
                     float(enc_s) if enc_s else 0.0,
                     float(dec_s) if dec_s else 0.0,
+                    rep_tput,
                 )
             for gkey, lmap in by_group.items():
-                if 99 in lmap:
-                    enc99, dec99 = lmap[99]
+                if gkey[0] == "m2":
+                    if 99 in lmap:
+                        if 10 not in lmap:
+                            raise GateFailure(f"Active m2 L99 group {gkey} missing mandatory L10 reference row")
+                        _, _, rep99 = lmap[99]
+                        _, _, rep10 = lmap[10]
+                        checked_active_l99_pairs += 1
+                        checked_loss_pairs += 1
+                        if rep99 < loss_cliff_min_ratio * rep10:
+                            raise GateFailure(
+                                f"Active m2 L99/L10 loss cliff on {gkey}: "
+                                f"L99={rep99:.4f} GB/s < {loss_cliff_min_ratio:.2f} * L10={rep10:.4f} GB/s"
+                            )
+                    if len(lmap) >= 2:
+                        sorted_losses = sorted(lmap)
+                        for i_lo, lo_l in enumerate(sorted_losses):
+                            _, _, rep_lo = lmap[lo_l]
+                            if lo_l <= 0 or rep_lo <= 0.0:
+                                raise GateFailure(f"Active m2 group {gkey} has non-positive L{lo_l} repair throughput")
+                            for hi_l in sorted_losses[i_lo + 1:]:
+                                _, _, rep_hi = lmap[hi_l]
+                                checked_active_m2_loss_pairs += 1
+                                if rep_hi < loss_cliff_min_ratio * rep_lo:
+                                    raise GateFailure(
+                                        f"Active streaming m2 decode loss cliff on {gkey}: "
+                                        f"L{hi_l} rep_tput={rep_hi:.4f} GB/s < "
+                                        f"{loss_cliff_min_ratio:.2f} * L{lo_l} rep_tput={rep_lo:.4f} GB/s"
+                                    )
+                elif 99 in lmap:
+                    enc99, dec99, _ = lmap[99]
                     refs_present = [rl for rl in (5, 10, 50) if rl in lmap]
                     if not refs_present:
-                        if len(lmap) == 1 and gkey in HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS:
+                        if (
+                            allow_historical_baseline
+                            and len(lmap) == 1
+                            and gkey[:8] in HISTORICAL_PORTABILITY_SINGLE_L99_GROUPS
+                        ):
                             single_point_l99_groups += 1
                             continue
                         raise GateFailure(
                             f"L99 group {gkey} (losses={sorted(lmap)}) missing required reference loss in {{5, 10, 50}}"
                         )
                     for ref_loss in refs_present:
-                        enc_ref, dec_ref = lmap[ref_loss]
+                        enc_ref, dec_ref, _ = lmap[ref_loss]
                         if (enc99 > 0.0 and enc_ref <= 0.0) or (dec99 > 0.0 and dec_ref <= 0.0):
                             raise GateFailure(
                                 f"L99 group {gkey} reference L{ref_loss} missing usable throughput metric matching L99"
@@ -1757,14 +1947,76 @@ def check_results_dir(
                                 f"Decode loss cliff on {gkey}: L99={dec99:.4f} < "
                                 f"{loss_cliff_min_ratio:.2f} * L{ref_loss}={dec_ref:.4f}"
                             )
+            if checked_active_m2_loss_pairs == 0:
+                raise GateFailure("serval_v2_benchmarks.csv contains 0 active streaming m2 multi-loss pairs")
             if checked_loss_pairs == 0:
-                raise GateFailure("serval_v2_benchmarks.csv contains 0 multi-loss L99 reference pairs")
+                raise GateFailure("serval_v2_benchmarks.csv contains 0 L99 reference pairs")
+            if (not allow_historical_baseline or not saw_retired_rows) and checked_active_l99_pairs == 0:
+                raise GateFailure(
+                    "Active unified serval_v2_benchmarks.csv missing mandatory active m2 L99/L10 reference pair"
+                )
+
+    missing_v2 = sorted(ACTIVE_UNIFIED_V2_SUITES - seen_active_v2_suites)
+    if missing_v2:
+        raise GateFailure(f"Results matrix missing active unified suite(s): {missing_v2}")
+    missing_uep = sorted(ACTIVE_UNIFIED_UEP_ENGINES - seen_active_uep_engines)
+    if missing_uep:
+        raise GateFailure(f"Results matrix missing active unified UEP/R4 engine(s): {missing_uep}")
+
+    # Enforce per-suite operating-point breadth in serval_v2_benchmarks.csv
+    if len(v2_suite_windows.get("m2", set())) < 4 or len(v2_suite_losses.get("m2", set())) < 4 or not ({"0", "16"} <= v2_suite_reorders):
+        raise GateFailure(
+            f"Incomplete m2 streaming matrix coverage: W={sorted(v2_suite_windows.get('m2', set()))}, "
+            f"losses={sorted(v2_suite_losses.get('m2', set()))}, reorders={sorted(v2_suite_reorders)}"
+        )
+    if len(v2_suite_windows.get("r4", set())) < 4 or not ({"4", "10"} <= v2_suite_cadences):
+        raise GateFailure(
+            f"Incomplete r4 streaming matrix coverage: W={sorted(v2_suite_windows.get('r4', set()))}, "
+            f"cadences={sorted(v2_suite_cadences)}"
+        )
+    if not ({"1", "2", "3"} <= v2_suite_bursts) or len(v2_suite_isas.get("t32", set())) < 6:
+        raise GateFailure(
+            f"Incomplete t32 burst/ISA matrix coverage: bursts={sorted(v2_suite_bursts)}, "
+            f"isas={sorted(v2_suite_isas.get('t32', set()))}"
+        )
+
+    # Enforce full 4D joint (engine x operation x threads_bucket x cache_regime x >=6 ISAs) on all active UEP/R4 engines!
+    for uep_eng in sorted(ACTIVE_UNIFIED_UEP_ENGINES):
+        for req_op in sorted(REQUIRED_UEP_OPERATIONS):
+            for req_tc in sorted(REQUIRED_THREAD_CACHE_CELLS):
+                cell_isas = uep_joint_cell_isas.get((uep_eng, req_op, req_tc[0], req_tc[1]), set())
+                if len(cell_isas) < 6:
+                    raise GateFailure(
+                        f"Engine {uep_eng!r} missing joint ({req_op}, {req_tc[0]}, {req_tc[1]}) multi-ISA coverage "
+                        f"(expected >= 6 ISAs, saw {len(cell_isas)}: {sorted(cell_isas)})"
+                    )
+
+    # Enforce joint 2x2 {(1T, L1_L2_warm), (1T, Cold_SFU_32x), (MT, L1_L2_warm), (MT, Cold_SFU_32x)} on v2 suites!
+    # On candidates (not allow_historical_baseline), ALL THREE suites (m2, r4, t32) MUST satisfy all 4 joint cells
+    # directly inside serval_v2_benchmarks.csv without inheriting from fixed SFU rows!
+    if not allow_historical_baseline or not saw_retired_rows:
+        for v2_sn in ("m2", "r4", "t32"):
+            seen_tc = v2_joint_thread_cache.get(v2_sn, set())
+            missing_tc = sorted(REQUIRED_THREAD_CACHE_CELLS - seen_tc)
+            if missing_tc:
+                raise GateFailure(
+                    f"Suite {v2_sn!r} in serval_v2_benchmarks.csv missing direct joint (threads, cache_regime) cell(s) "
+                    f"{missing_tc} (saw {sorted(seen_tc)})"
+                )
+    else:
+        for v2_sn in ("m2", "r4"):
+            seen_tc = v2_joint_thread_cache.get(v2_sn, set()) | baseline_sfu_thread_cache.get(v2_sn, set())
+            missing_tc = sorted(REQUIRED_THREAD_CACHE_CELLS - seen_tc)
+            if missing_tc:
+                raise GateFailure(
+                    f"Baseline engine {v2_sn!r} missing joint (threads, cache_regime) cell(s) {missing_tc}"
+                )
+
     notes.append(
-        f"Validated {len(CANONICAL_CSV_SPECS)} canonical CSVs "
-        f"({total_rows} total rows: {active_verified_rows} active verified "
-        f"[{verified_flag_rows} verified=1 + {montecarlo_rows} montecarlo] + "
-        f"{inactive_rows} historical inactive verified=0; "
-        f"{checked_loss_pairs} L99 ref pairs + {single_point_l99_groups} pinned portability L99 rows, 0 loss cliffs)"
+        f"Validated {len(resolved_specs)} mandatory 0x11D CSV(s) "
+        f"({total_rows} total rows: {active_verified_rows} active verified + {inactive_rows} inactive; "
+        f"joint per-engine (1T/MT x warm/cold) verified; {checked_active_m2_loss_pairs} active m2 loss pairs + "
+        f"{checked_loss_pairs} L99 ref pairs, 0 loss cliffs)"
     )
     return notes
 
@@ -1778,13 +2030,35 @@ def compare_results_dirs(
         raise GateFailure(
             f"Invalid max_noise_pct={max_noise_pct!r}: must be finite and within [0.0, {FROZEN_MAX_NOISE_PCT:.1f}]"
         )
-    check_results_dir(base_dir)
-    check_results_dir(cand_dir)
+    if not base_dir.is_dir():
+        raise GateFailure(f"Baseline results directory does not exist: {base_dir}")
+    if not cand_dir.is_dir():
+        raise GateFailure(f"Candidate results directory does not exist: {cand_dir}")
+    if os.path.samefile(base_dir, cand_dir) or base_dir.resolve() == cand_dir.resolve():
+        raise GateFailure(
+            f"Refusing self-comparison: baseline ({base_dir}) and candidate ({cand_dir}) refer to the identical directory"
+        )
+
+    # Historical exemptions apply strictly to baseline validation; candidate validation is unconditionally active-only!
+    check_results_dir(base_dir, allow_historical_baseline=True)
+    check_results_dir(cand_dir, allow_historical_baseline=False)
+
+    base_specs = _resolve_active_csv_specs(base_dir)
+    cand_by_name = {fn: cp for cp, fn, *_ in _resolve_active_csv_specs(cand_dir)}
     compared_cells = 0
-    for fname, key_cols, req_cols, tput_cols in CANONICAL_CSV_SPECS:
+    mapped_retired_rows = 0
+    for b_path, fname, key_cols, req_cols, tput_cols in base_specs:
+        if fname not in cand_by_name:
+            raise GateFailure(f"Candidate results missing required baseline CSV {fname}")
+        c_path = cand_by_name[fname]
+        if os.path.samefile(b_path, c_path) or b_path.resolve() == c_path.resolve():
+            raise GateFailure(
+                f"Candidate CSV {c_path} resolves or links to the identical file as baseline CSV {b_path}; "
+                f"refusing self-comparison"
+            )
         known_cols = _known_schema_columns(fname, key_cols, tput_cols)
-        b_rows = load_csv_rows(base_dir / fname, req_cols, expected_schema_cols=known_cols)
-        c_rows = load_csv_rows(cand_dir / fname, req_cols, expected_schema_cols=known_cols)
+        b_rows = load_csv_rows(b_path, req_cols, expected_schema_cols=known_cols)
+        c_rows = load_csv_rows(c_path, req_cols, expected_schema_cols=known_cols)
         c_map: Dict[Tuple[str, ...], Tuple[int, Dict[str, str]]] = {}
         for c_idx, cr_item in enumerate(c_rows, 1):
             ck = _canonical_row_key(fname, key_cols, cr_item, c_idx)
@@ -1794,8 +2068,16 @@ def compare_results_dirs(
         lat_cols_base = CANONICAL_CSV_LATENCY_COLS.get(fname, ())
         for row_i, br in enumerate(b_rows, 1):
             k = _canonical_row_key(fname, key_cols, br, row_i)
+            is_retired = _is_retired_archive_row(fname, br, row_i)
             if k not in c_map:
-                raise GateFailure(f"Ratchet violation: deleted baseline row {k} from {fname}")
+                if is_retired:
+                    mapped_retired_rows += 1
+                    continue
+                raise GateFailure(f"Ratchet violation: deleted active baseline row {k} from {fname}")
+            if is_retired:
+                raise GateFailure(
+                    f"Candidate retained retired historical row {k} in {fname}; candidate CSVs must be active-only"
+                )
             c_idx, cr = c_map[k]
 
             st_b, b_active = _validate_row_status_and_verified(fname, br, row_i)
@@ -1817,11 +2099,10 @@ def compare_results_dirs(
                         f"Workload mismatch on {fname} row {k} column {wcol!r}: base={bw!r}, cand={cw!r}"
                     )
 
-            row_tput_cols, row_lat_cols = _row_metric_columns(fname, br, tput_cols, lat_cols_base, row_i)
             b_exp_zeros = _expected_zero_metric_columns(fname, br, row_i)
             c_exp_zeros = _expected_zero_metric_columns(fname, cr, c_idx)
             row_compared = 0
-            for metric in row_tput_cols:
+            for metric in tput_cols:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
                 if not bs:
@@ -1852,7 +2133,7 @@ def compare_results_dirs(
                         f"Unexpected nonzero throughput metric {metric} on inactive cell {k} in {fname}: "
                         f"base=0.0, cand={c_val:.4f}"
                     )
-            for metric in row_lat_cols:
+            for metric in lat_cols_base:
                 bs = (br.get(metric) or "").strip()
                 cs = (cr.get(metric) or "").strip()
                 if not bs:
@@ -1885,11 +2166,11 @@ def compare_results_dirs(
                     )
             if b_active and row_compared == 0:
                 raise GateFailure(f"Uncovered canonical row {k} in {fname}: 0 metrics compared")
-    return [f"Baseline vs candidate CSV comparison PASS ({compared_cells} metric cells within {max_noise_pct:.1f}%)"]
+    return [f"Baseline vs candidate CSV comparison PASS ({compared_cells} metric cells within {max_noise_pct:.1f}%, {mapped_retired_rows} retired archive rows mapped)"]
 
 
 # ---------------------------------------------------------------------------
-# 5. Deterministic 36-Case Self-Test Suite (`--self-test`)
+# 5. Deterministic Fail-Closed Self-Test Suite (`--self-test`)
 # ---------------------------------------------------------------------------
 
 
@@ -1909,36 +2190,84 @@ def copy_minimal_repo_fixture(src_repo: Path, dst_repo: Path) -> None:
     shutil.copy2(src_repo / "AGENTS.md", dst_repo / "AGENTS.md")
     shutil.copytree(src_repo / "include", dst_repo / "include")
     shutil.copytree(src_repo / "src", dst_repo / "src")
+    shutil.copytree(src_repo / "cmake", dst_repo / "cmake")
+    shutil.copytree(src_repo / "tests", dst_repo / "tests")
     shutil.copytree(src_repo / "results", dst_repo / "results")
+    dst_uep = dst_repo / "simulations/uep_eval/results"
+    dst_uep.mkdir(parents=True, exist_ok=True)
+    for uep_fn in ("r4_stage3_multi_isa_sr_ab.csv", "r4_stage1_sfu_multistream.csv"):
+        uep_csv = src_repo / "simulations/uep_eval/results" / uep_fn
+        if uep_csv.is_file():
+            shutil.copy2(uep_csv, dst_uep / uep_csv.name)
 
 
 def run_self_tests(repo_root: Path) -> List[str]:
     passed: List[str] = []
 
-    # Case 1: Clean live source & live results directory pass
+    # Case 1: Clean live source, baseline results check, and fail-closed self-comparison rejection
     check_source_tree(repo_root)
-    check_results_dir(repo_root / "results")
-    compare_results_dirs(repo_root / "results", repo_root / "results")
-    passed.append("01_clean_live_source_and_results_pass")
+    check_results_dir(repo_root / "results", allow_historical_baseline=True)
+    expect_gate_failure(
+        "01b_same_dir_self_compare_rejected",
+        lambda: compare_results_dirs(repo_root / "results", repo_root / "results"),
+        "self-comparison",
+    )
+    assert_matching_bench_work(
+        "01c_equal_work_ok",
+        "bench_serval suite=r4 W=1024 S=1408 cadence=4 rollovers_done=3 emits=192 add_total=768 verified=0\n",
+        "bench_serval suite=r4 W=1024 S=1408 cadence=4 rollovers_done=3 emits=192 add_total=768 verified=0\n",
+    )
+    expect_gate_failure(
+        "01d_unequal_pmu_work_rejected",
+        lambda: assert_matching_bench_work(
+            "PMU:v2_r4",
+            "bench_serval suite=r4 W=1024 S=1408 cadence=4 rollovers_done=300 emits=19200 add_total=76800 late_rx_n=16 verified=0\n",
+            "bench_serval suite=r4 W=1024 S=1408 cadence=4 rollovers_done=3 emits=192 add_total=768 late_rx_n=0 verified=0\n",
+        ),
+        "Unequal benchmark invocation work",
+    )
+    with tempfile.TemporaryDirectory(prefix="serval_same_harness_") as sh_tmp:
+        sh_b = Path(sh_tmp) / "base_b"
+        sh_c = Path(sh_tmp) / "cand_b"
+        sh_b.mkdir()
+        sh_c.mkdir()
+        fake_bin = sh_c / "bench_serval"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        expect_gate_failure(
+            "01e_missing_base_so_rejected",
+            lambda: _prepare_same_harness_invocation(sh_b, sh_c, fake_bin),
+            "Common-harness parity requires shared libserval.so*",
+        )
+        (sh_b / "libserval.so.1.0.0").write_bytes(b"ELF")
+        (sh_c / "libserval.so.1.0.0").write_bytes(b"ELF")
+        expect_gate_failure(
+            "01f_static_bench_bin_rejected",
+            lambda: _prepare_same_harness_invocation(sh_b, sh_c, fake_bin),
+            "refusing separate-executable fallback",
+        )
+    passed.append("01_clean_live_source_results_and_self_compare_guards_pass")
 
     with tempfile.TemporaryDirectory(prefix="serval_gate_selftest_") as tmp:
         fix = Path(tmp) / "repo"
         fix.mkdir()
         copy_minimal_repo_fixture(repo_root, fix)
 
-        # Case 2: Seeded 0x11B polynomial in v2 source fails closed
         r4_cpp = fix / "src/internal/v2_stream/r4_stream.cpp"
         orig_r4 = r4_cpp.read_text(encoding="utf-8")
+
+        # Case 2: Seeded 0x11B polynomial fails closed
         r4_cpp.write_text(orig_r4 + "\nstatic constexpr unsigned kBadPoly = 0x11Bu;\n", encoding="utf-8")
         expect_gate_failure("02_banned_0x11b", lambda: check_source_tree(fix), "0x11B")
         r4_cpp.write_text(orig_r4, encoding="utf-8")
         passed.append("02_banned_0x11b_rejected")
 
-        # Case 3: Seeded block-fountain symbol fails closed
+        # Case 3: Seeded block-fountain & legacy v1/cheetah_rateless symbols fail closed
         r4_cpp.write_text(orig_r4 + "\nvoid mode1_fountain() {}\n", encoding="utf-8")
-        expect_gate_failure("03_banned_fountain", lambda: check_source_tree(fix), "block-fountain")
+        expect_gate_failure("03a_banned_fountain", lambda: check_source_tree(fix), "block-fountain")
+        r4_cpp.write_text(orig_r4 + "\nint cheetah_rateless = 1;\n", encoding="utf-8")
+        expect_gate_failure("03b_banned_legacy", lambda: check_source_tree(fix), "Banned legacy symbol")
         r4_cpp.write_text(orig_r4, encoding="utf-8")
-        passed.append("03_banned_block_fountain_rejected")
+        passed.append("03_banned_fountain_and_legacy_symbols_rejected")
 
         # Case 4: Seeded exception/RTTI token fails closed
         r4_cpp.write_text(orig_r4 + "\nvoid bad_exc() { try {} catch (...) {} }\n", encoding="utf-8")
@@ -1946,24 +2275,32 @@ def run_self_tests(repo_root: Path) -> List[str]:
         r4_cpp.write_text(orig_r4, encoding="utf-8")
         passed.append("04_banned_exception_rtti_rejected")
 
-        # Case 5: Seeded hot-path heap allocation in SIMD leaf / v2 engine fails closed
+        # Case 5: Seeded hot-path heap allocation in engine OR serval_c.cpp fails closed
         r4_cpp.write_text(orig_r4 + "\nvoid* bad_alloc() { return malloc(64); }\n", encoding="utf-8")
-        expect_gate_failure("05_hot_alloc", lambda: check_source_tree(fix), "Hot-path allocation")
+        expect_gate_failure("05a_hot_alloc_r4", lambda: check_source_tree(fix), "Hot-path allocation")
         r4_cpp.write_text(orig_r4, encoding="utf-8")
+        sc_cpp = fix / "src/serval_c.cpp"
+        orig_sc = sc_cpp.read_text(encoding="utf-8")
+        sc_cpp.write_text(orig_sc + "\nvoid* bad_c_alloc() { return calloc(1, 64); }\n", encoding="utf-8")
+        expect_gate_failure("05b_hot_alloc_c_api", lambda: check_source_tree(fix), "Hot-path allocation")
+        sc_cpp.write_text(orig_sc, encoding="utf-8")
         passed.append("05_hot_path_heap_alloc_rejected")
 
-        # Case 6: Seeded dead v2_stream dispatch_* slot fails closed
+        # Case 6: Seeded dead or drifted 17-op v2_stream dispatch_* slot fails closed
         disp_h = fix / "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp"
         orig_disp = disp_h.read_text(encoding="utf-8")
         disp_h.write_text(
             orig_disp + "\nstatic inline void dispatch_dead_gf4_shift_slot(int) {}\n",
             encoding="utf-8",
         )
-        expect_gate_failure("06_dead_v2_slot", lambda: check_source_tree(fix), "Dead v2_stream")
+        expect_gate_failure("06_drifted_v2_slot", lambda: check_source_tree(fix), "Expected exact 17")
+        mut_dead_disp = orig_disp.replace("dispatch_stream_uep_dot_gf32_1dst", "dispatch_stream_dead_unused_op", 1)
+        disp_h.write_text(mut_dead_disp, encoding="utf-8")
+        expect_gate_failure("06b_dead_v2_slot", lambda: check_source_tree(fix), "Dead v2_stream")
         disp_h.write_text(orig_disp, encoding="utf-8")
-        passed.append("06_dead_v2_dispatch_slot_rejected")
+        passed.append("06_exact_17_and_dead_stream_dispatch_slots_enforced")
 
-        # Case 7: Seeded nullptr KernelTable binding fails closed
+        # Case 7: Seeded nullptr or drifted 9-slot KernelTable binding fails closed
         k_sc = fix / "src/internal/kernels/kernels_scalar.cpp"
         orig_ksc = k_sc.read_text(encoding="utf-8")
         mut_ksc = re.sub(
@@ -1977,68 +2314,95 @@ def run_self_tests(repo_root: Path) -> List[str]:
         k_sc.write_text(orig_ksc, encoding="utf-8")
         passed.append("07_nullptr_kernel_table_slot_rejected")
 
-        # Case 8: Seeded missing documented-engine production caller (keeping definition intact!) fails closed (PUB-P2-11)
-        v2_disp_cpp = fix / "src/internal/v2_stream/v2_stream_dispatch.cpp"
-        orig_v2_disp_cpp = v2_disp_cpp.read_text(encoding="utf-8")
-        v2_disp_cpp.write_text(
-            orig_v2_disp_cpp.replace("t32_encoder_emit_repair", "t32_enc_removed_call"),
-            encoding="utf-8",
-        )
-        expect_gate_failure("08_missing_caller", lambda: check_source_tree(fix), "0 production callers")
-        v2_disp_cpp.write_text(orig_v2_disp_cpp, encoding="utf-8")
-        passed.append("08_missing_documented_caller_rejected")
+        # Case 8: Missing documented-engine callers (Cauchy overflow, Tiny renewal, Priority UEP) fail closed
+        sc_cpp.write_text(orig_sc.replace("r4_encoder_emit_cauchy_overflow", "r4_overflow_removed"), encoding="utf-8")
+        expect_gate_failure("08a_missing_overflow", lambda: check_source_tree(fix), "0 production callers")
+        sc_cpp.write_text(orig_sc.replace("t32_encoder_emit_next_repair", "t32_removed"), encoding="utf-8")
+        expect_gate_failure("08b_missing_tiny", lambda: check_source_tree(fix), "0 production callers")
+        sc_cpp.write_text(orig_sc.replace("uep_encoder_emit_request", "uep_removed"), encoding="utf-8")
+        expect_gate_failure("08c_missing_uep", lambda: check_source_tree(fix), "0 production callers")
+        sc_cpp.write_text(orig_sc, encoding="utf-8")
+        passed.append("08_missing_overflow_tiny_and_uep_callers_rejected")
 
-        # Case 9: Seeded M2-DEC stack frame > 2048 B and UEP stack >= 4096 B fail closed
+        # Case 9: Tightened M2-DEC <= 1824 B, UEP < 4096 B, and ALL-LIB-TUS <= 12288 B stack bounds enforced
         su_ok = Path(tmp) / "m2_dec_ok.su"
         su_bad = Path(tmp) / "m2_dec_bad.su"
-        su_ok.write_text("m2_dec.cpp:1298:10:fn\t1872\tstatic\n", encoding="utf-8")
-        su_bad.write_text("m2_dec.cpp:4234:10:fn\t2064\tstatic\n", encoding="utf-8")
+        su_ok.write_text("m2_dec.cpp:1298:10:fn\t1824\tstatic\n", encoding="utf-8")
+        su_bad.write_text("m2_dec.cpp:4234:10:fn\t1825\tstatic\n", encoding="utf-8")
         w, _ = check_m2_dec_stack_usage([su_ok], M2_DEC_MAX_STACK_BYTES_EXCLUSIVE)
-        if w != 1872:
-            raise GateFailure(f"Expected 1872, got {w}")
+        if w != 1824:
+            raise GateFailure(f"Expected 1824, got {w}")
         expect_gate_failure(
-            "09_m2_stack_2064",
+            "09a_m2_stack_1825",
             lambda: check_m2_dec_stack_usage([su_bad], M2_DEC_MAX_STACK_BYTES_EXCLUSIVE),
-            "2064 B",
+            "1825 B",
         )
-        uep_ok = Path(tmp) / "uep_stream_ok.su"
         uep_bad = Path(tmp) / "uep_stream_bad.su"
-        uep_ok.write_text("uep_stream.cpp:1176:10:fn\t1824\tdynamic,bounded\n", encoding="utf-8")
         uep_bad.write_text("uep_stream.cpp:1176:10:fn\t4096\tstatic\n", encoding="utf-8")
-        wu, _ = check_m2_dec_stack_usage([uep_ok], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE, label="UEP-STREAM")
-        if wu != 1824:
-            raise GateFailure(f"Expected 1824, got {wu}")
         expect_gate_failure(
             "09b_uep_stack_4096",
             lambda: check_m2_dec_stack_usage([uep_bad], UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE, label="UEP-STREAM"),
             "UEP-STREAM stack frame 4096 B",
         )
-        passed.append("09_m2_dec_2048_and_uep_4096_stack_bounds_enforced")
-
-        # Case 10: Seeded .text / .rodata budget or EP growth overflow fails closed
-        base_sec = {".text": 4198899, ".rodata": 248320}
-        check_section_budgets(base_sec, baseline_secs=base_sec, experimental_v2_on=False)
+        lib_bad = Path(tmp) / "lib_bad.su"
+        lib_bad.write_text("t32_stream.cpp:100:1:fn\t12289\tstatic\n", encoding="utf-8")
         expect_gate_failure(
-            "10_ep_text_growth",
-            lambda: check_section_budgets(
-                {".text": 4198963, ".rodata": 248320},
-                baseline_secs=base_sec,
-                experimental_v2_on=False,
-                max_ep_growth_bytes=0,
-            ),
-            "EP-only build .text grew",
+            "09c_lib_stack_12289",
+            lambda: check_m2_dec_stack_usage([lib_bad], ALL_TU_MAX_STACK_BYTES_EXCLUSIVE, label="ALL-LIB-TUS"),
+            "ALL-LIB-TUS stack frame 12289 B",
         )
-        passed.append("10_ep_section_growth_rejected")
+        passed.append("09_m2_1824_uep_4096_and_lib_12288_stack_bounds_enforced")
 
-        # Case 11: Seeded ABI symbol export mismatch (100/101 or 102/102) fails closed
-        if parse_audit_isa_abi_count("PASS: libserval.so=101/101 exports") != 101:
-            raise GateFailure("Expected 101 exports")
+        # Case 10: .text > 1.5 MB, .rodata > 320 KB, and +1 B zero-growth relative section limits fail closed
+        check_section_budgets(
+            {".text": 980_000, ".rodata": 176_000},
+            baseline_secs={".text": 980_000, ".rodata": 176_000},
+            enforce_zero_growth=True,
+        )
         expect_gate_failure(
-            "11_abi_99",
-            lambda: parse_audit_isa_abi_count("PASS: libserval.so=99/99 exports"),
+            "10a_text_over_1_5mb",
+            lambda: check_section_budgets({".text": 1_500_001, ".rodata": 178_816}),
+            "exceeds budget",
+        )
+        expect_gate_failure(
+            "10b_rodata_over_320kb",
+            lambda: check_section_budgets({".text": 1_004_266, ".rodata": 320_001}),
+            "exceeds budget",
+        )
+        expect_gate_failure(
+            "10c_text_plus_1b_zero_growth",
+            lambda: check_section_budgets(
+                {".text": 980_001, ".rodata": 176_000},
+                baseline_secs={".text": 980_000, ".rodata": 176_000},
+                enforce_zero_growth=True,
+            ),
+            "zero-growth limit",
+        )
+        expect_gate_failure(
+            "10d_rodata_plus_1b_zero_growth",
+            lambda: check_section_budgets(
+                {".text": 980_000, ".rodata": 176_001},
+                baseline_secs={".text": 980_000, ".rodata": 176_000},
+                enforce_zero_growth=True,
+            ),
+            "zero-growth limit",
+        )
+        passed.append("10_tightened_1_5mb_text_rodata_and_0b_zero_growth_enforced")
+
+        # Case 11: Seeded ABI symbol export mismatch (21/22 or 101/101) fails closed
+        if parse_audit_isa_abi_count("PASS: libserval.so=22/22 exports") != 22:
+            raise GateFailure("Expected 22 exports")
+        expect_gate_failure(
+            "11a_abi_21",
+            lambda: parse_audit_isa_abi_count("PASS: libserval.so=21/22 exports"),
             "ABI export count mismatch",
         )
-        passed.append("11_abi_export_mismatch_rejected")
+        expect_gate_failure(
+            "11b_abi_101",
+            lambda: parse_audit_isa_abi_count("PASS: libserval.so=101/101 exports"),
+            "ABI export count mismatch",
+        )
+        passed.append("11_exact_22_abi_export_count_enforced")
 
         # Case 12: Seeded perf stat instructions:u regression fails closed
         b_ins = parse_perf_stat_instructions_csv("10000000,,instructions:u,4123456,100.00,,\n")
@@ -2052,473 +2416,346 @@ def run_self_tests(repo_root: Path) -> List[str]:
         )
         passed.append("12_instructions_retired_regression_rejected")
 
-        # Case 13: Seeded paired interleaved A/B throughput regression fails closed
+        # Case 13: Paired interleaved A/B throughput regression & Student's t CI enforced
         evaluate_paired_ab_samples("r4", [5.00, 5.02, 4.99, 5.01], [5.01, 5.00, 5.00, 5.02], 2.0)
         expect_gate_failure(
-            "13_ab_reg",
+            "13a_ab_reg",
             lambda: evaluate_paired_ab_samples("r4", [5.00, 5.02, 4.99, 5.01], [4.80, 4.81, 4.79, 4.80], 2.0),
             "Paired A/B median regression",
         )
-        passed.append("13_paired_ab_regression_rejected")
-
-        # Case 14: Seeded deleted CSV row (ratchet violation) fails closed
-        cand_res = Path(tmp) / "cand_results"
-        shutil.copytree(fix / "results", cand_res)
-        v2_csv = cand_res / "serval_v2_benchmarks.csv"
-        orig_lines = v2_csv.read_text(encoding="utf-8").splitlines(keepends=True)
-        v2_csv.write_text("".join(orig_lines[:-1]), encoding="utf-8")
         expect_gate_failure(
-            "14_deleted_row",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Ratchet violation",
+            "13b_paired_ratio_reg",
+            lambda: evaluate_paired_ab_samples(
+                "r4", [90.0, 100.0, 110.0, 120.0, 130.0], [80.0, 140.0, 105.0, 110.0, 115.0], 2.0
+            ),
+            "Paired A/B median regression",
         )
-        v2_csv.write_text("".join(orig_lines), encoding="utf-8")
-        passed.append("14_deleted_csv_row_rejected")
+        evaluate_paired_ab_samples(
+            "r4", [100.0, 100.0, 100.0, 100.0, 100.0], [98.0, 98.0, 98.0, 98.0, 98.0], 2.0
+        )
+        passed.append("13_paired_ab_and_student_t_ci_enforced")
 
-        # Case 15: Seeded verified=0 CSV row fails closed
+        # Case 14: Full joint (1T/MT x warm/cold) matrix per engine, active m2 L99/L10, candidate archive ban,
+        #          and same-dir / sibling-fallback / hard-link self-comparison rejection (P0-01)
+        synth_base = Path(tmp) / "synth_base"
+        synth_cand = Path(tmp) / "synth_cand"
+        for sroot in (synth_base, synth_cand):
+            (sroot / "results").mkdir(parents=True)
+            (sroot / "simulations/uep_eval/results").mkdir(parents=True)
+
+        v2_hdr = (
+            "suite,isa,K,W,S,loss,reorder,cadence,burst,threads,cache_regime,"
+            "enc_gbs,dec_gbs,enc_p50_us,dec_p50_us,dec_p99_us,dec_cyc_per_pkt,"
+            "combined_ns,emit_p50_ns,emit_p99_ns,add_src_p50_ns,add_rep_p50_ns,dec_rep_p50_ns,"
+            "ws_bytes,enc_ws,dec_ws,logical_ram_bytes,ram_ratio,verified\n"
+        )
+        v2_hdr_cols = v2_hdr.rstrip("\r\n").split(",")
+        v2_dec_gbs_idx = v2_hdr_cols.index("dec_gbs")
+        v2_add_rep_idx = v2_hdr_cols.index("add_rep_p50_ns")
+        v2_emit_p50_idx = v2_hdr_cols.index("emit_p50_ns")
+        v2_loss_idx = v2_hdr_cols.index("loss")
+
+        isas6 = ("avx512_gfni", "avx512", "avx2_gfni", "avx2", "ssse3", "scalar")
+        synth_v2_rows: List[str] = [v2_hdr]
+        for isa_n in isas6:
+            for w_n in ("128", "1024", "4096", "8192"):
+                for reo_n in ("0", "16"):
+                    for loss_n, dec_g, rep_ns in (
+                        ("5", "6.90", "1100.0"),
+                        ("10", "6.20", "1000.0"),
+                        ("15", "4.80", "930.0"),
+                        ("25", "3.30", "810.0"),
+                        ("99", "1.80", "650.0"),
+                    ):
+                        if isa_n != "avx512_gfni" and (w_n != "128" or reo_n != "0" or loss_n not in ("10", "99")):
+                            continue
+                        synth_v2_rows.append(
+                            f"m2,{isa_n},,{w_n},1408,{loss_n},{reo_n},,,1,L1_L2_warm,,{dec_g},,,,,,,,30.0,{rep_ns},,,246080,1531200,,,1\n"
+                        )
+            for w_n in ("128", "1024", "4096", "8192"):
+                for cad_n in ("4", "10"):
+                    if isa_n != "avx512_gfni" and (w_n != "1024" or cad_n != "4"):
+                        continue
+                    synth_v2_rows.append(
+                        f"r4,{isa_n},,{w_n},1408,,,{cad_n},,1,L1_L2_warm,,,,,,,340.0,820.0,1100.0,130.0,,,,1718720,,,,1\n"
+                    )
+            for b_n in ("1", "2", "3"):
+                synth_v2_rows.append(
+                    f"t32,{isa_n},,64,64,,,,{b_n},1,L1_L2_warm,,,,,,,,130.0,160.0,20.0,,270.0,,5568,138432,,,1\n"
+                )
+        # Direct joint (1T/cold, MT/warm, MT/cold) rows for m2, r4, AND t32 inside serval_v2_benchmarks.csv!
+        for th_n, cr_n in (("1", "Cold_SFU_32x"), ("8", "L1_L2_warm"), ("8", "Cold_SFU_32x")):
+            synth_v2_rows.append(
+                f"m2,avx512_gfni,,128,1408,10,0,,,{th_n},{cr_n},,5.80,,,,,,,,34.0,1080.0,,,246080,1531200,,,1\n"
+            )
+            synth_v2_rows.append(
+                f"m2,avx512_gfni,,128,1408,99,0,,,{th_n},{cr_n},,1.75,,,,,,,,34.0,720.0,,,246080,1531200,,,1\n"
+            )
+            synth_v2_rows.append(
+                f"r4,avx512_gfni,,1024,1408,,,4,,{th_n},{cr_n},,,,,,,365.0,880.0,1160.0,140.0,,,,1718720,,,,1\n"
+            )
+            synth_v2_rows.append(
+                f"t32,avx512_gfni,,64,64,,,,2,{th_n},{cr_n},,,,,,,,140.0,180.0,23.0,,290.0,,5568,138432,,,1\n"
+            )
+
+        uep_hdr = (
+            "engine,operation,cache_regime,threads,streams_per_thread,total_concurrent_streams,"
+            "enc_ws_bytes,dec_ws_bytes,offered_media_GBps,mean_offered_GBps,ci95_offered_GBps,"
+            "recovered_media_GBps,wire_GBps,p50_us,p95_us,p99_us,p999_us,verified_pkts,isa,git_sha,bin_sha256\n"
+        )
+        uep_isas = ("Avx512Gfni", "Avx512", "Avx2Gfni", "Avx2", "Ssse3", "Scalar")
+        synth_s3_rows: List[str] = [uep_hdr]
+        synth_s1_rows: List[str] = [uep_hdr]
+        for eng_n in sorted(ACTIVE_UNIFIED_UEP_ENGINES):
+            for op_n in ("Encode", "Decode", "SFU_Relay"):
+                rec_v = "0" if op_n == "Encode" else "2.5000"
+                ver_p = "0" if op_n == "Encode" else "2400"
+                for cr_n, spt in (("L1_L2_warm", "1"), ("Cold_SFU_32x", "32")):
+                    for th_n in ("1", "8"):
+                        tot_s = str(int(th_n) * int(spt))
+                        synth_s1_rows.append(
+                            f"{eng_n},{op_n},{cr_n},{th_n},{spt},{tot_s},170112,410624,5.0000,4.9900,0.0100,{rec_v},6.2500,3.10,3.30,3.50,4.20,{ver_p},Avx512Gfni,deadbeef,cafebabe\n"
+                        )
+                        for u_isa in uep_isas:
+                            synth_s3_rows.append(
+                                f"{eng_n},{op_n},{cr_n},{th_n},{spt},{tot_s},170112,410624,5.0000,4.9900,0.0100,{rec_v},6.2500,3.10,3.30,3.50,4.20,{ver_p},{u_isa},deadbeef,cafebabe\n"
+                            )
+
+        for sroot in (synth_base, synth_cand):
+            (sroot / "results/serval_v2_benchmarks.csv").write_text("".join(synth_v2_rows), encoding="utf-8")
+            (sroot / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv").write_text("".join(synth_s3_rows), encoding="utf-8")
+            (sroot / "simulations/uep_eval/results/r4_stage1_sfu_multistream.csv").write_text("".join(synth_s1_rows), encoding="utf-8")
+
+        check_results_dir(synth_cand / "results")
+        compare_results_dirs(synth_base / "results", synth_cand / "results")
+
+        # 14a: Active-only candidate missing active m2 L99 rows MUST fail closed!
+        no_l99_rows = [synth_v2_rows[0]] + [ln for ln in synth_v2_rows[1:] if ",99," not in ln]
+        (synth_cand / "results/serval_v2_benchmarks.csv").write_text("".join(no_l99_rows), encoding="utf-8")
+        expect_gate_failure("14a_missing_active_l99", lambda: check_results_dir(synth_cand / "results"), "L99")
+
+        # 14b: Active-only candidate missing ONLY T32 1T/Cold (having 1T/warm, MT/warm, MT/cold) MUST fail closed!
+        no_t32_1t_cold = [
+            synth_v2_rows[0]
+        ] + [ln for ln in synth_v2_rows[1:] if not (ln.startswith("t32,") and ",1,Cold_SFU_32x," in ln)]
+        (synth_cand / "results/serval_v2_benchmarks.csv").write_text("".join(no_t32_1t_cold), encoding="utf-8")
+        expect_gate_failure("14b_missing_t32_joint_1t_cold", lambda: check_results_dir(synth_cand / "results"), "('1T', 'Cold_SFU_32x')")
+
+        # 14b2: Active-only candidate missing direct M2 MT/Cold in serval_v2_benchmarks.csv (even when V2_STREAM_R4 SFU exists) MUST fail closed!
+        no_m2_direct_cold = [
+            synth_v2_rows[0]
+        ] + [ln for ln in synth_v2_rows[1:] if not (ln.startswith("m2,") and ",Cold_SFU_32x," in ln)]
+        (synth_cand / "results/serval_v2_benchmarks.csv").write_text("".join(no_m2_direct_cold), encoding="utf-8")
+        expect_gate_failure("14b2_no_sfu_inheritance_on_cand", lambda: check_results_dir(synth_cand / "results"), "Suite 'm2'")
+        (synth_cand / "results/serval_v2_benchmarks.csv").write_text("".join(synth_v2_rows), encoding="utf-8")
+
+        # 14b3: UEP missing 1 ISA in a single joint (Encode, 1T, Cold_SFU_32x) cell MUST fail closed!
+        missing_one_joint_uep = [synth_s3_rows[0]] + [
+            ln for ln in synth_s3_rows[1:]
+            if not (ln.startswith("V2_UEP_GF16_M3,Encode,Cold_SFU_32x,1,") and ",Scalar," in ln)
+        ]
+        (synth_cand / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv").write_text(
+            "".join(missing_one_joint_uep), encoding="utf-8"
+        )
+        expect_gate_failure(
+            "14b3_missing_uep_joint_cell_isa",
+            lambda: check_results_dir(synth_cand / "results"),
+            "missing joint (Encode, 1T, Cold_SFU_32x) multi-ISA coverage",
+        )
+        (synth_cand / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv").write_text(
+            "".join(synth_s3_rows), encoding="utf-8"
+        )
+
+        # 14c (P1-R2-01): Independent synthetic active m2 L99/L10 loss cliff (<0.70x repair throughput) MUST fail closed!
+        l99_cliff_rows: List[str] = [synth_v2_rows[0]]
+        for ln in synth_v2_rows[1:]:
+            if ln.startswith("m2,avx512_gfni,,128,1408,99,0,"):
+                cols = ln.rstrip("\r\n").split(",")
+                cols[v2_add_rep_idx] = "2000.0"  # L10 is 1000.0 ns -> L99 rep_tput = 0.50x < 0.70x L10!
+                l99_cliff_rows.append(",".join(cols) + "\n")
+            else:
+                l99_cliff_rows.append(ln)
+        (synth_cand / "results/serval_v2_benchmarks.csv").write_text("".join(l99_cliff_rows), encoding="utf-8")
+        expect_gate_failure("14c_synth_active_l99_cliff", lambda: check_results_dir(synth_cand / "results"), "L99/L10 loss cliff")
+        (synth_cand / "results/serval_v2_benchmarks.csv").write_text("".join(synth_v2_rows), encoding="utf-8")
+
+        # 14d: Sibling directories resolving to the SAME fallback UEP CSV file OR hard-linked CSV MUST fail closed!
+        sib_parent = Path(tmp) / "sib_shared"
+        (sib_parent / "base_res").mkdir(parents=True)
+        (sib_parent / "cand_res").mkdir(parents=True)
+        (sib_parent / "simulations/uep_eval/results").mkdir(parents=True)
+        (sib_parent / "base_res/serval_v2_benchmarks.csv").write_text("".join(synth_v2_rows), encoding="utf-8")
+        (sib_parent / "cand_res/serval_v2_benchmarks.csv").write_text("".join(synth_v2_rows), encoding="utf-8")
+        (sib_parent / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv").write_text("".join(synth_s3_rows), encoding="utf-8")
+        (sib_parent / "simulations/uep_eval/results/r4_stage1_sfu_multistream.csv").write_text("".join(synth_s1_rows), encoding="utf-8")
+        expect_gate_failure(
+            "14d_sibling_shared_uep_fallback",
+            lambda: compare_results_dirs(sib_parent / "base_res", sib_parent / "cand_res"),
+            "identical file as baseline CSV",
+        )
+        hl_cand = Path(tmp) / "hl_cand"
+        (hl_cand / "results").mkdir(parents=True)
+        (hl_cand / "simulations/uep_eval/results").mkdir(parents=True)
+        os.link(synth_base / "results/serval_v2_benchmarks.csv", hl_cand / "results/serval_v2_benchmarks.csv")
+        (hl_cand / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv").write_text("".join(synth_s3_rows), encoding="utf-8")
+        (hl_cand / "simulations/uep_eval/results/r4_stage1_sfu_multistream.csv").write_text("".join(synth_s1_rows), encoding="utf-8")
+        expect_gate_failure(
+            "14d2_hardlink_self_compare",
+            lambda: compare_results_dirs(synth_base / "results", hl_cand / "results"),
+            "identical file as baseline CSV",
+        )
+
+        # Build self-contained synthetic historical fixture (independent of live repo results/*.csv after Step 2 refresh!)
+        hist_base = Path(tmp) / "hist_base"
+        (hist_base / "results").mkdir(parents=True)
+        (hist_base / "simulations/uep_eval/results").mkdir(parents=True)
+        hist_v2_rows = list(synth_v2_rows) + [
+            "pc,avx512_gfni,256,,1408,10,,,,1,L1_L2_warm,12.0,9.5,20.0,30.0,35.0,100.0,,,,,,,65536,,,360448,0.18,1\n",
+            "pc,avx512_gfni,256,,1408,99,,,,1,L1_L2_warm,11.5,9.0,21.0,31.0,36.0,105.0,,,,,,,65536,,,360448,0.18,1\n",
+        ]
+        (hist_base / "results/serval_v2_benchmarks.csv").write_text("".join(hist_v2_rows), encoding="utf-8")
+        (hist_base / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv").write_text("".join(synth_s3_rows), encoding="utf-8")
+        (hist_base / "simulations/uep_eval/results/r4_stage1_sfu_multistream.csv").write_text("".join(synth_s1_rows), encoding="utf-8")
+
+        # 14d3: Candidate retaining historical retired archive rows MUST fail closed even if ALL retired rows are retained!
+        expect_gate_failure(
+            "14d3_retired_rows_forbidden_in_candidate",
+            lambda: check_results_dir(hist_base / "results"),
+            "forbidden in candidate results",
+        )
+        cand_with_retired = Path(tmp) / "cand_with_retired"
+        shutil.copytree(hist_base / "results", cand_with_retired / "results")
+        shutil.copytree(hist_base / "simulations", cand_with_retired / "simulations")
+        expect_gate_failure(
+            "14d4_compare_rejects_retired_rows_in_candidate",
+            lambda: compare_results_dirs(hist_base / "results", cand_with_retired / "results"),
+            "forbidden in candidate results",
+        )
+
+        # 14e..14g: Ratchet deletion, unverified flag, and missing mandatory UEP CSV on active candidate
+        cand_res = synth_cand / "results"
+        v2_csv = cand_res / "serval_v2_benchmarks.csv"
+        orig_lines = list(synth_v2_rows)
+        v2_csv.write_text("".join([orig_lines[0]] + orig_lines[2:]), encoding="utf-8")
+        expect_gate_failure(
+            "14e_deleted_active_row",
+            lambda: compare_results_dirs(synth_base / "results", cand_res),
+            "Ratchet violation: deleted active baseline row",
+        )
         bad_ver = orig_lines[:-1] + [re.sub(r",1(\r?\n)$", r",0\1", orig_lines[-1])]
         v2_csv.write_text("".join(bad_ver), encoding="utf-8")
-        expect_gate_failure("15_unverified", lambda: check_results_dir(cand_res), "verified=")
+        expect_gate_failure("14f_unverified", lambda: check_results_dir(cand_res), "verified=")
         v2_csv.write_text("".join(orig_lines), encoding="utf-8")
-        passed.append("15_unverified_csv_row_rejected")
+        uep_s3 = synth_cand / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv"
+        uep_s3_bak = synth_cand / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv.bak"
+        uep_s3.rename(uep_s3_bak)
+        expect_gate_failure("14g_missing_mandatory_uep_csv", lambda: check_results_dir(cand_res), "Missing mandatory UEP")
+        uep_s3_bak.rename(uep_s3)
 
-        # Case 16: Seeded >5% throughput regression AND <0.70x L99 loss cliff fail closed
-        mut_rows: List[str] = [orig_lines[0]]
-        mutated = False
+        # 14h: Historical baseline (with retired archive rows) -> active-only unified candidate comparison PASSES!
+        hist_cmp_notes = compare_results_dirs(hist_base / "results", cand_res)
+        if not any("2 retired archive rows mapped" in n for n in hist_cmp_notes):
+            raise GateFailure(f"Expected 2 retired archive rows mapped in {hist_cmp_notes!r}")
+        passed.append("14_joint_matrix_active_l99_archive_ban_and_self_compare_enforced")
+
+        # Case 15 (incl. P1-R3-01 header-indexed column lookup on 29-column layout!):
+        # >5% throughput regression (M2-DEC & UEP), >5% R4 latency regression, and unweighted active m2 loss cliff fail closed
+        m2_cliff_rows: List[str] = [orig_lines[0]]
         for ln in orig_lines[1:]:
-            if ln.startswith("pc,avx512_gfni,1024,,1408,99,") and not mutated:
+            if ln.startswith("m2,avx512_gfni,,128,1408,25,0,"):
                 cols = ln.rstrip("\r\n").split(",")
-                # Drop enc_gbs from 4.2008 -> 2.5000 (triggers BOTH <0.70*L5 cliff AND >5% regression)
-                cols[9] = "2.5000"
-                mut_rows.append(",".join(cols) + "\n")
-                mutated = True
+                cols[v2_add_rep_idx] = "1800.0"  # L10 is 1000.0 ns -> L25 rep_tput = 0.55x < 0.70x!
+                m2_cliff_rows.append(",".join(cols) + "\n")
             else:
-                mut_rows.append(ln)
-        if not mutated:
-            raise GateFailure("Failed to locate pc L99 row")
-        v2_csv.write_text("".join(mut_rows), encoding="utf-8")
-        expect_gate_failure("16a_loss_cliff", lambda: check_results_dir(cand_res), "loss cliff")
-        # Also test pure 8% regression above 0.70 cliff
+                m2_cliff_rows.append(ln)
+        v2_csv.write_text("".join(m2_cliff_rows), encoding="utf-8")
+        expect_gate_failure("15a_loss_cliff", lambda: check_results_dir(cand_res), "loss cliff")
+        v2_csv.write_text("".join(orig_lines), encoding="utf-8")
+
         mut_rows2: List[str] = [orig_lines[0]]
         for ln in orig_lines[1:]:
             if ln.startswith("m2,avx512_gfni,,128,1408,5,0,"):
                 cols = ln.rstrip("\r\n").split(",")
-                cols[10] = f"{float(cols[10]) * 0.91:.4f}"
+                cols[v2_dec_gbs_idx] = f"{float(cols[v2_dec_gbs_idx]) * 0.91:.4f}"
                 mut_rows2.append(",".join(cols) + "\n")
             else:
                 mut_rows2.append(ln)
         v2_csv.write_text("".join(mut_rows2), encoding="utf-8")
         expect_gate_failure(
-            "16b_tput_reg",
-            lambda: compare_results_dirs(fix / "results", cand_res),
+            "15b_m2_tput_reg",
+            lambda: compare_results_dirs(synth_base / "results", cand_res),
             "Throughput regression",
         )
-        passed.append("16_loss_cliff_and_throughput_regression_rejected")
 
-        # Case 17: Seeded NaN metric and duplicate key row in candidate CSV fail closed
-        v2_csv = fix / "results/serval_v2_benchmarks.csv"
-        orig_v2_csv = v2_csv.read_text(encoding="utf-8")
+        orig_v2_csv = "".join(orig_lines)
         v2_lines = orig_v2_csv.splitlines()
-        v2_csv.write_text("\n".join(v2_lines + [v2_lines[-1]]) + "\n", encoding="utf-8")
-        expect_gate_failure("17a_dup_csv_key", lambda: check_results_dir(fix / "results"), "Duplicate key row")
-        hdr_cols = v2_lines[0].split(",")
-        enc_idx = hdr_cols.index("enc_gbs")
-        nan_row = v2_lines[-1].split(",")
-        nan_row[enc_idx] = "nan"
-        v2_csv.write_text("\n".join(v2_lines[:-1] + [",".join(nan_row)]) + "\n", encoding="utf-8")
-        expect_gate_failure("17b_nan_csv_metric", lambda: check_results_dir(fix / "results"), "Non-finite")
-        v2_csv.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("17_duplicate_key_and_nan_csv_rejected")
-
-        # Case 18: Seeded R4/T32 latency regression (>5% emit_p50_ns on blank-enc_gbs row) fails closed (P0-5)
-        cand_v2 = cand_res / "serval_v2_benchmarks.csv"
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        emit_idx = hdr_cols.index("emit_p50_ns")
         lat_rows: List[str] = [v2_lines[0]]
         lat_mutated = False
         for ln in v2_lines[1:]:
             if ln.startswith("r4,avx512_gfni,") and not lat_mutated:
                 cols = ln.split(",")
-                cols[emit_idx] = f"{float(cols[emit_idx]) * 1.12:.2f}"
+                cols[v2_emit_p50_idx] = f"{float(cols[v2_emit_p50_idx]) * 1.12:.2f}"
                 lat_rows.append(",".join(cols))
                 lat_mutated = True
             else:
                 lat_rows.append(ln)
         if not lat_mutated:
-            raise GateFailure("Failed to locate r4 row for latency self-test")
-        cand_v2.write_text("\n".join(lat_rows) + "\n", encoding="utf-8")
+            raise GateFailure("Failed to locate r4 row for 15c_r4_latency_reg")
+        v2_csv.write_text("\n".join(lat_rows) + "\n", encoding="utf-8")
         expect_gate_failure(
-            "18_r4_latency_reg",
-            lambda: compare_results_dirs(fix / "results", cand_res),
+            "15c_r4_latency_reg",
+            lambda: compare_results_dirs(synth_base / "results", cand_res),
             "Latency regression",
         )
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("18_r4_t32_latency_regression_rejected")
+        v2_csv.write_text(orig_v2_csv, encoding="utf-8")
 
-        # Case 19: Nonpositive latency cells (0 and -1 ns) on canonical lines (r4, m2, t32) and decoder-only L99 cliff fail closed (R42-P0-1, R42-P2-8b)
-        comb_idx = hdr_cols.index("combined_ns")
-        decrep_idx = hdr_cols.index("dec_rep_p50_ns")
-        for tag, prefix, col_i, bad_val in (
-            ("19a_r4_emit_zero", "r4,avx512_gfni,", emit_idx, "0"),
-            ("19b_r4_comb_neg", "r4,avx512_gfni,", comb_idx, "-1"),
-            ("19c_m2_decrep_zero", "m2,avx512_gfni,", decrep_idx, "0"),
-        ):
-            bad_rows: List[str] = [v2_lines[0]]
-            did_mut = False
-            for ln in v2_lines[1:]:
-                if ln.startswith(prefix) and not did_mut:
-                    cols = ln.split(",")
-                    cols[col_i] = bad_val
-                    bad_rows.append(",".join(cols))
-                    did_mut = True
-                else:
-                    bad_rows.append(ln)
-            if not did_mut:
-                raise GateFailure(f"Failed to locate {prefix} row for {tag}")
-            cand_v2.write_text("\n".join(bad_rows) + "\n", encoding="utf-8")
-            expect_gate_failure(tag + "_check", lambda: check_results_dir(cand_res), "Non-positive latency metric")
+        cand_uep_csv = synth_cand / "simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv"
+        if cand_uep_csv.is_file():
+            orig_uep_txt = cand_uep_csv.read_text(encoding="utf-8")
+            uep_lines = orig_uep_txt.splitlines()
+            uep_hdr_cols = uep_lines[0].split(",")
+            off_idx = uep_hdr_cols.index("offered_media_GBps")
+            rec_idx = uep_hdr_cols.index("recovered_media_GBps")
+            r1 = uep_lines[1].split(",")
+            r1[off_idx] = f"{float(r1[off_idx]) * 0.90:.4f}"
+            cand_uep_csv.write_text("\n".join([uep_lines[0], ",".join(r1)] + uep_lines[2:]) + "\n", encoding="utf-8")
             expect_gate_failure(
-                tag + "_cmp",
-                lambda: compare_results_dirs(fix / "results", cand_res),
-                "Non-positive latency metric",
+                "15d_uep_tput_reg",
+                lambda: compare_results_dirs(synth_base / "results", cand_res),
+                "Throughput regression in r4_stage3_multi_isa_sr_ab.csv",
             )
-        # Decoder-only m2 synthetic L99 loss cliff (< 0.70 * L10 with blank enc_gbs)
-        m2_ref_cols: Optional[List[str]] = None
-        for ln in v2_lines[1:]:
-            if ln.startswith("m2,avx512_gfni,,128,1408,10,0,"):
-                m2_ref_cols = ln.split(",")
-                break
-        if m2_ref_cols is None:
-            raise GateFailure("Failed to locate m2 L10 reference row for 19d")
-        loss_idx = hdr_cols.index("loss")
-        dec_idx = hdr_cols.index("dec_gbs")
-        m2_l99 = list(m2_ref_cols)
-        m2_l99[loss_idx] = "99"
-        m2_l99[dec_idx] = f"{float(m2_ref_cols[dec_idx]) * 0.50:.4f}"
-        cand_v2.write_text("\n".join(v2_lines + [",".join(m2_l99)]) + "\n", encoding="utf-8")
-        expect_gate_failure("19d_m2_deconly_cliff", lambda: check_results_dir(cand_res), "Decode loss cliff")
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("19_nonpositive_latency_and_deconly_cliff_rejected")
-
-        # Case 20: Unbounded or non-finite --max-noise-pct (6.0, -0.1, NaN, Inf) fails closed (R42-P1-3)
-        for tag, bad_noise in (
-            ("20a_noise_gt5", 6.0),
-            ("20b_noise_neg", -0.1),
-            ("20c_noise_nan", float("nan")),
-            ("20d_noise_inf", float("inf")),
-        ):
+            r1_bad0 = uep_lines[1].split(",")
+            r1_bad0[rec_idx] = "1.23"
+            cand_uep_csv.write_text("\n".join([uep_lines[0], ",".join(r1_bad0)] + uep_lines[2:]) + "\n", encoding="utf-8")
             expect_gate_failure(
-                tag,
-                lambda bn=bad_noise: compare_results_dirs(fix / "results", cand_res, max_noise_pct=bn),
-                "Invalid max_noise_pct",
+                "15e_uep_encode_nonzero_rec",
+                lambda: check_results_dir(cand_res),
+                "Unexpected nonzero throughput metric recovered_media_GBps",
             )
-        passed.append("20_invalid_max_noise_pct_rejected")
+            cand_uep_csv.write_text(orig_uep_txt, encoding="utf-8")
+        passed.append("15_m2_r4_t32_and_uep_floor_regressions_rejected")
 
-        # Case 21: Complete per-schema metric registry rejects mutations on emit_p99_ns, enc_p50_us,
-        # dec_p50_us, dec_p99_us, add_src_p50_us (-0.0), and emit_rep_mpps (R43-P0-1)
-        def _mutate_csv_cell(csv_path: Path, pred_fn: Callable[[Dict[str, str]], bool], col: str, new_val: str) -> None:
-            with csv_path.open("r", encoding="utf-8", newline="") as fh:
-                rdr = csv.DictReader(fh)
-                fnames = list(rdr.fieldnames or [])
-                rlist = list(rdr)
-            hit = False
-            for r_item in rlist:
-                if pred_fn(r_item) and (r_item.get(col) or "").strip():
-                    r_item[col] = new_val
-                    hit = True
-                    break
-            if not hit:
-                raise GateFailure(f"Self-test failed to locate populated {col} in {csv_path.name}")
-            with csv_path.open("w", encoding="utf-8", newline="") as fh:
-                wr = csv.DictWriter(fh, fieldnames=fnames, lineterminator="\n")
-                wr.writeheader()
-                wr.writerows(rlist)
-
-        for tag, col_name, bad_val, exp_msg in (
-            ("21a_emit_p99_zero", "emit_p99_ns", "0", "Non-positive latency metric emit_p99_ns"),
-            ("21b_emit_p99_neg", "emit_p99_ns", "-1", "Non-positive latency metric emit_p99_ns"),
-            ("21c_emit_p99_nan", "emit_p99_ns", "NaN", "Non-finite (NaN/Inf) latency metric emit_p99_ns"),
-            ("21d_emit_p99_inf", "emit_p99_ns", "inf", "Non-finite (NaN/Inf) latency metric emit_p99_ns"),
-            ("21e_enc_p50_zero", "enc_p50_us", "0", "Non-positive latency metric enc_p50_us"),
-            ("21f_dec_p50_neg", "dec_p50_us", "-1", "Non-positive latency metric dec_p50_us"),
-            ("21g_dec_p99_blank", "dec_p99_us", "", "dec_p99_us"),
-            ("21h_dec_p99_spike", "dec_p99_us", "9999999", "Latency regression in serval_v2_benchmarks.csv"),
-        ):
-            _mutate_csv_cell(cand_v2, lambda _r: True, col_name, bad_val)
-            expect_gate_failure(tag, lambda: compare_results_dirs(fix / "results", cand_res), exp_msg)
-            cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-
-        cand_m2p = cand_res / "serval_stream_m2_progressive.csv"
-        orig_m2p_csv = cand_m2p.read_text(encoding="utf-8")
-        _mutate_csv_cell(cand_m2p, lambda _r: True, "add_src_p50_us", "-0.0")
-        expect_gate_failure(
-            "21i_m2p_add_src_neg_zero",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Non-positive latency metric add_src_p50_us",
-        )
-        cand_m2p.write_text(orig_m2p_csv, encoding="utf-8")
-
-        _mutate_csv_cell(cand_m2p, lambda _r: True, "emit_rep_mpps", "0")
-        expect_gate_failure(
-            "21j_m2p_emit_rep_mpps_zero",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Non-positive throughput metric emit_rep_mpps",
-        )
-        cand_m2p.write_text(orig_m2p_csv, encoding="utf-8")
-
-        _mutate_csv_cell(cand_m2p, lambda _r: True, "emit_rep_mpps", "0.000001")
-        expect_gate_failure(
-            "21k_m2p_emit_rep_mpps_reg",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Throughput regression in serval_stream_m2_progressive.csv",
-        )
-        cand_m2p.write_text(orig_m2p_csv, encoding="utf-8")
-        passed.append("21_full_schema_latency_and_tput_columns_enforced")
-
-        # Case 22: Unregistered CSV column and primary-ISA L99 group missing {5, 10, 50} fail closed (R43-P0-1, R43-P2-6)
-        v2_lines = orig_v2_csv.splitlines()
-        cand_v2.write_text(
-            v2_lines[0] + ",sneaky_unregistered_col\n" + "\n".join(ln + ",123" for ln in v2_lines[1:]) + "\n",
+        # Case 16: Duplicate CSV headers, missing columns, row width mismatch, and normalized duplicate numeric loss ("099") fail closed
+        v2_csv.write_text(
+            v2_lines[0] + ",emit_p99_ns\n" + "\n".join(ln + ",120.0" for ln in v2_lines[1:]) + "\n",
             encoding="utf-8",
         )
-        expect_gate_failure("22a_unregistered_col", lambda: check_results_dir(cand_res), "Unregistered columns")
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        with cand_v2.open("r", encoding="utf-8", newline="") as fh:
-            v2_fnames = list(next(csv.reader(fh)))
-        orphan_row = {fn_k: "" for fn_k in v2_fnames}
-        orphan_row.update({"suite": "m2", "isa": "avx512_gfni", "W": "9999", "S": "1408", "loss": "99", "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000", "add_src_p50_ns": "30.0", "add_rep_p50_ns": "1100.0", "enc_ws": "245952", "dec_ws": "1531008", "verified": "1"})
-        cand_v2.write_text(
-            orig_v2_csv + ",".join(orphan_row[fn_k] for fn_k in v2_fnames) + "\n",
-            encoding="utf-8",
-        )
-        expect_gate_failure(
-            "22b_primary_l99_no_ref",
-            lambda: check_results_dir(cand_res),
-            "missing required reference loss",
-        )
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("22_unregistered_column_and_orphan_l99_rejected")
+        expect_gate_failure("16a_dup_hdr", lambda: check_results_dir(cand_res), "Duplicate CSV header")
+        v2_csv.write_text(v2_lines[0] + "\n" + v2_lines[1] + ",EXTRA\n" + "\n".join(v2_lines[2:]) + "\n", encoding="utf-8")
+        expect_gate_failure("16b_row_width", lambda: check_results_dir(cand_res), "Row width mismatch")
 
-        # Case 23: R44-P0-1 — wave_d_r2_highlights.csv feature "7.4a" primary_metric (`verify_p50_us`) is lower-is-better latency
-        cand_wd = cand_res / "wave_d_r2_highlights.csv"
-        orig_wd_csv = cand_wd.read_text(encoding="utf-8")
-        for lbl_74a in ("K=64", "K=1024", "K=4096"):
-            # Doubling latency MUST fail closed
-            _mutate_csv_cell(
-                cand_wd,
-                lambda r_it, lb=lbl_74a: r_it.get("feature") == "7.4a" and r_it.get("label") == lb,
-                "primary_metric",
-                "9999.0",
-            )
-            expect_gate_failure(
-                f"23a_74a_double_{lbl_74a}",
-                lambda: compare_results_dirs(fix / "results", cand_res),
-                "Latency regression in wave_d_r2_highlights.csv",
-            )
-            cand_wd.write_text(orig_wd_csv, encoding="utf-8")
-            # Halving latency MUST pass
-            with cand_wd.open("r", encoding="utf-8", newline="") as fh:
-                wd_rdr = csv.DictReader(fh)
-                wd_fnames = list(wd_rdr.fieldnames or [])
-                wd_rows = list(wd_rdr)
-            for r_it in wd_rows:
-                if r_it.get("feature") == "7.4a" and r_it.get("label") == lbl_74a:
-                    r_it["primary_metric"] = f"{float(r_it['primary_metric']) * 0.5:.6f}"
-            with cand_wd.open("w", encoding="utf-8", newline="") as fh:
-                wr = csv.DictWriter(fh, fieldnames=wd_fnames, lineterminator="\n")
-                wr.writeheader()
-                wr.writerows(wd_rows)
-            compare_results_dirs(fix / "results", cand_res)
-            cand_wd.write_text(orig_wd_csv, encoding="utf-8")
-        _mutate_csv_cell(cand_wd, lambda _r: True, "feature", "UNKNOWN_WAVE_D_FEAT")
-        expect_gate_failure("23b_unknown_waved_feat", lambda: check_results_dir(cand_res), "Unregistered feature=")
-        cand_wd.write_text(orig_wd_csv, encoding="utf-8")
-        passed.append("23_wave_d_74a_verification_latency_direction_enforced")
+        m2_ref_cols = next(ln.split(",") for ln in v2_lines[1:] if ln.startswith("m2,avx512_gfni,,128,1408,99,0,,,1,L1_L2_warm,"))
+        m2_l099_dup = list(m2_ref_cols)
+        m2_l099_dup[v2_loss_idx] = "099"
+        v2_csv.write_text("\n".join(v2_lines + [",".join(m2_l099_dup)]) + "\n", encoding="utf-8")
+        expect_gate_failure("16c_dup_numeric_loss_099", lambda: check_results_dir(cand_res), "Duplicate key row")
+        v2_csv.write_text(orig_v2_csv, encoding="utf-8")
+        passed.append("16_csv_schema_integrity_and_numeric_key_canon_enforced")
 
-        # Case 24: R44-P1-1 — Duplicate CSV headers, missing registered non-required columns, and row-width mismatches fail closed
-        cand_v2.write_text(
-            v2_lines[0] + ",emit_p99_ns\n"
-            + "\n".join(ln.replace(",120.0,", ",NaN,") + ",120.0" for ln in v2_lines[1:]) + "\n",
-            encoding="utf-8",
-        )
-        expect_gate_failure("24a_dup_header_check", lambda: check_results_dir(cand_res), "Duplicate CSV header")
-        expect_gate_failure(
-            "24b_dup_header_cmp",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Duplicate CSV header",
-        )
-        # Drop registered non-required column `emit_p99_ns`
-        ep99_idx = v2_fnames.index("emit_p99_ns")
-        stripped_lines = [
-            ",".join(col for ci, col in enumerate(ln.split(",")) if ci != ep99_idx)
-            for ln in v2_lines
-        ]
-        cand_v2.write_text("\n".join(stripped_lines) + "\n", encoding="utf-8")
-        expect_gate_failure(
-            "24c_missing_registered_col",
-            lambda: check_results_dir(cand_res),
-            "missing registered schema columns",
-        )
-        # Extra trailing field on one data row
-        cand_v2.write_text(v2_lines[0] + "\n" + v2_lines[1] + ",EXTRA_CELL\n" + "\n".join(v2_lines[2:]) + "\n", encoding="utf-8")
-        expect_gate_failure("24d_row_width_wide", lambda: check_results_dir(cand_res), "Row width mismatch")
-        # Short row missing trailing field
-        cand_v2.write_text(v2_lines[0] + "\n" + ",".join(v2_lines[1].split(",")[:-1]) + "\n" + "\n".join(v2_lines[2:]) + "\n", encoding="utf-8")
-        expect_gate_failure("24e_row_width_short", lambda: check_results_dir(cand_res), "Row width mismatch")
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("24_duplicate_header_missing_schema_col_and_row_width_rejected")
-
-        # Case 25: R44-P1-2 — Unknown status with verified=0 and candidate de-verification of active baseline keys fail closed
-        cand_diode = cand_res / "serval_diode.csv"
-        orig_diode_csv = cand_diode.read_text(encoding="utf-8")
-        diode_lines = orig_diode_csv.splitlines()
-        diode_hdr = diode_lines[0].split(",")
-        d_st_idx = diode_hdr.index("status")
-        d_ver_idx = diode_hdr.index("verified")
-        d_row1 = diode_lines[1].split(",")
-        d_row1[d_st_idx] = "unknown_custom_status"
-        d_row1[d_ver_idx] = "0"
-        cand_diode.write_text("\n".join([diode_lines[0], ",".join(d_row1)] + diode_lines[2:]) + "\n", encoding="utf-8")
-        expect_gate_failure("25a_diode_unknown_status_check", lambda: check_results_dir(cand_res), "Disallowed status=")
-        expect_gate_failure(
-            "25b_diode_unknown_status_cmp",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Disallowed status=",
-        )
-        cand_diode.write_text(orig_diode_csv, encoding="utf-8")
-
-        # Downgrading an active `ok`/`verified=1` row in serval_mode1_scaling.csv to `skipped_slow`/`verified=0` fails compare_results_dirs
-        cand_m1s = cand_res / "serval_mode1_scaling.csv"
-        orig_m1s_csv = cand_m1s.read_text(encoding="utf-8")
-        with cand_m1s.open("r", encoding="utf-8", newline="") as fh:
-            m1s_rdr = csv.DictReader(fh)
-            m1s_fnames = list(m1s_rdr.fieldnames or [])
-            m1s_rows = list(m1s_rdr)
-        for r_it in m1s_rows:
-            if r_it.get("status") == "ok":
-                r_it["status"] = "skipped_slow"
-                r_it["verified"] = "0"
-                for zc in ("encode_gbps", "decode_gbps", "setup_us_p50", "encode_us_p50", "encode_us_p99", "decode_us_p50", "decode_us_p99"):
-                    r_it[zc] = "0"
-                break
-        with cand_m1s.open("w", encoding="utf-8", newline="") as fh:
-            wr = csv.DictWriter(fh, fieldnames=m1s_fnames, lineterminator="\n")
-            wr.writeheader()
-            wr.writerows(m1s_rows)
-        expect_gate_failure(
-            "25c_downgraded_active_baseline_key",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Candidate downgraded active baseline row",
-        )
-        cand_m1s.write_text(orig_m1s_csv, encoding="utf-8")
-        passed.append("25_allowed_statuses_and_active_key_verification_enforced")
-
-        # Case 26: R44-P2-1 — Row-specific zero bijection rejects zeroing active cells AND rejects inactive 0 -> 777 throughput mutation
-        _mutate_csv_cell(cand_diode, lambda r_it: r_it.get("role") == "sender", "setup_us", "0")
-        expect_gate_failure("26a_diode_sender_setup_zero", lambda: check_results_dir(cand_res), "Non-positive latency metric setup_us")
-        cand_diode.write_text(orig_diode_csv, encoding="utf-8")
-
-        cand_m2c = cand_res / "serval_mode2_vs_cauchy.csv"
-        orig_m2c_csv = cand_m2c.read_text(encoding="utf-8")
-        _mutate_csv_cell(
-            cand_m2c,
-            lambda r_it: r_it.get("status") == "ok" and r_it.get("threads") == "1" and r_it.get("loss_pattern") == "uniform",
-            "cauchy_enc_gbps",
-            "0",
-        )
-        expect_gate_failure(
-            "26b_m2c_active_cauchy_zero",
-            lambda: check_results_dir(cand_res),
-            "Non-positive throughput metric cauchy_enc_gbps",
-        )
-        cand_m2c.write_text(orig_m2c_csv, encoding="utf-8")
-
-        # Mutate inactive cauchy_enc_gbps from 0 -> 777 on row 3 (`1T` `burst` `status=ok`)
-        _mutate_csv_cell(
-            cand_m2c,
-            lambda r_it: r_it.get("status") == "ok" and r_it.get("threads") == "1" and r_it.get("loss_pattern") == "burst",
-            "cauchy_enc_gbps",
-            "777",
-        )
-        expect_gate_failure(
-            "26c_m2c_inactive_cauchy_nonzero_check",
-            lambda: check_results_dir(cand_res),
-            "Unexpected nonzero throughput metric cauchy_enc_gbps",
-        )
-        expect_gate_failure(
-            "26d_m2c_inactive_cauchy_nonzero_cmp",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Unexpected nonzero throughput metric cauchy_enc_gbps",
-        )
-        cand_m2c.write_text(orig_m2c_csv, encoding="utf-8")
-
-        cand_setup = cand_res / "serval_stream_m1_setup.csv"
-        orig_setup_csv = cand_setup.read_text(encoding="utf-8")
-        _mutate_csv_cell(cand_setup, lambda r_it: r_it.get("threads") == "1", "prog_total_gbps", "0")
-        expect_gate_failure(
-            "26e_m1_setup_1t_prog_zero",
-            lambda: check_results_dir(cand_res),
-            "Non-positive throughput metric prog_total_gbps",
-        )
-        cand_setup.write_text(orig_setup_csv, encoding="utf-8")
-        passed.append("26_row_specific_zero_bijection_and_inactive_tput_parity_enforced")
-
-        # Case 27: R44-P2-2 — Non-primary unpinned single-point L99 group and blank-metric L99 row fail closed
-        non_primary_l99 = {fn_k: "" for fn_k in v2_fnames}
-        non_primary_l99.update({
-            "suite": "m2", "isa": "avx2", "W": "9999", "S": "1408", "loss": "99",
-            "reorder": "0", "cadence": "10", "burst": "1", "dec_gbs": "2.5000",
-            "add_src_p50_ns": "30.0", "add_rep_p50_ns": "1100.0", "enc_ws": "245952", "dec_ws": "1531008",
-            "verified": "1",
-        })
-        cand_v2.write_text(
-            orig_v2_csv + ",".join(non_primary_l99[fn_k] for fn_k in v2_fnames) + "\n",
-            encoding="utf-8",
-        )
-        expect_gate_failure(
-            "27a_nonprimary_unpinned_l99",
-            lambda: check_results_dir(cand_res),
-            "missing required reference loss",
-        )
-        blank_tput_l99 = dict(non_primary_l99)
-        blank_tput_l99["dec_gbs"] = ""
-        blank_tput_l99["dec_rep_p50_ns"] = "250.0"
-        cand_v2.write_text(
-            orig_v2_csv + ",".join(blank_tput_l99[fn_k] for fn_k in v2_fnames) + "\n",
-            encoding="utf-8",
-        )
-        expect_gate_failure(
-            "27b_blank_tput_l99",
-            lambda: check_results_dir(cand_res),
-            "missing both enc_gbs and dec_gbs",
-        )
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("27_pinned_historical_l99_allowlist_enforced")
-
-        # Case 28: R44-P2-3 — Numerically duplicate losses ("99" and "099") cannot overwrite a collapsed L99 cliff
-        if m2_ref_cols is None:
-            raise GateFailure("Missing m2_ref_cols for Case 28")
-        m2_l99_collapsed = list(m2_ref_cols)
-        m2_l99_collapsed[loss_idx] = "99"
-        m2_l99_collapsed[dec_idx] = f"{float(m2_ref_cols[dec_idx]) * 0.40:.4f}"
-        m2_l099_healthy = list(m2_ref_cols)
-        m2_l099_healthy[loss_idx] = "099"
-        m2_l099_healthy[dec_idx] = m2_ref_cols[dec_idx]
-        cand_v2.write_text(
-            "\n".join(v2_lines + [",".join(m2_l99_collapsed), ",".join(m2_l099_healthy)]) + "\n",
-            encoding="utf-8",
-        )
-        expect_gate_failure("28_dup_numeric_loss_099", lambda: check_results_dir(cand_res), "Duplicate key row")
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        passed.append("28_normalized_numeric_loss_duplicate_rejected")
-
-        # Case 29: R44-P2-4 — Strict exact `.gnu.version_d` section matching in audit_isa.py rejects `.gnu.version_d.extra`
-        import importlib.util
-        audit_spec = importlib.util.spec_from_file_location("audit_isa_mod", repo_root / "tests/audit_isa.py")
-        if audit_spec is None or audit_spec.loader is None:
-            raise GateFailure("Could not load tests/audit_isa.py for self-test 29")
-        audit_mod = importlib.util.module_from_spec(audit_spec)
-        audit_spec.loader.exec_module(audit_mod)
+        # Case 17: Strict `.gnu.version_d`, CLI dependency validation, `.su` dynamic qualifier rejection, and AGENTS.md 22-symbol anchor binding
+        audit_mod = _load_audit_isa_module(repo_root)
+        if audit_mod is None:
+            raise GateFailure("Could not load tests/audit_isa.py")
         good_ver = (
             "Version definition section '.gnu.version_d' contains 2 entries:\n"
             "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libserval.so.1\n"
@@ -2526,243 +2763,40 @@ def run_self_tests(repo_root: Path) -> List[str]:
         )
         ok_has, ok_cnt, ok_bad = audit_mod.parse_verdef_readelf_output(good_ver)
         if not (ok_has and ok_cnt == 1 and not ok_bad):
-            raise GateFailure(f"Expected valid .gnu.version_d parse, got {(ok_has, ok_cnt, ok_bad)}")
-        bad_extra_ver = good_ver.replace("'.gnu.version_d'", "'.gnu.version_d.extra'")
-        b_has, b_cnt, b_bad = audit_mod.parse_verdef_readelf_output(bad_extra_ver)
+            raise GateFailure("Valid .gnu.version_d rejected")
+        b_has, b_cnt, b_bad = audit_mod.parse_verdef_readelf_output(
+            good_ver.replace("'.gnu.version_d'", "'.gnu.version_d.extra'")
+        )
         if b_has or b_cnt != 0 or "section:.gnu.version_d.extra" not in b_bad:
-            raise GateFailure(f"Failed to reject .gnu.version_d.extra: {(b_has, b_cnt, b_bad)}")
-        bad_sym_hdr = good_ver.replace("Version definition section", "Version symbols section")
-        s_has, s_cnt, _s_bad = audit_mod.parse_verdef_readelf_output(bad_sym_hdr)
-        if s_has or s_cnt != 0:
-            raise GateFailure(f"Failed to reject non-definition section heading: {(s_has, s_cnt)}")
-        passed.append("29_exact_gnu_version_d_section_name_enforced")
+            raise GateFailure("Failed to reject .gnu.version_d.extra")
 
-        # Case 30: PUB-P1-2 — Fail-closed upfront CLI dependency validation
-        expect_gate_failure(
-            "30a_cli_run_ab_no_check_build",
-            lambda: validate_cli_args(
-                _build_arg_parser().parse_args(
-                    ["--results-dir", str(cand_res), "--run-ab", "--require-pmu", "--baseline-build", "/nonexistent"]
-                )
-            ),
-            "require --check-build",
-        )
-        expect_gate_failure(
-            "30b_cli_run_ab_no_baseline",
-            lambda: validate_cli_args(
-                _build_arg_parser().parse_args(["--check-build", str(tmp), "--run-ab"])
-            ),
-            "require --baseline-build",
-        )
-        expect_gate_failure(
-            "30c_cli_require_pmu_no_baseline",
-            lambda: validate_cli_args(
-                _build_arg_parser().parse_args(["--check-build", str(tmp), "--require-pmu"])
-            ),
-            "require --baseline-build",
-        )
-        expect_gate_failure(
-            "30d_cli_ab_rounds_no_run_ab",
-            lambda: validate_cli_args(
-                _build_arg_parser().parse_args(
-                    ["--check-build", str(tmp), "--baseline-build", str(tmp), "--ab-rounds", "7"]
-                )
-            ),
-            "require --run-ab",
-        )
-        import contextlib, io
-        with contextlib.redirect_stderr(io.StringIO()):
-            rc30 = main(["--results-dir", str(cand_res), "--run-ab", "--require-pmu", "--baseline-build", "/nonexistent"])
-        if rc30 == 0:
-            raise GateFailure("CLI main() silently succeeded with --run-ab/--baseline-build without --check-build")
-        expect_gate_failure(
-            "30e_cli_empty_baseline_build",
-            lambda: validate_cli_args(
-                _build_arg_parser().parse_args(
-                    ["--check-build", str(tmp), "--baseline-build", "", "--run-ab", "--require-pmu"]
-                )
-            ),
-            "requires a non-empty path",
-        )
-        expect_gate_failure(
-            "30f_cli_whitespace_check_build",
-            lambda: validate_cli_args(
-                _build_arg_parser().parse_args(["--check-build", "   "])
-            ),
-            "requires a non-empty path",
-        )
-        with contextlib.redirect_stderr(io.StringIO()):
-            rc30e = main(["--check-build", str(tmp), "--baseline-build", "", "--run-ab", "--require-pmu"])
-        if rc30e == 0:
-            raise GateFailure("CLI main() accepted empty --baseline-build with --run-ab/--require-pmu")
-        passed.append("30_cli_flag_dependencies_fail_closed")
-
-        # Case 31: PUB-P1-3 — Reject standalone GCC dynamic, negative frame sizes, empty fn IDs, and unknown qualifiers
-        for tag31, su_body, substr31 in (
-            ("31a_standalone_dynamic", "uep_stream.cpp:10:1:fn\t64\tdynamic\n", "Unbounded or unrecognized"),
-            ("31b_negative_frame", "m2_dec.cpp:10:1:fn\t-1\tstatic\n", "Invalid/negative stack byte count"),
-            ("31c_unknown_qual", "m2_dec.cpp:10:1:fn\t64\tunknown\n", "Unbounded or unrecognized"),
-            ("31d_empty_fn", "\t64\tstatic\n", "Empty function identifier"),
+        for tag_su, su_body, substr_su in (
+            ("17a_dynamic", "uep_stream.cpp:10:1:fn\t64\tdynamic\n", "Unbounded or unrecognized"),
+            ("17b_neg", "m2_dec.cpp:10:1:fn\t-1\tstatic\n", "Invalid/negative stack byte count"),
+            ("17c_empty_fn", "\t64\tstatic\n", "Empty function identifier"),
         ):
-            su_t = Path(tmp) / f"{tag31}.su"
+            su_t = Path(tmp) / f"{tag_su}.su"
             su_t.write_text(su_body, encoding="utf-8")
-            expect_gate_failure(tag31, lambda p31=su_t: check_m2_dec_stack_usage([p31]), substr31)
-        passed.append("31_su_unbounded_dynamic_negative_and_unknown_rejected")
+            expect_gate_failure(tag_su, lambda p_su=su_t: check_m2_dec_stack_usage([p_su]), substr_su)
 
-        # Case 32: PUB-P1-4 — Workload-defining counter reduction (trials, staggered_e) fails closed in baseline comparison
-        mc_csv = cand_res / "serval_montecarlo.csv"
-        orig_mc = mc_csv.read_text(encoding="utf-8")
-        mc_lines = orig_mc.splitlines()
-        mc_hdr = mc_lines[0].split(",")
-        mc_row = mc_lines[1].split(",")
-        mc_row[mc_hdr.index("trials")] = "1"
-        mc_row[mc_hdr.index("verified_trials")] = "1"
-        mc_row[mc_hdr.index("wall_ms")] = "0.001"
-        mc_csv.write_text("\n".join([mc_lines[0], ",".join(mc_row)] + mc_lines[2:]) + "\n", encoding="utf-8")
-        expect_gate_failure(
-            "32a_mc_trials_reduced",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Workload mismatch",
-        )
-        mc_csv.write_text(orig_mc, encoding="utf-8")
-
-        prog_csv = cand_res / "serval_stream_m2_progressive.csv"
-        orig_prog = prog_csv.read_text(encoding="utf-8")
-        prog_lines = orig_prog.splitlines()
-        prog_hdr = prog_lines[0].split(",")
-        prog_row = prog_lines[1].split(",")
-        prog_row[prog_hdr.index("staggered_e")] = "1"
-        prog_csv.write_text("\n".join([prog_lines[0], ",".join(prog_row)] + prog_lines[2:]) + "\n", encoding="utf-8")
-        expect_gate_failure(
-            "32b_staggered_e_reduced",
-            lambda: compare_results_dirs(fix / "results", cand_res),
-            "Workload mismatch",
-        )
-        prog_csv.write_text(orig_prog, encoding="utf-8")
-        passed.append("32_workload_counter_reduction_rejected")
-
-        # Case 33: PUB-P2-5 — Duplicate noncanonical decimal keys (10.0 vs 10.00) and sparse/unknown v2 rows fail closed
-        dup_dec_row = prog_lines[1].split(",")
-        dup_dec_row[prog_hdr.index("repair_rate_pct")] = "10.00"
-        dup_dec_row[prog_hdr.index("add_src_gbps")] = "0.01"
-        prog_csv.write_text(orig_prog + ",".join(dup_dec_row) + "\n", encoding="utf-8")
-        expect_gate_failure("33a_dup_decimal_key", lambda: check_results_dir(cand_res), "Duplicate key row")
-        prog_csv.write_text(orig_prog, encoding="utf-8")
-
-        sparse_uep = [""] * len(v2_fnames)
-        sparse_uep[v2_fnames.index("suite")] = "uep"
-        sparse_uep[v2_fnames.index("isa")] = "avx512_gfni"
-        sparse_uep[v2_fnames.index("S")] = "1200"
-        sparse_uep[v2_fnames.index("enc_ws")] = "245952"
-        sparse_uep[v2_fnames.index("verified")] = "1"
-        cand_v2.write_text(orig_v2_csv + ",".join(sparse_uep) + "\n", encoding="utf-8")
-        expect_gate_failure("33b_unregistered_sparse_v2", lambda: check_results_dir(cand_res), "Unregistered v2 benchmark suite")
-
-        sparse_r4 = [""] * len(v2_fnames)
-        sparse_r4[v2_fnames.index("suite")] = "r4"
-        sparse_r4[v2_fnames.index("isa")] = "avx512_gfni"
-        sparse_r4[v2_fnames.index("W")] = "256"
-        sparse_r4[v2_fnames.index("S")] = "1408"
-        sparse_r4[v2_fnames.index("cadence")] = "4"
-        sparse_r4[v2_fnames.index("enc_ws")] = "245952"
-        sparse_r4[v2_fnames.index("verified")] = "1"
-        cand_v2.write_text(orig_v2_csv + ",".join(sparse_r4) + "\n", encoding="utf-8")
-        expect_gate_failure("33c_incomplete_r4_v2", lambda: check_results_dir(cand_res), "Incomplete v2 suite")
-        cand_v2.write_text(orig_v2_csv, encoding="utf-8")
-        # R2-P2-1: Context-independent precision preservation and exponent bounds
-        if _canonicalize_decimal_token("10.0000000000000000000000000001", "test") == "10":
-            raise GateFailure("Context-rounded decimal canonicalization collapsed distinct key to 10")
-        expect_gate_failure(
-            "33d_extreme_decimal_exp",
-            lambda: _canonicalize_decimal_token("1e-1000030", "test"),
-            "Out-of-range decimal",
-        )
-        passed.append("33_decimal_key_canon_and_v2_suite_completeness_enforced")
-
-        # Case 34: PUB-P2-11 — `#if 0 ... #elif 1`, literal `0` KernelTable slot, and `.hpp` hot-path allocation fail closed
-        r4_cpp.write_text(orig_r4 + "\n#if 0\nint ok = 0;\n#elif 1\nstatic constexpr unsigned kBad = 0x11Bu;\n#endif\n", encoding="utf-8")
-        expect_gate_failure("34a_elif1_0x11b", lambda: check_source_tree(fix), "0x11B")
-        r4_cpp.write_text(orig_r4, encoding="utf-8")
-
-        mut_ksc0 = re.sub(
-            r"(constexpr\s+KernelTable\s+kScalarKernelTable\s*\{[^,]+,[^,]+,\s*)([a-zA-Z0-9_:&]+)",
-            r"\g<1>0",
-            orig_ksc,
-            count=1,
-        )
-        k_sc.write_text(mut_ksc0, encoding="utf-8")
-        expect_gate_failure("34b_zero_kt_slot", lambda: check_source_tree(fix), "Nullptr slot (zero/invalid)")
-        k_sc.write_text(orig_ksc, encoding="utf-8")
-
-        uep_hpp = fix / "src/internal/v2_stream/uep_stream.hpp"
-        orig_uep_hpp = uep_hpp.read_text(encoding="utf-8")
-        uep_hpp.write_text(orig_uep_hpp + "\ninline void* bad_hdr_alloc() { return malloc(16); }\n", encoding="utf-8")
-        expect_gate_failure("34c_hpp_hot_alloc", lambda: check_source_tree(fix), "Hot-path allocation")
-        uep_hpp.write_text(orig_uep_hpp, encoding="utf-8")
-        # R2-P2-2: Valid table under #if 0 cannot shadow active nullptr table, and 1101/0x11D0 fail anchor check
-        shadow_ksc = "#if 0\n" + orig_ksc + "\n#endif\n" + orig_ksc.replace("&scalar_xor_buf", "nullptr", 1)
-        k_sc.write_text(shadow_ksc, encoding="utf-8")
-        expect_gate_failure("34d_if0_shadow_kt", lambda: check_source_tree(fix), "Nullptr slot")
-        k_sc.write_text(orig_ksc, encoding="utf-8")
+        for bad_cli in (
+            ["--check-build", "/tmp", "--baseline-build", "/tmp", "--max-insn-drift-pct", "2.5"],
+            ["--check-build", "/tmp", "--baseline-build", "/tmp", "--run-ab", "--ab-max-regression-pct", "6.0"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                if main(bad_cli) == 0:
+                    raise GateFailure(f"CLI accepted out-of-ceiling tolerance: {bad_cli}")
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc_cli = main(["--results-dir", str(cand_res), "--run-ab", "--require-pmu", "--baseline-build", "/nonexistent"])
+        if rc_cli == 0:
+            raise GateFailure("CLI accepted --run-ab without --check-build")
 
         ag_p = fix / "AGENTS.md"
         orig_ag = ag_p.read_text(encoding="utf-8")
-        ag_p.write_text(orig_ag.replace("0x11D", "0x11D0"), encoding="utf-8")
-        expect_gate_failure("34e_anchor_word_boundary", lambda: check_source_tree(fix), "0x11D")
+        ag_p.write_text(orig_ag.replace("`22`-symbol", "`101`-symbol"), encoding="utf-8")
+        expect_gate_failure("17d_anchor_abi_22", lambda: check_source_tree(fix), "22-symbol SERVAL_1.0 C99 ABI")
         ag_p.write_text(orig_ag, encoding="utf-8")
-
-        # S2-P2-2: Standalone 101 elsewhere in anchor must NOT satisfy the bound 101-symbol SERVAL_1.0 ABI clause
-        ag_p.write_text(
-            orig_ag.replace("`101`-symbol", "`107`-symbol").replace("`UEP`", "`UEP` (101)"),
-            encoding="utf-8",
-        )
-        expect_gate_failure("34g_anchor_abi_count_binding", lambda: check_source_tree(fix), "101-symbol SERVAL_1.0 C99 ABI")
-        ag_p.write_text(orig_ag, encoding="utf-8")
-
-        copy_init_ksc = orig_ksc + "\nconstexpr KernelTable kSecondaryCopyInit = { IsaLevel::Scalar, \"S\", nullptr };\n"
-        k_sc.write_text(copy_init_ksc, encoding="utf-8")
-        expect_gate_failure("34f_copy_list_init_kt", lambda: check_source_tree(fix), "Incomplete KernelTable")
-        k_sc.write_text(orig_ksc, encoding="utf-8")
-        passed.append("34_source_gate_elif_zero_slot_and_hpp_alloc_rejected")
-
-        # Case 35: PUB-P2-12 — Empty baseline_secs and zero candidate instruction count fail closed
-        expect_gate_failure(
-            "35a_empty_baseline_secs",
-            lambda: check_section_budgets({".text": 2500, ".rodata": 2000}, baseline_secs={}),
-            "Baseline ELF section map missing",
-        )
-        expect_gate_failure(
-            "35b_zero_cand_insns",
-            lambda: compare_instruction_counts({"target": 1000}, {"target": 0}),
-            "Invalid candidate instruction count",
-        )
-        expect_gate_failure(
-            "35c_zero_perf_stat",
-            lambda: parse_perf_stat_instructions_csv("0,,instructions:u,4123456,100.00,,\n"),
-            "Non-positive perf stat",
-        )
-        passed.append("35_missing_baseline_sections_and_zero_insns_rejected")
-
-        # Case 36: PUB-P2-13 — Paired A/B rejects paired-ratio regression even when marginal medians tie
-        expect_gate_failure(
-            "36_paired_ratio_regression_equal_marginal_medians",
-            lambda: evaluate_paired_ab_samples(
-                "r4", [90.0, 100.0, 110.0, 120.0, 130.0], [80.0, 140.0, 105.0, 110.0, 115.0], 2.0
-            ),
-            "Paired A/B median regression",
-        )
-        # R2-P2-3: Monotonic marginal-median floor preserved AND exact 2.0% boundary accepted
-        expect_gate_failure(
-            "36b_marginal_median_monotonic_floor",
-            lambda: evaluate_paired_ab_samples(
-                "r4", [95.0, 96.0, 100.0, 101.0, 102.0], [95.0, 96.0, 97.0, 101.0, 102.0], 2.0
-            ),
-            "Paired A/B median regression",
-        )
-        evaluate_paired_ab_samples(
-            "r4", [100.0, 100.0, 100.0, 100.0, 100.0], [98.0, 98.0, 98.0, 98.0, 98.0], 2.0
-        )
-        passed.append("36_paired_ratio_and_student_t_ci_enforced")
+        passed.append("17_verdef_cli_su_and_22_symbol_anchor_enforced")
 
     return passed
 
@@ -2773,8 +2807,8 @@ def run_self_tests(repo_root: Path) -> List[str]:
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Serval fail-closed Spec-Anchor & Performance Gate")
-    ap.add_argument("--self-test", action="store_true", help="Run 36 positive & negative fail-closed self-tests")
+    ap = argparse.ArgumentParser(description="Unified Serval fail-closed Spec-Anchor & Performance Gate")
+    ap.add_argument("--self-test", action="store_true", help="Run positive & negative fail-closed self-tests")
     ap.add_argument("--check-source", nargs="?", const=".", metavar="REPO_ROOT", help="Audit source Spec Anchor")
     ap.add_argument("--check-build", metavar="BUILD_DIR", help="Audit hooks-off shared build, ABI, stack & sections")
     ap.add_argument("--baseline-build", metavar="BASE_BUILD_DIR", help="Baseline build for static/PMU insn & A/B parity")
@@ -2792,7 +2826,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def validate_cli_args(args: argparse.Namespace) -> Tuple[int, int, float, float]:
-    """Fail-closed upfront validation of CLI option dependencies, non-empty paths, and numeric bounds (PUB-P1-2)."""
+    """Fail-closed upfront validation of CLI option dependencies, non-empty paths, and numeric bounds."""
     for opt_name, opt_val in (
         ("--check-source", args.check_source),
         ("--check-build", args.check_build),
@@ -2827,9 +2861,7 @@ def validate_cli_args(args: argparse.Namespace) -> Tuple[int, int, float, float]
         build_dependent_used.append("--max-insn-drift-pct")
 
     if build_dependent_used and args.check_build is None:
-        raise GateFailure(
-            f"Build-specific option(s) {build_dependent_used} require --check-build"
-        )
+        raise GateFailure(f"Build-specific option(s) {build_dependent_used} require --check-build")
 
     baseline_dependent_used: List[str] = []
     if args.run_ab:
@@ -2846,9 +2878,7 @@ def validate_cli_args(args: argparse.Namespace) -> Tuple[int, int, float, float]
         baseline_dependent_used.append("--max-insn-drift-pct")
 
     if baseline_dependent_used and args.baseline_build is None:
-        raise GateFailure(
-            f"Baseline-comparison option(s) {baseline_dependent_used} require --baseline-build"
-        )
+        raise GateFailure(f"Baseline-comparison option(s) {baseline_dependent_used} require --baseline-build")
 
     ab_dependent_used: List[str] = []
     if args.ab_rounds is not None:
@@ -2858,21 +2888,23 @@ def validate_cli_args(args: argparse.Namespace) -> Tuple[int, int, float, float]
     if args.ab_max_regression_pct is not None:
         ab_dependent_used.append("--ab-max-regression-pct")
     if ab_dependent_used and not args.run_ab:
-        raise GateFailure(
-            f"A/B option(s) {ab_dependent_used} require --run-ab"
-        )
+        raise GateFailure(f"A/B option(s) {ab_dependent_used} require --run-ab")
 
     eff_ab_rounds = 5 if args.ab_rounds is None else args.ab_rounds
-    eff_ab_cpu = 58 if args.ab_cpu is None else args.ab_cpu
+    eff_ab_cpu = _default_cpuset_safe_cpu() if args.ab_cpu is None else args.ab_cpu
     eff_ab_max_reg = DEFAULT_AB_MAX_REGRESSION_PCT if args.ab_max_regression_pct is None else args.ab_max_regression_pct
     eff_max_insn = DEFAULT_MAX_INSN_DRIFT_PCT if args.max_insn_drift_pct is None else args.max_insn_drift_pct
 
     if eff_ab_rounds < 3:
         raise GateFailure(f"Invalid --ab-rounds={eff_ab_rounds!r}: must be >= 3")
-    if not math.isfinite(eff_max_insn) or eff_max_insn < 0.0:
-        raise GateFailure(f"Invalid --max-insn-drift-pct={eff_max_insn!r}")
-    if not math.isfinite(eff_ab_max_reg) or eff_ab_max_reg < 0.0:
-        raise GateFailure(f"Invalid --ab-max-regression-pct={eff_ab_max_reg!r}")
+    if not math.isfinite(eff_max_insn) or not (0.0 <= eff_max_insn <= FROZEN_MAX_INSN_DRIFT_CEILING_PCT):
+        raise GateFailure(
+            f"Invalid --max-insn-drift-pct={eff_max_insn!r}: must be within [0.0, {FROZEN_MAX_INSN_DRIFT_CEILING_PCT:.1f}]"
+        )
+    if not math.isfinite(eff_ab_max_reg) or not (0.0 <= eff_ab_max_reg <= FROZEN_MAX_AB_REGRESSION_CEILING_PCT):
+        raise GateFailure(
+            f"Invalid --ab-max-regression-pct={eff_ab_max_reg!r}: must be within [0.0, {FROZEN_MAX_AB_REGRESSION_CEILING_PCT:.1f}]"
+        )
     return eff_ab_rounds, eff_ab_cpu, eff_ab_max_reg, eff_max_insn
 
 
@@ -2928,7 +2960,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[PASS] --check-build: {note}")
 
         if not ran_any:
-            # Default invocation with no flags validates live repo source + results/*.csv
             for note in check_source_tree(script_repo_root):
                 print(f"[PASS] --check-source: {note}")
             for note in check_results_dir(script_repo_root / "results"):

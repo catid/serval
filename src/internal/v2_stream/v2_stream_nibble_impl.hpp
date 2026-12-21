@@ -89,7 +89,7 @@ consteval uint16_t gf16_inv_ce(uint16_t a) noexcept {
     return static_cast<uint16_t>(lo) | static_cast<uint16_t>(static_cast<uint16_t>(hi) << 8u);
 }
 
-consteval uint32_t gf32_mul_ce(uint32_t a, uint32_t b) noexcept {
+[[maybe_unused]] consteval uint32_t gf32_mul_ce(uint32_t a, uint32_t b) noexcept {
     const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
     const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
     const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
@@ -114,28 +114,7 @@ consteval uint32_t gf32_inv_ce(uint32_t a) noexcept {
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
 }
 
-consteval uint64_t gf64_mul_ce(uint64_t a, uint64_t b) noexcept {
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32u);
-    const uint32_t b0 = static_cast<uint32_t>(b);
-    const uint32_t b1 = static_cast<uint32_t>(b >> 32u);
-    const uint32_t p0 = gf32_mul_ce(a0, b0);
-    const uint32_t p1 = gf32_mul_ce(0x20000000u, gf32_mul_ce(a1, b1));
-    const uint32_t p2 = gf32_mul_ce(a0 ^ a1, b0 ^ b1);
-    return static_cast<uint64_t>(p0 ^ p1) | (static_cast<uint64_t>(p0 ^ p2) << 32u);
-}
 
-consteval uint64_t gf64_inv_ce(uint64_t a) noexcept {
-    if (a == 0u) return 0u;
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32u);
-    const uint32_t norm = gf32_mul_ce(a0, a0 ^ a1) ^
-                          gf32_mul_ce(0x20000000u, gf32_mul_ce(a1, a1));
-    const uint32_t inv_n = gf32_inv_ce(norm);
-    const uint32_t lo = gf32_mul_ce(a0 ^ a1, inv_n);
-    const uint32_t hi = gf32_mul_ce(a1, inv_n);
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
-}
 
 struct NibbleTable256 {
     NibblePair entry[256]{};
@@ -168,11 +147,6 @@ struct Tw32Entry {
     uint8_t k[9];
 };
 
-struct Tw64Entry {
-    Tw32Entry a{};
-    Tw32Entry b{};
-    Tw32Entry s{};
-};
 
 consteval Tw32Entry make_tw32_ce(uint32_t w) noexcept {
     const uint16_t w0 = static_cast<uint16_t>(w & 0xFFFFu);
@@ -200,7 +174,6 @@ consteval Tw32Entry make_tw32_ce(uint32_t w) noexcept {
 
 struct TinyTwiddleTables {
     Tw32Entry tw32[128]{};
-    Tw64Entry tw64[128]{};
 };
 
 consteval TinyTwiddleTables make_tiny_twiddles_ce() noexcept {
@@ -208,12 +181,6 @@ consteval TinyTwiddleTables make_tiny_twiddles_ce() noexcept {
     for (uint32_t z = 0u; z < 128u; ++z) {
         const uint32_t c32 = gf32_inv_ce(0x80000000u ^ z);
         tbl.tw32[z] = make_tw32_ce(c32);
-        const uint64_t c64 = gf64_inv_ce((uint64_t{1u} << 63u) ^ static_cast<uint64_t>(z));
-        const uint32_t c0 = static_cast<uint32_t>(c64);
-        const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
-        tbl.tw64[z].a = make_tw32_ce(c0);
-        tbl.tw64[z].b = make_tw32_ce(gf32_mul_ce(0x20000000u, c1));
-        tbl.tw64[z].s = make_tw32_ce(c0 ^ c1);
     }
     return tbl;
 }
@@ -265,17 +232,17 @@ static inline Tw32Entry make_tw32_rt(uint32_t w) noexcept {
 // ============================================================================
 
 template <typename Ops>
-static CHEETAH_FORCE_INLINE typename Ops::Lut lut_of(uint8_t c) noexcept {
+static SERVAL_FORCE_INLINE typename Ops::Lut lut_of(uint8_t c) noexcept {
     return Ops::load_lut(kNibble.entry[c].lo, kNibble.entry[c].hi);
 }
 
 template <typename Ops>
-static CHEETAH_FORCE_INLINE typename Ops::Lut lut_streamed_of(uint8_t c) noexcept {
+static SERVAL_FORCE_INLINE typename Ops::Lut lut_streamed_of(uint8_t c) noexcept {
     return Ops::load_lut_streamed(kNibble.entry[c].lo, kNibble.entry[c].hi);
 }
 
 template <typename Ops>
-static CHEETAH_FORCE_INLINE typename Ops::Lut lut_lanes_of(const uint8_t cs[Ops::kLanes16]) noexcept {
+static SERVAL_FORCE_INLINE typename Ops::Lut lut_lanes_of(const uint8_t cs[Ops::kLanes16]) noexcept {
     const uint8_t* lo_p[Ops::kLanes16];
     const uint8_t* hi_p[Ops::kLanes16];
     for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
@@ -367,7 +334,7 @@ static inline void vec_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_t c
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void vec_mul_gf16_range(uint8_t* d0, uint8_t* d1,
+static SERVAL_NOINLINE void vec_mul_gf16_range(uint8_t* d0, uint8_t* d1,
                                                 const uint8_t* s0, const uint8_t* s1,
                                                 uint8_t k0, uint8_t k1, uint8_t k2,
                                                 size_t n, bool accumulate) noexcept {
@@ -469,7 +436,7 @@ static inline void vec_mul_gf16_c16_range(uint8_t* d0, uint8_t* d1,
 // 4-accumulator GF(2^32) planar MAC (saves 2 ZMMs on T32 and 6 ZMMs on T64 -> 0 spills!):
 // Accumulates directly into (y0, y1, y2, y3) where output planes are [y0, y2, y1, y3].
 template <typename Ops>
-static CHEETAH_FORCE_INLINE void gf32_mac_acc4_luts(
+static SERVAL_FORCE_INLINE void gf32_mac_acc4_luts(
     typename Ops::Vec& y0, typename Ops::Vec& y1,
     typename Ops::Vec& y2, typename Ops::Vec& y3,
     typename Ops::Vec v0, typename Ops::Vec v1,
@@ -631,7 +598,7 @@ static inline void impl_tiny_dot_gf32_64b_indexed(uint8_t* dst, const uint8_t* c
 // loads each pair of source planes fresh from L1D inside each Karatsuba phase
 // so peak live vector regs stays <= 11/16 (0 loop spills!).
 template <typename Ops>
-static CHEETAH_FORCE_INLINE void gf32_mac_acc4_lanes8_narrow(
+static SERVAL_FORCE_INLINE void gf32_mac_acc4_lanes8_narrow(
     typename Ops::Vec& y0, typename Ops::Vec& y1,
     typename Ops::Vec& y2, typename Ops::Vec& y3,
     const uint8_t* const* srcs, uint32_t rem,
@@ -706,193 +673,11 @@ static CHEETAH_FORCE_INLINE void gf32_mac_acc4_lanes8_narrow(
     }
 }
 
-template <typename Ops, int Phase>
-static CHEETAH_NOINLINE void tiny_dot_gf64_pass_coeffs(uint8_t out32[32],
-                                                       const uint8_t* const* srcs,
-                                                       const uint64_t* coeffs,
-                                                       uint32_t cnt) noexcept {
-    using V = typename Ops::Vec;
-    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-#if defined(__clang__)
-#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
-#endif
-    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-        Tw32Entry tw[Ops::kLanes16];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-        for (uint32_t l = 0u; l < rem; ++l) {
-            const uint64_t c = coeffs[i + l];
-            if constexpr (Phase == 0) {
-                tw[l] = make_tw32_rt(static_cast<uint32_t>(c));
-            } else if constexpr (Phase == 1) {
-                tw[l] = make_tw32_rt(gf32_mul_gamma_rt(static_cast<uint32_t>(c >> 32u)));
-            } else {
-                tw[l] = make_tw32_rt(static_cast<uint32_t>(c) ^ static_cast<uint32_t>(c >> 32u));
-            }
-        }
-        if constexpr (Ops::kLargeRegFile) {
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-            auto ld = [&](size_t rel) noexcept -> V {
-                const V v = Ops::load_pkt_lanes8(srcs + i, rem, ((Phase == 1) ? 32u : 0u) + rel);
-                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs + i, rem, 32u + rel)) : v;
-            };
-            gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, ld(0u), ld(16u), ld(8u), ld(24u), tw);
-        } else {
-            const uint8_t* sp_pad[Ops::kLanes16];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-            for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
-                sp_pad[l] = (l < rem) ? srcs[i + l] : srcs[i];
-                if (l >= rem) tw[l] = Tw32Entry{};
-            }
-            gf32_mac_acc4_lanes8_narrow<Ops>(
-                y0, y1, y2, y3, sp_pad, Ops::kLanes16, (Phase == 1) ? 32u : 0u, (Phase == 2), tw);
-        }
-    }
-    Ops::storeu16(out32 + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-    Ops::storeu16(out32 + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-}
 
-template <typename Ops, int Phase>
-static CHEETAH_NOINLINE void tiny_dot_gf64_pass_indexed(uint8_t out32[32],
-                                                        const uint8_t* const* srcs,
-                                                        const uint8_t* z_idx,
-                                                        uint32_t cnt) noexcept {
-    using V = typename Ops::Vec;
-    V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-#if defined(__clang__)
-#pragma clang loop unroll(disable) vectorize(disable) interleave(disable)
-#endif
-    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-        Tw32Entry tw[Ops::kLanes16];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-        for (uint32_t l = 0u; l < rem; ++l) {
-            const Tw64Entry& e = kTinyTw.tw64[z_idx[i + l] & 127u];
-            if constexpr (Phase == 0) tw[l] = e.a;
-            else if constexpr (Phase == 1) tw[l] = e.b;
-            else tw[l] = e.s;
-        }
-        if constexpr (Ops::kLargeRegFile) {
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-            for (uint32_t l = rem; l < Ops::kLanes16; ++l) tw[l] = tw[0];
-            auto ld = [&](size_t rel) noexcept -> V {
-                const V v = Ops::load_pkt_lanes8(srcs + i, rem, ((Phase == 1) ? 32u : 0u) + rel);
-                return (Phase == 2) ? Ops::vxor(v, Ops::load_pkt_lanes8(srcs + i, rem, 32u + rel)) : v;
-            };
-            gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3, ld(0u), ld(16u), ld(8u), ld(24u), tw);
-        } else {
-            const uint8_t* sp_pad[Ops::kLanes16];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-            for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
-                sp_pad[l] = (l < rem) ? srcs[i + l] : srcs[i];
-                if (l >= rem) tw[l] = Tw32Entry{};
-            }
-            gf32_mac_acc4_lanes8_narrow<Ops>(
-                y0, y1, y2, y3, sp_pad, Ops::kLanes16, (Phase == 1) ? 32u : 0u, (Phase == 2), tw);
-        }
-    }
-    Ops::storeu16(out32 + 0u, Ops::pack_lo64(Ops::hsum_lanes16(y0), Ops::hsum_lanes16(y2)));
-    Ops::storeu16(out32 + 16u, Ops::pack_lo64(Ops::hsum_lanes16(y1), Ops::hsum_lanes16(y3)));
-}
 
-template <typename Ops>
-static inline void finish_tiny_gf64_from_passes(uint8_t* dst,
-                                                const uint8_t tmpA[32],
-                                                const uint8_t tmpB[32],
-                                                const uint8_t tmpS[32],
-                                                bool accumulate) noexcept {
-    using V16 = typename Ops::Vec16;
-    V16 lo0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::loadu16(tmpB + 0u));
-    V16 lo1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::loadu16(tmpB + 16u));
-    V16 hi0 = Ops::vxor16(Ops::loadu16(tmpA + 0u), Ops::loadu16(tmpS + 0u));
-    V16 hi1 = Ops::vxor16(Ops::loadu16(tmpA + 16u), Ops::loadu16(tmpS + 16u));
-    if (accumulate) {
-        lo0 = Ops::vxor16(lo0, Ops::loadu16(dst + 0u));
-        lo1 = Ops::vxor16(lo1, Ops::loadu16(dst + 16u));
-        hi0 = Ops::vxor16(hi0, Ops::loadu16(dst + 32u));
-        hi1 = Ops::vxor16(hi1, Ops::loadu16(dst + 48u));
-    }
-    Ops::storeu16(dst + 0u, lo0);
-    Ops::storeu16(dst + 16u, lo1);
-    Ops::storeu16(dst + 32u, hi0);
-    Ops::storeu16(dst + 48u, hi1);
-}
 
-template <typename Ops>
-static inline void impl_tiny_scale_gf64_64b(uint8_t* dst, const uint8_t* src,
-                                            uint64_t c64, bool accumulate) noexcept {
-    if (c64 == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    if (c64 == 1u) {
-        if (accumulate) {
-            vec_xor_range<Ops>(dst, src, 64u);
-        } else if (dst != src) {
-            std::memcpy(dst, src, 64u);
-        }
-        return;
-    }
-    const uint8_t* s_arr[1] = {src};
-    alignas(16) uint8_t tmpA[32];
-    alignas(16) uint8_t tmpB[32];
-    alignas(16) uint8_t tmpS[32];
-    tiny_dot_gf64_pass_coeffs<Ops, 0>(tmpA, s_arr, &c64, 1u);
-    tiny_dot_gf64_pass_coeffs<Ops, 1>(tmpB, s_arr, &c64, 1u);
-    tiny_dot_gf64_pass_coeffs<Ops, 2>(tmpS, s_arr, &c64, 1u);
-    finish_tiny_gf64_from_passes<Ops>(dst, tmpA, tmpB, tmpS, accumulate);
-}
 
-template <typename Ops>
-static inline void impl_tiny_dot_gf64_64b(uint8_t* dst, const uint8_t* const* srcs,
-                                          const uint64_t* coeffs, uint32_t cnt,
-                                          bool accumulate) noexcept {
-    if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    if (cnt == 1u) {
-        impl_tiny_scale_gf64_64b<Ops>(dst, srcs[0], coeffs[0], accumulate);
-        return;
-    }
-    alignas(16) uint8_t tmpA[32];
-    alignas(16) uint8_t tmpB[32];
-    alignas(16) uint8_t tmpS[32];
-    tiny_dot_gf64_pass_coeffs<Ops, 0>(tmpA, srcs, coeffs, cnt);
-    tiny_dot_gf64_pass_coeffs<Ops, 1>(tmpB, srcs, coeffs, cnt);
-    tiny_dot_gf64_pass_coeffs<Ops, 2>(tmpS, srcs, coeffs, cnt);
-    finish_tiny_gf64_from_passes<Ops>(dst, tmpA, tmpB, tmpS, accumulate);
-}
 
-template <typename Ops>
-static inline void impl_tiny_dot_gf64_64b_indexed(uint8_t* dst, const uint8_t* const* srcs,
-                                                  const uint8_t* z_idx, uint32_t cnt,
-                                                  bool accumulate) noexcept {
-    if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    alignas(16) uint8_t tmpA[32];
-    alignas(16) uint8_t tmpB[32];
-    alignas(16) uint8_t tmpS[32];
-    tiny_dot_gf64_pass_indexed<Ops, 0>(tmpA, srcs, z_idx, cnt);
-    tiny_dot_gf64_pass_indexed<Ops, 1>(tmpB, srcs, z_idx, cnt);
-    tiny_dot_gf64_pass_indexed<Ops, 2>(tmpS, srcs, z_idx, cnt);
-    finish_tiny_gf64_from_passes<Ops>(dst, tmpA, tmpB, tmpS, accumulate);
-}
 
 // ============================================================================
 // 2. Streaming GF(2^16) 1-Dst Dot-Product
@@ -910,7 +695,7 @@ static constexpr size_t kNibbleEvalSlab = 2048u;
 #endif
 
 template <typename Ops, bool Accumulate>
-static CHEETAH_NOINLINE void vec_mul_gf16_2src_range(
+static SERVAL_NOINLINE void vec_mul_gf16_2src_range(
     uint8_t* d0, uint8_t* d1,
     const uint8_t* sa, const uint8_t* sb, size_t half,
     uint16_t ca, uint16_t cb, size_t n) noexcept {
@@ -1015,7 +800,7 @@ static CHEETAH_NOINLINE void vec_mul_gf16_2src_range(
 }
 
 template <typename Ops, bool Accumulate>
-static CHEETAH_NOINLINE void vec_mul_gf16_3src_range(
+static SERVAL_NOINLINE void vec_mul_gf16_3src_range(
     uint8_t* d0, uint8_t* d1,
     const uint8_t* sa, const uint8_t* sb, const uint8_t* sc, size_t half,
     uint16_t ca, uint16_t cb, uint16_t cc, size_t n) noexcept {
@@ -1296,7 +1081,7 @@ static inline void impl_stream_dot_gf16_1dst(uint8_t* dst, const uint8_t* const*
 // ============================================================================
 
 template <typename Ops>
-static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const uint8_t* cache_base,
+static SERVAL_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const uint8_t* cache_base,
                                                           uint32_t A, const uint16_t* w16_vec,
                                                           size_t coded_bytes, size_t cache_stride) noexcept {
     const size_t half = coded_bytes >> 1u;
@@ -1379,7 +1164,7 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const ui
 }
 
 template <typename V>
-static CHEETAH_FORCE_INLINE void nibble_vec_fence([[maybe_unused]] V& v) noexcept {
+static SERVAL_FORCE_INLINE void nibble_vec_fence([[maybe_unused]] V& v) noexcept {
 #if defined(__aarch64__) && defined(__GNUC__) && !defined(_MSC_VER)
     asm volatile("" : "+w"(v));
 #elif defined(__AVX512F__) && defined(__GNUC__) && !defined(_MSC_VER)
@@ -1390,7 +1175,7 @@ static CHEETAH_FORCE_INLINE void nibble_vec_fence([[maybe_unused]] V& v) noexcep
 }
 
 template <typename V>
-static CHEETAH_FORCE_INLINE void nibble_vec_fence2([[maybe_unused]] V& a,
+static SERVAL_FORCE_INLINE void nibble_vec_fence2([[maybe_unused]] V& a,
                                                    [[maybe_unused]] V& b) noexcept {
 #if defined(__aarch64__) && defined(__GNUC__) && !defined(_MSC_VER)
     asm volatile("" : "+w"(a), "+w"(b));
@@ -1402,7 +1187,7 @@ static CHEETAH_FORCE_INLINE void nibble_vec_fence2([[maybe_unused]] V& a,
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d3_large(
+static SERVAL_NOINLINE void impl_stream_m2_eval_cache_d3_large(
     uint8_t* dst, uint8_t* dst_hi, const uint8_t* cache_base,
     uint32_t A, const uint8_t* c8_vec, const uint16_t* w16_vec,
     size_t half, size_t cache_stride, size_t bank_stride) noexcept {
@@ -1529,7 +1314,7 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d3_large(
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d5_large_all_one(
+static SERVAL_NOINLINE void impl_stream_m2_eval_cache_d5_large_all_one(
     uint8_t* dst, uint8_t* dst_hi, const uint8_t* cache_base,
     uint32_t A, const uint16_t* w16_vec,
     size_t half, size_t cache_stride, size_t bank_stride) noexcept {
@@ -1656,7 +1441,7 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d5_large_all_one(
 }
 
 template <typename Ops, bool ClassMajor>
-static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d5_large_general(
+static SERVAL_NOINLINE void impl_stream_m2_eval_cache_d5_large_general(
     uint8_t* dst, uint8_t* dst_hi, const uint8_t* cache_base,
     uint32_t A, const uint8_t* c8_vec, const uint16_t* w16_vec,
     size_t half, size_t cache_stride, size_t bank_stride) noexcept {
@@ -1776,36 +1561,109 @@ static CHEETAH_NOINLINE void impl_stream_m2_eval_cache_d5_large_general(
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void m2_eval_cache_strip_fallback(
+static SERVAL_NOINLINE void m2_eval_cache_strip_fallback(
     uint8_t* dst, uint8_t* dst_hi, const uint8_t* cache_base,
     uint32_t A, uint32_t d_lim, const uint8_t* c8_vec, const uint16_t* w16_vec,
     size_t half, size_t cache_stride, size_t stride_A) noexcept {
-    static constexpr size_t kStrip = 512u;
-    alignas(64) uint8_t fold_lo[kStrip];
-    alignas(64) uint8_t fold_hi[kStrip];
+    using V = typename Ops::Vec;
+    static constexpr size_t kSlab =
+        (sizeof(typename Ops::Vec) == 16u) ? kNibbleEvalSlab : 2048u;
 
-    for (size_t sl = 0u; sl < half; sl += kStrip) {
-        const size_t sl_len = (half - sl > kStrip) ? kStrip : (half - sl);
+    for (size_t sl = 0u; sl < half; sl += kSlab) {
+        const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
+        uint8_t* const d0 = dst + sl;
+        uint8_t* const d1 = dst_hi + sl;
         bool acc_cur = false;
         for (uint32_t a = 0u; a < A; ++a) {
             const uint16_t w = w16_vec[a];
             if (w == 0u) continue;
-            const uint8_t* const base_a = cache_base + static_cast<size_t>(a) * cache_stride + sl;
-            std::memcpy(fold_lo, base_a, sl_len);
-            std::memcpy(fold_hi, base_a + half, sl_len);
-            for (uint32_t k = 1u; k < d_lim; ++k) {
-                const uint8_t ck = c8_vec[k];
-                if (ck == 0u) continue;
-                const uint8_t* const pk = base_a + static_cast<size_t>(k) * stride_A;
-                vec_mul_gf8_range<Ops>(fold_lo, pk, ck, sl_len, true);
-                vec_mul_gf8_range<Ops>(fold_hi, pk + half, ck, sl_len, true);
-            }
-            vec_mul_gf16_c16_range<Ops>(dst + sl, dst_hi + sl, fold_lo, fold_hi, w, sl_len, acc_cur);
+            const uint8_t* const p0 = cache_base + static_cast<size_t>(a) * cache_stride + sl;
+            const uint8_t* const p0h = p0 + half;
+            const bool acc_a = acc_cur;
             acc_cur = true;
+            const uint8_t b0 = static_cast<uint8_t>(w & 0xFFu);
+            const uint8_t b1 = static_cast<uint8_t>(w >> 8u);
+            const auto l0 = lut_streamed_of<Ops>(b0);
+            const auto l1 = lut_streamed_of<Ops>(kNibble.a20[b1]);
+            const auto l2 = lut_streamed_of<Ops>(static_cast<uint8_t>(b0 ^ b1));
+
+            size_t off = 0u;
+            for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                V f0 = Ops::loadu(p0 + off);
+                V f1 = Ops::loadu(p0h + off);
+                for (uint32_t k = 1u; k < d_lim; ++k) {
+                    const uint8_t ck = c8_vec[k];
+                    if (ck == 0u) continue;
+                    const auto lck = lut_streamed_of<Ops>(ck);
+                    const size_t sk = static_cast<size_t>(k) * stride_A + off;
+                    f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + sk)), lck);
+                    f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + sk)), lck);
+                }
+                const auto sp0 = Ops::split(f0);
+                const auto sp1 = Ops::split(f1);
+                const auto sps = Ops::split_xor(sp0, sp1);
+                if (acc_a) {
+                    V a0 = Ops::loadu(d0 + off);
+                    V a1 = Ops::loadu(d1 + off);
+                    Ops::madd_split_both(a0, a1, sp0, l0);
+                    Ops::storeu(d0 + off, Ops::madd_split(a0, sp1, l1));
+                    Ops::storeu(d1 + off, Ops::madd_split(a1, sps, l2));
+                } else {
+                    const V m = Ops::mul_split(sp0, l0);
+                    Ops::storeu(d0 + off, Ops::madd_split(m, sp1, l1));
+                    Ops::storeu(d1 + off, Ops::madd_split(m, sps, l2));
+                }
+            }
+            if constexpr (Ops::kHasMaskedTail) {
+                if (off < sl_len) {
+                    const auto mk = Ops::tail_mask(sl_len - off);
+                    V f0 = Ops::maskz_loadu(mk, p0 + off);
+                    V f1 = Ops::maskz_loadu(mk, p0h + off);
+                    for (uint32_t k = 1u; k < d_lim; ++k) {
+                        const uint8_t ck = c8_vec[k];
+                        if (ck == 0u) continue;
+                        const auto lck = lut_streamed_of<Ops>(ck);
+                        const size_t sk = static_cast<size_t>(k) * stride_A + off;
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::maskz_loadu(mk, p0 + sk)), lck);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::maskz_loadu(mk, p0h + sk)), lck);
+                    }
+                    const auto sp0 = Ops::split(f0);
+                    const auto sp1 = Ops::split(f1);
+                    const auto sps = Ops::split_xor(sp0, sp1);
+                    if (acc_a) {
+                        V a0 = Ops::maskz_loadu(mk, d0 + off);
+                        V a1 = Ops::maskz_loadu(mk, d1 + off);
+                        Ops::madd_split_both(a0, a1, sp0, l0);
+                        Ops::mask_storeu(d0 + off, mk, Ops::madd_split(a0, sp1, l1));
+                        Ops::mask_storeu(d1 + off, mk, Ops::madd_split(a1, sps, l2));
+                    } else {
+                        const V m = Ops::mul_split(sp0, l0);
+                        Ops::mask_storeu(d0 + off, mk, Ops::madd_split(m, sp1, l1));
+                        Ops::mask_storeu(d1 + off, mk, Ops::madd_split(m, sps, l2));
+                    }
+                }
+            } else {
+                for (; off < sl_len; ++off) {
+                    uint8_t f0 = p0[off], f1 = p0h[off];
+                    for (uint32_t k = 1u; k < d_lim; ++k) {
+                        const uint8_t ck = c8_vec[k];
+                        if (ck == 0u) continue;
+                        const size_t sk = static_cast<size_t>(k) * stride_A + off;
+                        f0 = static_cast<uint8_t>(f0 ^ gf8_mul_rt(p0[sk], ck));
+                        f1 = static_cast<uint8_t>(f1 ^ gf8_mul_rt(p0h[sk], ck));
+                    }
+                    const uint8_t m = gf8_mul_rt(f0, b0);
+                    const uint8_t r0 = static_cast<uint8_t>(m ^ gf8_mul_rt(f1, kNibble.a20[b1]));
+                    const uint8_t r1 = static_cast<uint8_t>(m ^ gf8_mul_rt(static_cast<uint8_t>(f0 ^ f1),
+                                                                           static_cast<uint8_t>(b0 ^ b1)));
+                    d0[off] = acc_a ? static_cast<uint8_t>(d0[off] ^ r0) : r0;
+                    d1[off] = acc_a ? static_cast<uint8_t>(d1[off] ^ r1) : r1;
+                }
+            }
         }
         if (!acc_cur) {
-            std::memset(dst + sl, 0, sl_len);
-            std::memset(dst_hi + sl, 0, sl_len);
+            std::memset(d0, 0, sl_len);
+            std::memset(d1, 0, sl_len);
         }
     }
 }
@@ -2204,7 +2062,7 @@ static inline void impl_stream_r4_add_d_gf8(uint8_t* bank_base, const uint8_t* s
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void impl_stream_r4_fold_class_gf8_generic(uint8_t* class_base, uint32_t d_lim,
+static SERVAL_NOINLINE void impl_stream_r4_fold_class_gf8_generic(uint8_t* class_base, uint32_t d_lim,
                                                                    const uint8_t* rho_pows,
                                                                    size_t coded_bytes, size_t cache_stride) noexcept {
     using V = typename Ops::Vec;
@@ -2421,7 +2279,7 @@ static inline void impl_stream_r4_fold_class_gf8(uint8_t* class_base, uint32_t d
 // ============================================================================
 
 template <typename Ops, bool AccumEv>
-static CHEETAH_NOINLINE void r4_add_src_step2_large(
+static SERVAL_NOINLINE void r4_add_src_step2_large(
     uint8_t* raw_p, uint8_t* m0, uint8_t* m1, uint8_t* m2, uint8_t* m3,
     uint8_t* old_delay, const uint8_t* data,
     uint8_t z1, uint8_t z2, uint8_t z3, uint16_t ev_c16, size_t half) noexcept {
@@ -2546,7 +2404,7 @@ static CHEETAH_NOINLINE void r4_add_src_step2_large(
 }
 
 template <typename Ops, bool AccumEv>
-static CHEETAH_FORCE_INLINE void impl_stream_r4_add_src_fused_core(
+static SERVAL_FORCE_INLINE void impl_stream_r4_add_src_fused_core(
     uint8_t* raw_p, uint8_t* mom_base,
     uint8_t* old_delay, uint8_t* new_delay,
     const uint8_t* data, uint8_t z_s,
@@ -2641,7 +2499,7 @@ static inline void impl_stream_r4_add_src_r0_fused(uint8_t* raw_p, uint8_t* mom_
 // ============================================================================
 
 template <typename Ops>
-static CHEETAH_NOINLINE void m2_rebuild_source_fused_m4(
+static SERVAL_NOINLINE void m2_rebuild_source_fused_m4(
     uint8_t* bin0, uint8_t* m0, uint8_t* m1, uint8_t* m2, uint8_t* m3,
     const uint8_t* src, size_t half, uint16_t c16, uint8_t z1, uint8_t z2, uint8_t z3) noexcept {
     using V = typename Ops::Vec;
@@ -2782,7 +2640,7 @@ static inline void impl_stream_m2_rebuild_chunk(uint8_t* cache_base, uint8_t* mo
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void m2_update_moments4_pair(uint8_t* mom_base,
+static SERVAL_NOINLINE void m2_update_moments4_pair(uint8_t* mom_base,
                                                      const uint8_t* sa,
                                                      const uint8_t* sb,
                                                      uint8_t z1,
@@ -3074,7 +2932,7 @@ static inline void add_folded5_scaled(uint8_t* cb, const uint8_t* src, uint16_t 
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void m2_update_moments4_single(uint8_t* mom_base,
+static SERVAL_NOINLINE void m2_update_moments4_single(uint8_t* mom_base,
                                                        const uint8_t* src,
                                                        uint8_t z1,
                                                        size_t coded_bytes, size_t cache_stride) noexcept {
@@ -3155,7 +3013,7 @@ static inline void impl_stream_m2_patch_folded_d5(uint8_t* cache_base, uint8_t* 
 // ============================================================================
 
 template <typename Ops, bool Accumulate>
-static CHEETAH_NOINLINE void vec_mul_gf32_neon_pass1(
+static SERVAL_NOINLINE void vec_mul_gf32_neon_pass1(
     uint8_t* dp, size_t dq, const uint8_t* sp, size_t sq, size_t n, const Tw32Entry& tw) noexcept {
     using V = typename Ops::Vec;
     const size_t dq2 = dq * 2u, dq3 = dq * 3u;
@@ -3239,7 +3097,7 @@ static CHEETAH_NOINLINE void vec_mul_gf32_neon_pass1(
 }
 
 template <typename Ops>
-static CHEETAH_NOINLINE void vec_mul_gf32_neon_pass2(
+static SERVAL_NOINLINE void vec_mul_gf32_neon_pass2(
     uint8_t* dp, size_t dq, const uint8_t* sp, size_t sq, size_t n, const Tw32Entry& tw) noexcept {
     // ARM64 NEON Pass 2 (3 LUT pairs = 6 Q regs, <= 15 live Q regs -> 0 Q-register spills on Clang & GCC).
     using V = typename Ops::Vec;
@@ -3260,7 +3118,7 @@ static CHEETAH_NOINLINE void vec_mul_gf32_neon_pass2(
 }
 
 template <typename Ops, bool Accumulate>
-static CHEETAH_NOINLINE void vec_mul_gf32_hoisted_range(
+static SERVAL_NOINLINE void vec_mul_gf32_hoisted_range(
     uint8_t* dp, const uint8_t* sp, size_t q, size_t n, const Tw32Entry& tw) noexcept {
     // 32-reg ISAs:
     //   - AVX-512 (kHasMaskedTail): hoist all 9 LUT pairs (18 ZMM regs) ONCE per src/dst,
@@ -3829,252 +3687,6 @@ static inline void impl_stream_mul_add_gf32_1src(uint8_t* const* dsts, uint32_t 
                 }
             }
         }
-    }
-}
-
-// Self-reciprocal polynomial constant-sharing & loop-inverted register-resident parity leaves:
-// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-template <typename Ops>
-static inline void impl_stream_uep_sr4_gf8(uint8_t* sr_cache, size_t slot_stride,
-                                           const uint8_t* const* srcs, uint32_t cnt,
-                                           size_t coded_bytes) noexcept {
-    if (coded_bytes == 0u) return;
-    uint8_t* const p0 = sr_cache + 0u * slot_stride;
-    uint8_t* const p1 = sr_cache + 1u * slot_stride;
-    uint8_t* const p2 = sr_cache + 2u * slot_stride;
-    uint8_t* const p3 = sr_cache + 3u * slot_stride;
-    if (cnt == 0u) {
-        vec_zero_range<Ops>(p0, coded_bytes);
-        vec_zero_range<Ops>(p1, coded_bytes);
-        vec_zero_range<Ops>(p2, coded_bytes);
-        vec_zero_range<Ops>(p3, coded_bytes);
-        return;
-    }
-
-    using V = typename Ops::Vec;
-    const auto l38 = lut_of<Ops>(0x38u);
-    const auto lCF = lut_of<Ops>(0xCFu);
-    size_t off = 0u;
-
-    if constexpr (Ops::kLargeRegFile) {
-        // 32-reg ISAs (AVX-512 128 B paired-ZMM, ARM64 NEON 32 B paired-Q): <= 18/32 regs -> 0 spills!
-        for (; off + 2u * Ops::kW <= coded_bytes; off += 2u * Ops::kW) {
-            V r0a = Ops::zero(), r1a = Ops::zero(), r2a = Ops::zero(), r3a = Ops::zero();
-            V r0b = Ops::zero(), r1b = Ops::zero(), r2b = Ops::zero(), r3b = Ops::zero();
-            for (uint32_t t = 0u; t < cnt; ++t) {
-                const uint8_t* const sp = srcs[t] + off;
-                {
-                    const V fa = Ops::vxor(r3a, Ops::loadu(sp));
-                    const auto sfa = Ops::split(fa);
-                    const V aa = Ops::mul_split(sfa, l38);
-                    const V ba = Ops::mul_split(sfa, lCF);
-                    r3a = Ops::vxor(r2a, aa);
-                    r2a = Ops::vxor(r1a, ba);
-                    r1a = Ops::vxor(r0a, aa);
-                    r0a = fa;
-                }
-                {
-                    const V fb = Ops::vxor(r3b, Ops::loadu(sp + Ops::kW));
-                    const auto sfb = Ops::split(fb);
-                    const V ab = Ops::mul_split(sfb, l38);
-                    const V bb = Ops::mul_split(sfb, lCF);
-                    r3b = Ops::vxor(r2b, ab);
-                    r2b = Ops::vxor(r1b, bb);
-                    r1b = Ops::vxor(r0b, ab);
-                    r0b = fb;
-                }
-            }
-            Ops::storeu(p0 + off, r0a); Ops::storeu(p0 + off + Ops::kW, r0b);
-            Ops::storeu(p1 + off, r1a); Ops::storeu(p1 + off + Ops::kW, r1b);
-            Ops::storeu(p2 + off, r2a); Ops::storeu(p2 + off + Ops::kW, r2b);
-            Ops::storeu(p3 + off, r3a); Ops::storeu(p3 + off + Ops::kW, r3b);
-        }
-    }
-
-    for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
-        V r0 = Ops::zero(), r1 = Ops::zero(), r2 = Ops::zero(), r3 = Ops::zero();
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const V f = Ops::vxor(r3, Ops::loadu(srcs[t] + off));
-            const auto sf = Ops::split(f);
-            const V a = Ops::mul_split(sf, l38);
-            const V b = Ops::mul_split(sf, lCF);
-            r3 = Ops::vxor(r2, a);
-            r2 = Ops::vxor(r1, b);
-            r1 = Ops::vxor(r0, a);
-            r0 = f;
-        }
-        Ops::storeu(p0 + off, r0);
-        Ops::storeu(p1 + off, r1);
-        Ops::storeu(p2 + off, r2);
-        Ops::storeu(p3 + off, r3);
-    }
-
-    if constexpr (Ops::kHasMaskedTail) {
-        if (off < coded_bytes) {
-            const auto mk = Ops::tail_mask(coded_bytes - off);
-            V r0 = Ops::zero(), r1 = Ops::zero(), r2 = Ops::zero(), r3 = Ops::zero();
-            for (uint32_t t = 0u; t < cnt; ++t) {
-                const V f = Ops::vxor(r3, Ops::maskz_loadu(mk, srcs[t] + off));
-                const auto sf = Ops::split(f);
-                const V a = Ops::mul_split(sf, l38);
-                const V b = Ops::mul_split(sf, lCF);
-                r3 = Ops::vxor(r2, a);
-                r2 = Ops::vxor(r1, b);
-                r1 = Ops::vxor(r0, a);
-                r0 = f;
-            }
-            Ops::mask_storeu(p0 + off, mk, r0);
-            Ops::mask_storeu(p1 + off, mk, r1);
-            Ops::mask_storeu(p2 + off, mk, r2);
-            Ops::mask_storeu(p3 + off, mk, r3);
-        }
-        return;
-    }
-
-    for (; off < coded_bytes; ++off) {
-        uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t f = static_cast<uint8_t>(r3 ^ srcs[t][off]);
-            const uint8_t a = gf8_mul_rt(f, 0x38u);
-            const uint8_t b = gf8_mul_rt(f, 0xCFu);
-            r3 = static_cast<uint8_t>(r2 ^ a);
-            r2 = static_cast<uint8_t>(r1 ^ b);
-            r1 = static_cast<uint8_t>(r0 ^ a);
-            r0 = f;
-        }
-        p0[off] = r0;
-        p1[off] = r1;
-        p2[off] = r2;
-        p3[off] = r3;
-    }
-}
-
-template <typename Ops>
-static inline void impl_stream_uep_sr6_gf8(uint8_t* sr_cache, size_t slot_stride,
-                                           const uint8_t* const* srcs, uint32_t cnt,
-                                           size_t coded_bytes) noexcept {
-    if (coded_bytes == 0u) return;
-    uint8_t* const p0 = sr_cache + 0u * slot_stride;
-    uint8_t* const p1 = sr_cache + 1u * slot_stride;
-    uint8_t* const p2 = sr_cache + 2u * slot_stride;
-    uint8_t* const p3 = sr_cache + 3u * slot_stride;
-    uint8_t* const p4 = sr_cache + 4u * slot_stride;
-    uint8_t* const p5 = sr_cache + 5u * slot_stride;
-    if (cnt == 0u) {
-        vec_zero_range<Ops>(p0, coded_bytes);
-        vec_zero_range<Ops>(p1, coded_bytes);
-        vec_zero_range<Ops>(p2, coded_bytes);
-        vec_zero_range<Ops>(p3, coded_bytes);
-        vec_zero_range<Ops>(p4, coded_bytes);
-        vec_zero_range<Ops>(p5, coded_bytes);
-        return;
-    }
-
-    using V = typename Ops::Vec;
-    const auto l25 = lut_of<Ops>(0x25u);
-    const auto l6C = lut_of<Ops>(0x6Cu);
-    size_t off = 0u;
-
-    if constexpr (Ops::kLargeRegFile) {
-        const auto l8E = lut_of<Ops>(0x8Eu);
-        for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
-            V r0 = Ops::zero(), r1 = Ops::zero(), r2 = Ops::zero();
-            V r3 = Ops::zero(), r4 = Ops::zero(), r5 = Ops::zero();
-            for (uint32_t t = 0u; t < cnt; ++t) {
-                const V f = Ops::vxor(r5, Ops::loadu(srcs[t] + off));
-                const auto sf = Ops::split(f);
-                const V a = Ops::mul_split(sf, l25);
-                const V b = Ops::mul_split(sf, l6C);
-                const V c = Ops::mul_split(sf, l8E);
-                r5 = Ops::vxor(r4, a);
-                r4 = Ops::vxor(r3, b);
-                r3 = Ops::vxor(r2, c);
-                r2 = Ops::vxor(r1, b);
-                r1 = Ops::vxor(r0, a);
-                r0 = f;
-            }
-            Ops::storeu(p0 + off, r0);
-            Ops::storeu(p1 + off, r1);
-            Ops::storeu(p2 + off, r2);
-            Ops::storeu(p3 + off, r3);
-            Ops::storeu(p4 + off, r4);
-            Ops::storeu(p5 + off, r5);
-        }
-        if constexpr (Ops::kHasMaskedTail) {
-            if (off < coded_bytes) {
-                const auto mk = Ops::tail_mask(coded_bytes - off);
-                V r0 = Ops::zero(), r1 = Ops::zero(), r2 = Ops::zero();
-                V r3 = Ops::zero(), r4 = Ops::zero(), r5 = Ops::zero();
-                for (uint32_t t = 0u; t < cnt; ++t) {
-                    const V f = Ops::vxor(r5, Ops::maskz_loadu(mk, srcs[t] + off));
-                    const auto sf = Ops::split(f);
-                    const V a = Ops::mul_split(sf, l25);
-                    const V b = Ops::mul_split(sf, l6C);
-                    const V c = Ops::mul_split(sf, l8E);
-                    r5 = Ops::vxor(r4, a);
-                    r4 = Ops::vxor(r3, b);
-                    r3 = Ops::vxor(r2, c);
-                    r2 = Ops::vxor(r1, b);
-                    r1 = Ops::vxor(r0, a);
-                    r0 = f;
-                }
-                Ops::mask_storeu(p0 + off, mk, r0);
-                Ops::mask_storeu(p1 + off, mk, r1);
-                Ops::mask_storeu(p2 + off, mk, r2);
-                Ops::mask_storeu(p3 + off, mk, r3);
-                Ops::mask_storeu(p4 + off, mk, r4);
-                Ops::mask_storeu(p5 + off, mk, r5);
-            }
-            return;
-        }
-    } else {
-        // 16-reg ISAs (AVX2, SSSE3): hoist l25 & l6C, stream l8E (<= 14/16 regs live -> 0 spills!).
-        for (; off + Ops::kW <= coded_bytes; off += Ops::kW) {
-            V r0 = Ops::zero(), r1 = Ops::zero(), r2 = Ops::zero();
-            V r3 = Ops::zero(), r4 = Ops::zero(), r5 = Ops::zero();
-            for (uint32_t t = 0u; t < cnt; ++t) {
-                const V f = Ops::vxor(r5, Ops::loadu(srcs[t] + off));
-                const auto sf = Ops::split(f);
-                const V a = Ops::mul_split(sf, l25);
-                r5 = Ops::vxor(r4, a);
-                const V r1_next = Ops::vxor(r0, a);
-                r0 = f;
-                const V b = Ops::mul_split(sf, l6C);
-                r4 = Ops::vxor(r3, b);
-                const V r2_next = Ops::vxor(r1, b);
-                r1 = r1_next;
-                r3 = Ops::madd_split(r2, sf, lut_streamed_of<Ops>(0x8Eu));
-                r2 = r2_next;
-            }
-            Ops::storeu(p0 + off, r0);
-            Ops::storeu(p1 + off, r1);
-            Ops::storeu(p2 + off, r2);
-            Ops::storeu(p3 + off, r3);
-            Ops::storeu(p4 + off, r4);
-            Ops::storeu(p5 + off, r5);
-        }
-    }
-
-    for (; off < coded_bytes; ++off) {
-        uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u, r5 = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t f = static_cast<uint8_t>(r5 ^ srcs[t][off]);
-            const uint8_t a = gf8_mul_rt(f, 0x25u);
-            const uint8_t b = gf8_mul_rt(f, 0x6Cu);
-            const uint8_t c = gf8_mul_rt(f, 0x8Eu);
-            r5 = static_cast<uint8_t>(r4 ^ a);
-            r4 = static_cast<uint8_t>(r3 ^ b);
-            r3 = static_cast<uint8_t>(r2 ^ c);
-            r2 = static_cast<uint8_t>(r1 ^ b);
-            r1 = static_cast<uint8_t>(r0 ^ a);
-            r0 = f;
-        }
-        p0[off] = r0;
-        p1[off] = r1;
-        p2[off] = r2;
-        p3[off] = r3;
-        p4[off] = r4;
-        p5[off] = r5;
     }
 }
 

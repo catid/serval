@@ -139,16 +139,15 @@ endfunction()
 set(_sim_missing_competitors "")
 
 # ============================================================================
-# 1. Core Serval (cheetah_rateless) library from parent repo (zero repo pollution)
+# 1. Core Unified Serval library from parent repo (zero repo pollution)
 # ============================================================================
-if(NOT TARGET cheetah_rateless)
+if(NOT TARGET serval)
     set(BUILD_TESTING OFF)
-    set(CHEETAH_RATELESS_BUILD_TESTS OFF)
-    set(CHEETAH_RATELESS_BUILD_BENCHMARKS OFF)
-    set(CHEETAH_RATELESS_BUILD_EXAMPLES OFF)
-    set(CHEETAH_RATELESS_INSTALL OFF)
+    set(SERVAL_BUILD_TESTS OFF)
+    set(SERVAL_BUILD_BENCHMARKS OFF)
+    set(SERVAL_BUILD_EXAMPLES OFF)
+    set(SERVAL_INSTALL OFF)
     set(SERVAL_BUILD_COMPETITORS OFF)
-    set(SERVAL_BUILD_C_API OFF)
     add_subdirectory("${SERVAL_REPO_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/serval_build" EXCLUDE_FROM_ALL)
 endif()
 
@@ -1167,7 +1166,7 @@ target_compile_definitions(sim_mode2_adapters PRIVATE
 target_compile_definitions(sim_mode2_adapters PUBLIC
     SERVAL_SIM_BUILD_TYPE="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,${_sim_single_cfg}>"
 )
-target_link_libraries(sim_mode2_adapters PUBLIC cheetah_rateless Threads::Threads)
+target_link_libraries(sim_mode2_adapters PUBLIC serval::serval Threads::Threads)
 if(SIM_HAS_SIAMESE)
     target_link_libraries(sim_mode2_adapters PRIVATE sim_siamese)
 endif()

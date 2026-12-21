@@ -1,0 +1,31 @@
+# Canonical Unified Serval Native Library Source Manifest (TIER|PATH)
+# Single source of truth consumed by CMake, Cargo (build.rs), Go (build_native.sh),
+# Python (setup.py), and tests/audit_isa.py.
+BASELINE|src/serval_cpuid.cpp
+BASELINE|src/internal/core/tower_tables.cpp
+BASELINE|src/internal/kernels/kernels_dispatch.cpp
+BASELINE|src/internal/kernels/kernels_scalar.cpp
+BASELINE|src/internal/v2_common/v2_primitives.cpp
+BASELINE|src/internal/v2_stream/v2_stream_scalar.cpp
+BASELINE|src/internal/v2_stream/m2_dec.cpp
+BASELINE|src/internal/v2_stream/r4_stream.cpp
+BASELINE|src/internal/v2_stream/t32_stream.cpp
+BASELINE|src/internal/v2_stream/uep_stream.cpp
+BASELINE|src/serval_c.cpp
+SSSE3|src/internal/kernels/kernels_ssse3.cpp
+SSSE3|src/internal/v2_stream/v2_stream_ssse3.cpp
+AVX128|src/internal/kernels/kernels_avx128.cpp
+AVX2|src/internal/kernels/kernels_avx2.cpp
+AVX2|src/internal/v2_stream/v2_stream_avx2.cpp
+AVX2_GFNI|src/internal/kernels/kernels_avx2_gfni.cpp
+AVX2_GFNI|src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp
+AVX2_GFNI|src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp
+AVX512|src/internal/kernels/kernels_avx512.cpp
+AVX512|src/internal/v2_stream/v2_stream_avx512.cpp
+AVX512_GFNI|src/internal/kernels/kernels_avx512_gfni.cpp
+AVX512_GFNI|src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp
+AVX512_GFNI|src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp
+NEON|src/internal/kernels/kernels_neon.cpp
+NEON|src/internal/v2_stream/v2_stream_neon.cpp
+NEON_SHA3|src/internal/kernels/kernels_neon_sha3.cpp
+NEON_SHA3|src/internal/v2_stream/v2_stream_neon_sha3.cpp

@@ -7,7 +7,7 @@
 // confirms FEAT_SHA3 support at runtime.
 // ZERO CRYPTO/AES/PMULL64, ZERO SVE/SME, ZERO LSE, ZERO COMDAT, ZERO weak FUNC, ZERO .init_array.
 
-#include "internal/cheetah_compiler.hpp"
+#include "internal/serval_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
 #if (defined(__aarch64__) || defined(_M_ARM64))
@@ -52,15 +52,6 @@ void tiny_dot_gf32_64b_indexed_neon_sha3(uint8_t* dst, const uint8_t* const* src
 void tiny_scale_gf32_64b_neon_sha3(uint8_t* dst, const uint8_t* src, uint32_t c32, bool accumulate) noexcept {
     arm64_tiny_scale_gf32_64b(dst, src, c32, accumulate);
 }
-void tiny_dot_gf64_64b_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint64_t* coeffs, uint32_t cnt, bool accumulate) noexcept {
-    arm64_tiny_dot_gf64_64b(dst, srcs, coeffs, cnt, accumulate);
-}
-void tiny_dot_gf64_64b_indexed_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint8_t* z_idx, uint32_t cnt, bool accumulate) noexcept {
-    arm64_tiny_dot_gf64_64b_indexed(dst, srcs, z_idx, cnt, accumulate);
-}
-void tiny_scale_gf64_64b_neon_sha3(uint8_t* dst, const uint8_t* src, uint64_t c64, bool accumulate) noexcept {
-    arm64_tiny_scale_gf64_64b(dst, src, c64, accumulate);
-}
 void stream_dot_gf16_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_dot_gf16_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
@@ -99,12 +90,6 @@ void stream_dot_gf32_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, co
 }
 void stream_mul_add_gf32_1src_neon_sha3(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint32_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_mul_add_gf32_1src<Arm64NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
-}
-void stream_uep_sr4_gf8_neon_sha3(uint8_t* sr_cache, size_t slot_stride, const uint8_t* const* srcs, uint32_t cnt, size_t coded_bytes) noexcept {
-    impl_stream_uep_sr4_gf8<Arm64NibbleOps>(sr_cache, slot_stride, srcs, cnt, coded_bytes);
-}
-void stream_uep_sr6_gf8_neon_sha3(uint8_t* sr_cache, size_t slot_stride, const uint8_t* const* srcs, uint32_t cnt, size_t coded_bytes) noexcept {
-    impl_stream_uep_sr6_gf8<Arm64NibbleOps>(sr_cache, slot_stride, srcs, cnt, coded_bytes);
 }
 void stream_uep_dot_gf32_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t plane_stride, size_t q_simd, bool accumulate) noexcept {
     impl_stream_uep_dot_gf32_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);

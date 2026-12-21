@@ -7,13 +7,13 @@
 //   - Strided planar GF(2^32) 1-Dst UEP dot-product kernel
 // Strictly AVX2 + GFNI only (0 AVX-512/EVEX/COMDAT/.init_array/YMM spills).
 
-#include "internal/cheetah_compiler.hpp"
+#include "internal/serval_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
 #include <cstring>
 #include <immintrin.h>
 
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+#if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
 
 namespace {
 
@@ -67,19 +67,19 @@ static_assert(gf8_mul_ce(0x20u, 0x20u) == 0x74u);
 
 static constexpr AlphaTables kAlpha = make_alpha_tables_ce();
 
-static CHEETAH_FORCE_INLINE __m128i bcast_mat128(uint8_t c) noexcept {
+static SERVAL_FORCE_INLINE __m128i bcast_mat128(uint8_t c) noexcept {
     return _mm_set1_epi64x(static_cast<long long>(kAlpha.mul_mat[c]));
 }
 
-static CHEETAH_FORCE_INLINE __m256i bcast_mat256(uint8_t c) noexcept {
+static SERVAL_FORCE_INLINE __m256i bcast_mat256(uint8_t c) noexcept {
     return _mm256_set1_epi64x(static_cast<long long>(kAlpha.mul_mat[c]));
 }
 
-static CHEETAH_FORCE_INLINE __m128i gfmul128(__m128i a, __m128i m) noexcept {
+static SERVAL_FORCE_INLINE __m128i gfmul128(__m128i a, __m128i m) noexcept {
     return _mm_gf2p8affine_epi64_epi8(a, m, 0);
 }
 
-static CHEETAH_FORCE_INLINE __m256i gfmul256(__m256i a, __m256i m) noexcept {
+static SERVAL_FORCE_INLINE __m256i gfmul256(__m256i a, __m256i m) noexcept {
     return _mm256_gf2p8affine_epi64_epi8(a, m, 0);
 }
 
@@ -129,221 +129,6 @@ static inline Tw32Entry avx2_gfni_make_tw32(uint32_t w) noexcept {
 }  // namespace
 
 namespace serval::v2::stream {
-
-// Self-reciprocal polynomial constant-sharing & loop-inverted register-resident parity leaves:
-// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-void stream_uep_sr4_gf8_avx2_gfni(uint8_t* sr_cache, size_t slot_stride,
-                                  const uint8_t* const* srcs, uint32_t cnt,
-                                  size_t coded_bytes) noexcept {
-    if (coded_bytes == 0u) return;
-    uint8_t* const p0 = sr_cache + 0u * slot_stride;
-    uint8_t* const p1 = sr_cache + 1u * slot_stride;
-    uint8_t* const p2 = sr_cache + 2u * slot_stride;
-    uint8_t* const p3 = sr_cache + 3u * slot_stride;
-    if (cnt == 0u) {
-        std::memset(p0, 0, coded_bytes);
-        std::memset(p1, 0, coded_bytes);
-        std::memset(p2, 0, coded_bytes);
-        std::memset(p3, 0, coded_bytes);
-        return;
-    }
-
-    const __m256i m38_256 = bcast_mat256(0x38u);
-    const __m256i mCF_256 = bcast_mat256(0xCFu);
-    size_t off = 0u;
-
-    // 64 B paired-YMM schedule (<= 13/16 YMMs live -> 0 spills!)
-    for (; off + 64u <= coded_bytes; off += 64u) {
-        const __m256i z = _mm256_setzero_si256();
-        __m256i r0a = z, r1a = z, r2a = z, r3a = z;
-        __m256i r0b = z, r1b = z, r2b = z, r3b = z;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t* const sp = srcs[t] + off;
-            {
-                const __m256i fa = _mm256_xor_si256(r3a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)));
-                const __m256i aa = gfmul256(fa, m38_256);
-                const __m256i ba = gfmul256(fa, mCF_256);
-                r3a = _mm256_xor_si256(r2a, aa);
-                r2a = _mm256_xor_si256(r1a, ba);
-                r1a = _mm256_xor_si256(r0a, aa);
-                r0a = fa;
-            }
-            {
-                const __m256i fb = _mm256_xor_si256(r3b, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u)));
-                const __m256i ab = gfmul256(fb, m38_256);
-                const __m256i bb = gfmul256(fb, mCF_256);
-                r3b = _mm256_xor_si256(r2b, ab);
-                r2b = _mm256_xor_si256(r1b, bb);
-                r1b = _mm256_xor_si256(r0b, ab);
-                r0b = fb;
-            }
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + off), r0a);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + off + 32u), r0b);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + off), r1a);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + off + 32u), r1b);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + off), r2a);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + off + 32u), r2b);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + off), r3a);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + off + 32u), r3b);
-    }
-
-    if (off + 32u <= coded_bytes) {
-        const __m256i z = _mm256_setzero_si256();
-        __m256i r0 = z, r1 = z, r2 = z, r3 = z;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const __m256i f = _mm256_xor_si256(r3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[t] + off)));
-            const __m256i a = gfmul256(f, m38_256);
-            const __m256i b = gfmul256(f, mCF_256);
-            r3 = _mm256_xor_si256(r2, a);
-            r2 = _mm256_xor_si256(r1, b);
-            r1 = _mm256_xor_si256(r0, a);
-            r0 = f;
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + off), r0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + off), r1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + off), r2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + off), r3);
-        off += 32u;
-    }
-
-    if (off + 16u <= coded_bytes) {
-        const __m128i m38_128 = bcast_mat128(0x38u);
-        const __m128i mCF_128 = bcast_mat128(0xCFu);
-        const __m128i z = _mm_setzero_si128();
-        __m128i r0 = z, r1 = z, r2 = z, r3 = z;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const __m128i f = _mm_xor_si128(r3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[t] + off)));
-            const __m128i a = gfmul128(f, m38_128);
-            const __m128i b = gfmul128(f, mCF_128);
-            r3 = _mm_xor_si128(r2, a);
-            r2 = _mm_xor_si128(r1, b);
-            r1 = _mm_xor_si128(r0, a);
-            r0 = f;
-        }
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + off), r0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + off), r1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p2 + off), r2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p3 + off), r3);
-        off += 16u;
-    }
-
-    for (; off < coded_bytes; ++off) {
-        uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t f = static_cast<uint8_t>(r3 ^ srcs[t][off]);
-            const uint8_t a = avx2_gfni_gf8_mul_rt(f, 0x38u);
-            const uint8_t b = avx2_gfni_gf8_mul_rt(f, 0xCFu);
-            r3 = static_cast<uint8_t>(r2 ^ a);
-            r2 = static_cast<uint8_t>(r1 ^ b);
-            r1 = static_cast<uint8_t>(r0 ^ a);
-            r0 = f;
-        }
-        p0[off] = r0;
-        p1[off] = r1;
-        p2[off] = r2;
-        p3[off] = r3;
-    }
-}
-
-void stream_uep_sr6_gf8_avx2_gfni(uint8_t* sr_cache, size_t slot_stride,
-                                  const uint8_t* const* srcs, uint32_t cnt,
-                                  size_t coded_bytes) noexcept {
-    if (coded_bytes == 0u) return;
-    uint8_t* const p0 = sr_cache + 0u * slot_stride;
-    uint8_t* const p1 = sr_cache + 1u * slot_stride;
-    uint8_t* const p2 = sr_cache + 2u * slot_stride;
-    uint8_t* const p3 = sr_cache + 3u * slot_stride;
-    uint8_t* const p4 = sr_cache + 4u * slot_stride;
-    uint8_t* const p5 = sr_cache + 5u * slot_stride;
-    if (cnt == 0u) {
-        std::memset(p0, 0, coded_bytes);
-        std::memset(p1, 0, coded_bytes);
-        std::memset(p2, 0, coded_bytes);
-        std::memset(p3, 0, coded_bytes);
-        std::memset(p4, 0, coded_bytes);
-        std::memset(p5, 0, coded_bytes);
-        return;
-    }
-
-    const __m256i m25_256 = bcast_mat256(0x25u);
-    const __m256i m6C_256 = bcast_mat256(0x6Cu);
-    const __m256i m8E_256 = bcast_mat256(0x8Eu);
-    size_t off = 0u;
-
-    // 32 B YMM schedule (<= 13/16 YMMs live -> 0 spills!)
-    for (; off + 32u <= coded_bytes; off += 32u) {
-        const __m256i z = _mm256_setzero_si256();
-        __m256i r0 = z, r1 = z, r2 = z, r3 = z, r4 = z, r5 = z;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const __m256i f = _mm256_xor_si256(r5, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[t] + off)));
-            const __m256i a = gfmul256(f, m25_256);
-            const __m256i b = gfmul256(f, m6C_256);
-            const __m256i c = gfmul256(f, m8E_256);
-            r5 = _mm256_xor_si256(r4, a);
-            r4 = _mm256_xor_si256(r3, b);
-            r3 = _mm256_xor_si256(r2, c);
-            r2 = _mm256_xor_si256(r1, b);
-            r1 = _mm256_xor_si256(r0, a);
-            r0 = f;
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + off), r0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + off), r1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p2 + off), r2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p3 + off), r3);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p4 + off), r4);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p5 + off), r5);
-    }
-
-    if (off + 16u <= coded_bytes) {
-        const __m128i m25_128 = bcast_mat128(0x25u);
-        const __m128i m6C_128 = bcast_mat128(0x6Cu);
-        const __m128i m8E_128 = bcast_mat128(0x8Eu);
-        const __m128i z = _mm_setzero_si128();
-        __m128i r0 = z, r1 = z, r2 = z, r3 = z, r4 = z, r5 = z;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const __m128i f = _mm_xor_si128(r5, _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[t] + off)));
-            const __m128i a = gfmul128(f, m25_128);
-            const __m128i b = gfmul128(f, m6C_128);
-            const __m128i c = gfmul128(f, m8E_128);
-            r5 = _mm_xor_si128(r4, a);
-            r4 = _mm_xor_si128(r3, b);
-            r3 = _mm_xor_si128(r2, c);
-            r2 = _mm_xor_si128(r1, b);
-            r1 = _mm_xor_si128(r0, a);
-            r0 = f;
-        }
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + off), r0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + off), r1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p2 + off), r2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p3 + off), r3);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p4 + off), r4);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(p5 + off), r5);
-        off += 16u;
-    }
-
-    for (; off < coded_bytes; ++off) {
-        uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u, r5 = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t f = static_cast<uint8_t>(r5 ^ srcs[t][off]);
-            const uint8_t a = avx2_gfni_gf8_mul_rt(f, 0x25u);
-            const uint8_t b = avx2_gfni_gf8_mul_rt(f, 0x6Cu);
-            const uint8_t c = avx2_gfni_gf8_mul_rt(f, 0x8Eu);
-            r5 = static_cast<uint8_t>(r4 ^ a);
-            r4 = static_cast<uint8_t>(r3 ^ b);
-            r3 = static_cast<uint8_t>(r2 ^ c);
-            r2 = static_cast<uint8_t>(r1 ^ b);
-            r1 = static_cast<uint8_t>(r0 ^ a);
-            r0 = f;
-        }
-        p0[off] = r0;
-        p1[off] = r1;
-        p2[off] = r2;
-        p3[off] = r3;
-        p4[off] = r4;
-        p5[off] = r5;
-    }
-}
 
 void stream_uep_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
                                         const uint8_t* const* srcs,

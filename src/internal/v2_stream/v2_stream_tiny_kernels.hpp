@@ -37,14 +37,6 @@ namespace serval::v2::stream {
                                             bool accumulate) noexcept;                      \
     void tiny_scale_gf32_64b_##SUFFIX(uint8_t* dst, const uint8_t* src,                     \
                                       uint32_t c32, bool accumulate) noexcept;              \
-    void tiny_dot_gf64_64b_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,               \
-                                    const uint64_t* coeffs, uint32_t cnt,                   \
-                                    bool accumulate) noexcept;                              \
-    void tiny_dot_gf64_64b_indexed_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,       \
-                                            const uint8_t* z_idx, uint32_t cnt,             \
-                                            bool accumulate) noexcept;                      \
-    void tiny_scale_gf64_64b_##SUFFIX(uint8_t* dst, const uint8_t* src,                     \
-                                      uint64_t c64, bool accumulate) noexcept;              \
     void stream_dot_gf16_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,            \
                                        const uint16_t* coeffs, uint32_t cnt,                \
                                        size_t coded_bytes, bool accumulate) noexcept;       \
@@ -105,48 +97,42 @@ namespace serval::v2::stream {
                                            size_t coded_bytes, bool accumulate) noexcept;
 
 #define SERVAL_V2_DECLARE_UEP_SR_LEAVES(SUFFIX)                                              \
-    void stream_uep_sr4_gf8_##SUFFIX(uint8_t* sr_cache, size_t slot_stride,                  \
-                                     const uint8_t* const* srcs, uint32_t cnt,               \
-                                     size_t coded_bytes) noexcept;                           \
-    void stream_uep_sr6_gf8_##SUFFIX(uint8_t* sr_cache, size_t slot_stride,                  \
-                                     const uint8_t* const* srcs, uint32_t cnt,               \
-                                     size_t coded_bytes) noexcept;                           \
     void stream_uep_dot_gf32_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,         \
                                            const uint32_t* coeffs, uint32_t cnt,             \
                                            size_t plane_stride, size_t q_simd,               \
                                            bool accumulate) noexcept;
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx512_gfni)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(avx512_gfni)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS)
+#if defined(SERVAL_HAS_AVX512_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx512)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(avx512)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+#if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx2_gfni)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(avx2_gfni)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS)
+#if defined(SERVAL_HAS_AVX2_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx2)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(avx2)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS)
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(ssse3)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(ssse3)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+#if defined(SERVAL_HAS_NEON_SHA3_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(neon_sha3)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(neon_sha3)
 #endif
 
-#if defined(CHEETAH_RATELESS_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
 SERVAL_V2_DECLARE_STREAM_LEAVES(neon)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(neon)
 #endif

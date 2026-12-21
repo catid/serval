@@ -58,7 +58,7 @@ namespace ServalV2Bounds
 
 /-- Formal cleared-determinant polynomial `P_M(X) ∈ K[X]` obtained by clearing all
 visible denominators `∏_{(i,j) ∈ E} (X + x_i + y_j)` in the Leibniz expansion of
-`shiftedCauchyMatrix M T x y` (`report.md` §7.1 Eq. 907–910). -/
+`shiftedCauchyMatrix M T x y`. -/
 @[expose] noncomputable def shiftedCauchyClearedPoly
     {K : Type*} [CommRing K]
     {e : ℕ} (M : Fin e → Fin e → Bool) (x y : Fin e → K) : K[X] :=

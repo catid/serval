@@ -52,7 +52,7 @@
 #endif
 #endif
 
-#include "cheetah_rateless/tower.hpp"
+#include "internal/core/tower.hpp"
 
 #include <array>
 #include <atomic>
@@ -63,19 +63,19 @@
 // Only link get_kernels() when at least one SIMD kernel TU is registered by cmake/kernels.cmake
 // and kernels/kernels.hpp is present. Partial tower-only builds and scalar-only architectures
 // link cleanly with zero kernel dependencies using the local non-log nibble fallback.
-#if (defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX128_KERNELS) || \
-     defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS) || \
-     defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS) || defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS) || \
-     defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)) && \
+#if (defined(SERVAL_HAS_SSSE3_KERNELS) || defined(SERVAL_HAS_AVX128_KERNELS) || \
+     defined(SERVAL_HAS_AVX2_KERNELS) || defined(SERVAL_HAS_AVX2_GFNI_KERNELS) || \
+     defined(SERVAL_HAS_AVX512_KERNELS) || defined(SERVAL_HAS_AVX512_GFNI_KERNELS) || \
+     defined(SERVAL_HAS_NEON_KERNELS)) && \
     defined(__has_include)
 # if __has_include("kernels/kernels.hpp")
 #  include "kernels/kernels.hpp"
-#  define CHEETAH_TOWER_TABLES_HAS_KERNELS 1
+#  define SERVAL_TOWER_TABLES_HAS_KERNELS 1
 # else
-#  define CHEETAH_TOWER_TABLES_HAS_KERNELS 0
+#  define SERVAL_TOWER_TABLES_HAS_KERNELS 0
 # endif
 #else
-# define CHEETAH_TOWER_TABLES_HAS_KERNELS 0
+# define SERVAL_TOWER_TABLES_HAS_KERNELS 0
 #endif
 
 #if defined(_WIN32)
@@ -99,10 +99,10 @@
 # endif
 # if defined(_POSIX_VERSION)
 #  include <time.h>
-#  define CHEETAH_CACHE_WAIT_HAS_NANOSLEEP 1
+#  define SERVAL_CACHE_WAIT_HAS_NANOSLEEP 1
 #  if (_POSIX_VERSION >= 200809L) || (defined(_POSIX_PRIORITY_SCHEDULING) && (_POSIX_PRIORITY_SCHEDULING > 0))
 #   include <sched.h>
-#   define CHEETAH_CACHE_WAIT_HAS_SCHED_YIELD 1
+#   define SERVAL_CACHE_WAIT_HAS_SCHED_YIELD 1
 #  endif
 # endif
 #endif
@@ -125,9 +125,9 @@ inline void cache_wait_cpu_relax() noexcept {
 inline void cache_wait_os_yield() noexcept {
 #if defined(_WIN32)
     (void)SwitchToThread();
-#elif defined(CHEETAH_CACHE_WAIT_HAS_SCHED_YIELD)
+#elif defined(SERVAL_CACHE_WAIT_HAS_SCHED_YIELD)
     (void)sched_yield();
-#elif defined(CHEETAH_CACHE_WAIT_HAS_NANOSLEEP)
+#elif defined(SERVAL_CACHE_WAIT_HAS_NANOSLEEP)
     const struct timespec ts{0, 1000L};  // 1 us: surrender the CPU without sched_yield()
     (void)nanosleep(&ts, nullptr);
 #else
@@ -138,7 +138,7 @@ inline void cache_wait_os_yield() noexcept {
 inline void cache_wait_os_sleep() noexcept {
 #if defined(_WIN32)
     Sleep(1u);
-#elif defined(CHEETAH_CACHE_WAIT_HAS_NANOSLEEP)
+#elif defined(SERVAL_CACHE_WAIT_HAS_NANOSLEEP)
     const struct timespec ts{0, 100000L};  // 100 us; EINTR simply re-checks the state
     (void)nanosleep(&ts, nullptr);
 #else
@@ -311,7 +311,7 @@ const Gf16LogExpTables& gf16_log_exp_tables() noexcept {
     if (g_gf16_tables_state.compare_exchange_strong(
             expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
         ScaleGf16Fn scale_fn = nullptr;
-#if CHEETAH_TOWER_TABLES_HAS_KERNELS
+#if SERVAL_TOWER_TABLES_HAS_KERNELS
         scale_fn = get_kernels().scale_gf16;
 #endif
         fill_gf16_log_exp_tables(g_gf16_tables, scale_fn);
@@ -337,12 +337,12 @@ const Gf16LogExpTables& gf16_log_exp_tables() noexcept {
     return g_gf16_tables;
 }
 
-#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS) && CHEETAH_RATELESS_ENABLE_TEST_HOOKS
+#if defined(SERVAL_ENABLE_TEST_HOOKS) && SERVAL_ENABLE_TEST_HOOKS
 namespace detail {
 
 void test_build_gf16_log_exp_tables(Gf16LogExpTables& out, bool force_fallback) noexcept {
     ScaleGf16Fn scale_fn = nullptr;
-#if CHEETAH_TOWER_TABLES_HAS_KERNELS
+#if SERVAL_TOWER_TABLES_HAS_KERNELS
     if (!force_fallback) {
         scale_fn = get_kernels().scale_gf16;
     }

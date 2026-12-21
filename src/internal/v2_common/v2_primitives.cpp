@@ -243,14 +243,6 @@ size_t format_u64_dec(uint64_t v, char* buf) noexcept {
     return n;
 }
 
-[[nodiscard]] bool reserved_is_all_zero(const uint8_t res[32]) noexcept {
-    uint8_t acc = 0u;
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        acc = static_cast<uint8_t>(acc | res[i]);
-    }
-    return acc == 0u;
-}
-
 }  // namespace
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, const uint8_t* msg, size_t len) noexcept {
@@ -654,103 +646,11 @@ SERVAL_NOINLINE void packet_mul_add_gf32(const serval::KernelTable& kt,
     kt.mul_add_gf32(d, s, c, q);
 }
 
-namespace detail {
-
-const char* wire_profile_name_impl(serval_wire_profile_t profile) noexcept {
-    switch (profile) {
-        case SERVAL_WIRE_V1:                      return "V1";
-        case SERVAL_WIRE_V2_STREAM_R4:            return "V2_STREAM_R4";
-        case SERVAL_WIRE_V2_STREAM_T32:           return "V2_STREAM_T32";
-        case SERVAL_WIRE_V2_STREAM_T64:           return "V2_STREAM_T64";
-        case SERVAL_WIRE_V2_STREAM_UEP:           return "V2_STREAM_UEP";
-        default:                                  return "UnknownProfile";
-    }
-}
-
-}  // namespace detail
-
-serval_status_t stream_config_default(serval_v2_options_t* out_opts,
-                                      serval_wire_profile_t profile,
-                                      bool experimental_enabled) noexcept {
-    if (out_opts == nullptr) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (profile == SERVAL_WIRE_V1) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (profile == SERVAL_WIRE_V2_STREAM_T64) {
-        if (!experimental_enabled) {
-            return SERVAL_STATUS_UNSUPPORTED;
-        }
-    } else if (profile != SERVAL_WIRE_V2_STREAM_R4 &&
-               profile != SERVAL_WIRE_V2_STREAM_T32 &&
-               profile != SERVAL_WIRE_V2_STREAM_UEP) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-
-    std::memset(out_opts, 0, sizeof(*out_opts));
-    out_opts->struct_size = static_cast<uint32_t>(sizeof(*out_opts));
-    out_opts->abi_version = SERVAL_C_ABI_VERSION;
-    out_opts->profile = profile;
-    out_opts->flags = 0u;
-    out_opts->stripe_group_count = 1u;
-    out_opts->role = SERVAL_V2_ROLE_UNSPECIFIED;
-    out_opts->isa = SERVAL_V2_ISA_AUTO;
-    out_opts->coding_law = SERVAL_V2_LAW_DEFAULT;
-    out_opts->attempt = 0u;
-
-    if (profile == SERVAL_WIRE_V2_STREAM_R4) {
-        out_opts->w = 1024u;
-        out_opts->packet_bytes = 1408u;
-        out_opts->u_cap = 256u;
-        out_opts->v_max = 512u;
-        out_opts->reorder_capacity = 64u;
-        out_opts->pending_capacity = 64u;
-    } else if (profile == SERVAL_WIRE_V2_STREAM_UEP) {
-        out_opts->w = 128u;
-        out_opts->packet_bytes = 1408u;
-        out_opts->u_cap = 64u;
-        out_opts->v_max = 128u;
-        out_opts->reorder_capacity = 32u;
-        out_opts->pending_capacity = 32u;
-    } else {
-        // STREAM_T32 or STREAM_T64
-        out_opts->w = 64u;
-        out_opts->packet_bytes = 64u;
-        out_opts->u_cap = 32u;
-        out_opts->v_max = 64u;
-        out_opts->reorder_capacity = 16u;
-        out_opts->pending_capacity = 16u;
-    }
-    return SERVAL_STATUS_OK;
-}
-
-serval_status_t validate_stream_options(const serval_v2_options_t* opts,
-                                        uint32_t expected_role,
-                                        bool experimental_enabled) noexcept {
+serval_status_t validate_stream_options(const InternalStreamOptions* opts,
+                                        uint32_t expected_role) noexcept {
     if (opts == nullptr) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (opts->struct_size != sizeof(serval_v2_options_t) ||
-        opts->abi_version != SERVAL_C_ABI_VERSION) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (!reserved_is_all_zero(opts->reserved)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (opts->profile == SERVAL_WIRE_V1) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (opts->profile == SERVAL_WIRE_V2_STREAM_T64) {
-        if (!experimental_enabled) {
-            return SERVAL_STATUS_UNSUPPORTED;
-        }
-    } else if (opts->profile != SERVAL_WIRE_V2_STREAM_R4 &&
-               opts->profile != SERVAL_WIRE_V2_STREAM_T32 &&
-               opts->profile != SERVAL_WIRE_V2_STREAM_UEP) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-
     if (opts->role > SERVAL_V2_ROLE_DECODER) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
@@ -763,20 +663,15 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
     if (opts->isa != SERVAL_V2_ISA_AUTO && opts->isa > SERVAL_ISA_AVX512_GFNI) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (opts->attempt > 15u) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (opts->stripe_group_count != 1u) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (opts->k != 0u) {
+    if (opts->fixed_size > 1u) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
 
     if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
         constexpr uint32_t kValidFlags =
             SERVAL_V2_FLAG_LAZY_FULL_SCAN | SERVAL_V2_FLAG_REF_SHAKE128 |
-            SERVAL_V2_FLAG_M2_LAZY_HORIZON;
+            SERVAL_V2_FLAG_M2_LAZY_HORIZON |
+            SERVAL_V2_FLAG_FRAMED_VARLEN | SERVAL_V2_FLAG_FIXED_PADDED;
         if ((opts->flags & ~kValidFlags) != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
@@ -785,30 +680,31 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
             opts->coding_law != SERVAL_V2_LAW_R6_ORTHO) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        R4ProfileParams pp{};
-        if (!r4_get_profile_params(opts->w, pp)) {
+        if (opts->w == 0u || opts->w > 16384u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (opts->packet_bytes == 0u || opts->packet_bytes > 65536u || (opts->packet_bytes % 4u) != 0u) {
+        if (opts->packet_bytes == 0u || opts->packet_bytes > 65540u || (opts->packet_bytes % 4u) != 0u) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
-        if (opts->u_cap == 0u || opts->u_cap > 256u ||
-            opts->v_max < opts->u_cap || opts->v_max > 512u ||
+        if (opts->u_cap == 0u || opts->u_cap > 16384u ||
+            opts->v_max < opts->u_cap || opts->v_max > 32768u ||
             opts->reorder_capacity > 64u || opts->pending_capacity > 64u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-    } else if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
+        return SERVAL_STATUS_OK;
+    }
+
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
         constexpr uint32_t kValidUepFlags = SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK;
         if ((opts->flags & ~kValidUepFlags) != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
         const uint32_t eff_law = effective_uep_law(opts->coding_law);
-        const bool is_gf8_law =
-            (eff_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY ||
-             eff_law == SERVAL_V2_LAW_UEP_GF8_SR_COHORT);
+        const bool is_gf8_law = (eff_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY);
         if (eff_law != SERVAL_V2_LAW_UEP_2TIER_EGS &&
             eff_law != SERVAL_V2_LAW_UEP_3TIER_EGS &&
             eff_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
+            eff_law != SERVAL_V2_LAW_UEP_GF32_CAUCHY &&
             !is_gf8_law) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
@@ -816,43 +712,36 @@ serval_status_t validate_stream_options(const serval_v2_options_t* opts,
         if (opts->w < 16u || opts->w > max_w) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        // Always tiered internally (+1 B tier byte -> slot max 16384 B).
         if (opts->packet_bytes == 0u || opts->packet_bytes > 16383u) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
         if (opts->u_cap == 0u || opts->u_cap > 256u ||
             opts->v_max < opts->u_cap || opts->v_max > 512u ||
-            opts->reorder_capacity > 64u || opts->pending_capacity > 64u ||
-            opts->block_id > 4096ULL) {
+            opts->reorder_capacity > 64u || opts->pending_capacity > 64u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-    } else {
-        // STREAM_T32 (or experimental STREAM_T64)
-        if (opts->flags != 0u) {
+        return SERVAL_STATUS_OK;
+    }
+
+    if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
+        if (opts->flags != 0u || opts->coding_law != SERVAL_V2_LAW_DEFAULT) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (opts->coding_law != SERVAL_V2_LAW_DEFAULT) {
+        if (opts->w == 0u || opts->w > 128u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (opts->profile == SERVAL_WIRE_V2_STREAM_T32) {
-            if (opts->w != 64u && opts->w != 128u) {
-                return SERVAL_STATUS_INVALID_ARGUMENT;
-            }
-        } else {
-            if (opts->w != 64u) {
-                return SERVAL_STATUS_INVALID_ARGUMENT;
-            }
-        }
-        if (opts->packet_bytes != 64u) {
+        if (opts->max_source_bytes == 0u || opts->max_source_bytes > 64u || opts->packet_bytes != 64u) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
-        if (opts->u_cap == 0u || opts->u_cap > 64u ||
+        if (opts->u_cap == 0u || opts->u_cap > 128u ||
             opts->v_max < opts->u_cap || opts->v_max > 128u ||
             opts->reorder_capacity > 64u || opts->pending_capacity > 64u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
+        return SERVAL_STATUS_OK;
     }
-    return SERVAL_STATUS_OK;
+
+    return SERVAL_STATUS_INVALID_ARGUMENT;
 }
 
 }  // namespace serval::v2

@@ -16,7 +16,7 @@
 #include <cstdint>
 
 #include "internal/v2_common/v2_primitives.hpp"
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 
 namespace serval::v2::stream {
 
@@ -41,10 +41,10 @@ struct M2DecStats {
 
 struct M2Decoder;
 
-[[nodiscard]] serval_status_t m2_decoder_workspace_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t m2_decoder_workspace_bytes(const InternalStreamOptions* opts,
                                                          size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t m2_decoder_create(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
                                                 void* workspace,
                                                 size_t workspace_bytes,
                                                 M2Decoder** out_dec) noexcept;
@@ -52,10 +52,17 @@ struct M2Decoder;
 [[nodiscard]] serval_status_t m2_decoder_reset(M2Decoder* dec, uint64_t session_epoch) noexcept;
 void m2_decoder_destroy(M2Decoder* dec) noexcept;
 
+[[nodiscard]] bool m2_decoder_is_fast_empty(const M2Decoder* dec) noexcept;
+
 [[nodiscard]] serval_status_t m2_decoder_add_source(M2Decoder* dec,
                                                     uint64_t seq,
                                                     const uint8_t* data,
                                                     size_t data_bytes) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
+                                                         uint64_t seq,
+                                                         const uint8_t* data,
+                                                         bool& out_fast_empty) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_add_repair(M2Decoder* dec,
                                                     uint64_t repair_ord,
@@ -63,12 +70,24 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
                                                     const uint8_t* wire_data,
                                                     size_t wire_bytes) noexcept;
 
+[[nodiscard]] serval_status_t m2_decoder_add_repair_fast_fixed(M2Decoder* dec,
+                                                               uint64_t repair_ord,
+                                                               uint64_t newest_seq,
+                                                               const uint8_t* wire_data,
+                                                               bool& out_fast_empty) noexcept;
+
 [[nodiscard]] serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
                                                        uint64_t* out_seq,
                                                        serval_uep_tier_t* out_tier,
                                                        uint8_t* out_data,
                                                        size_t out_cap,
                                                        size_t* out_bytes) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_pop_packet(M2Decoder* dec,
+                                                    uint8_t* out_data,
+                                                    size_t out_cap,
+                                                    serval_packet_t* out_pkt,
+                                                    bool& out_fast_empty) noexcept;
 
 // Internal diagnostic & witness helpers (for unit tests / G-S1a verification).
 [[nodiscard]] M2DecStats m2_decoder_stats(const M2Decoder* dec) noexcept;

@@ -1,19 +1,8 @@
-# Serval Rust Bindings (`serval` + `serval-sys`)
+# Serval Rust Bindings
 
-Zero-CMake, safe, idiomatic Rust bindings for **Serval (`SERVAL_1.0`, 101 C99 exports)** pure streaming FEC:
-
-- **`serval-sys`**: Compiles Serval's C++20 core and per-TU SIMD leaf kernels directly via `cc` with strict per-TU baseline ISA isolation (`-std=c++20 -fno-exceptions -fno-rtti -fno-lto`) and exposes all 101 `SERVAL_1.0` symbols.
-- **`serval`**: Zero-`unsafe` public API covering **v1 causal sliding-window streaming** (`StreamEncoder`, `StreamDecoder`, `ThreadPool`, 32B / M2-Var / F1 Short / F2 Relative wire framing) and **v2 unified streaming** (`StreamV2Encoder`, `StreamV2Decoder` for `R4`, `R4_D5`, `R6_ORTHO`, `M2-DEC`, `T32`, and `STREAM_UEP`).
-
-## Build, Test & Run
-
-From the repository root:
+Safe, zero-allocation Rust bindings (`serval` and `serval-sys`) for the unified Serval streaming erasure codec — routing in strict precedence across 3-tier priority media (`enable_priority == 1`), automatic `67`-byte tiny framing (`enable_priority == 0`, `1 <= max_packet_bytes <= 64`, `1 <= window_packets <= 128`), and general sliding-window streaming (`W = 1..16,384`, `max_packet_bytes = 1..65,536`).
 
 ```bash
-cd bindings/rust
-cargo test --release
-cargo clippy --all-targets -- -D warnings
-cargo run --release --example demo
+cargo test --workspace --release
+cargo run --example demo
 ```
-
-To point at an out-of-tree Serval checkout, set `SERVAL_SRC_DIR=/path/to/serval`.

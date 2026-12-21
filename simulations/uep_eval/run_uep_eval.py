@@ -3,7 +3,7 @@
 # BSD-3-Clause License — see License.md.
 """Reproducible Milestone-1 Baseline Evaluation Driver for Serval UEP Live Video.
 
-Executes compiled `serval_uep_eval_runner` linked against `libserval.so` (`98/98`
+Executes compiled `serval_uep_eval_runner` linked against `libserval.so` (`22/22`
 `SERVAL_1.0` exports) across the 81 real `1920x1080@60fps` `libx264` / `libx265` /
 `libsvtav1` traces (`TL3_0B`, `IPPP`, `IBBP` at `31-37 dB` Y-PSNR, `1.1-24.9 Mb/s`):
   1. Stage 1 (Tune Split ONLY — `tune_01_moonwalk`):
@@ -81,7 +81,7 @@ def ensure_runner_binary(repo_root: Path, build_dir: Path) -> Path:
             [
                 "cmake", "-S", str(repo_root), "-B", str(build_dir),
                 "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
-                "-DCHEETAH_RATELESS_BUILD_TESTS=OFF", "-DCHEETAH_RATELESS_BUILD_BENCHMARKS=ON",
+                "-DSERVAL_BUILD_TESTS=OFF", "-DSERVAL_BUILD_BENCHMARKS=ON",
                 "-DCMAKE_CXX_FLAGS=-fstack-usage", "-G", "Ninja",
             ],
             check=True,

@@ -8,6 +8,7 @@ public section
 # Proved Solution Surface (`Solution.lean`)
 
 Imports and re-exports the complete zero-`sorry` proof development in
-`ServalV2Bounds` (`RatelessMdsBound`, `MatrixPencil`, `ShiftedCauchy`) for all
-`27` declarations advertised in `Challenge.lean` and `comparator.json`.
+`ServalV2Bounds` (`RatelessMdsBound`, `MatrixPencil`, `ShiftedCauchy`,
+`HybridRollingCauchy`) for all `31` declarations advertised in `Challenge.lean`
+and `comparator.json`.
 -/

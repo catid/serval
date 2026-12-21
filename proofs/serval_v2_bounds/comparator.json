@@ -28,7 +28,11 @@
     "ServalV2Bounds.t32_causal_staircase_nonsingular",
     "ServalV2Bounds.t64_four_hole_critical_deg8_cleared_polys",
     "ServalV2Bounds.t64_four_hole_critical_deg8_nonsingular",
-    "ServalV2Bounds.nonvacuous_t32_and_t64_trace_mismatch"
+    "ServalV2Bounds.nonvacuous_t32_and_t64_trace_mismatch",
+    "ServalV2Bounds.naive_mixed_rolling_cauchy_two_erasure_singularity",
+    "ServalV2Bounds.mixed_rolling_nullvector_cauchy_bad_label_bound",
+    "ServalV2Bounds.sticky_tail_frozen_cursor_cauchy_mds_recovery",
+    "ServalV2Bounds.nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail"
   ],
   "definition_names": [],
   "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"],

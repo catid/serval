@@ -142,6 +142,7 @@ struct R4EncLayout {
     uint32_t m_mom = 4u;
     uint32_t r_delay = 4u;
     uint32_t fifo_cap = 3u;
+    bool has_rolling = true;
     bool lazy_mode = false;
     size_t coded_bytes = 0u;
 };
@@ -150,7 +151,7 @@ struct R4EncLayout {
 
 struct alignas(64) R4Encoder {
     uint64_t magic = 0u;
-    serval_v2_options_t opts{};
+    InternalStreamOptions opts{};
     R4ProfileParams r4{};
     const serval::KernelTable* kt = nullptr;
 
@@ -161,8 +162,10 @@ struct alignas(64) R4Encoder {
     uint32_t m_mom = 4u;
     uint32_t r_delay = 4u;      // 4 for W in {64, 1024} (W % L == 4); 0 otherwise
     uint32_t fifo_cap = 3u;     // D = 3 (LAW_DEFAULT / R6) or D = 5 (LAW_R4_D5)
-    bool lazy_mode = false;     // Mode 2B copy-only add_source
+    bool has_rolling = true;    // True iff W is one of {64, 128, 256, 1024, 4096, 8192, 16384}
+    bool lazy_mode = false;     // Mode 2B copy-only add_source (or Cauchy-only non-profile W)
     bool ref_shake128 = false;
+    uint32_t raw_cursor = 0u;   // Division-free ring cursor [0..W)
 
     // Sub-arena pointers inside caller workspace.
     uint8_t* raw_data = nullptr;        // W * coded_bytes
@@ -190,6 +193,7 @@ struct alignas(64) R4Encoder {
     uint64_t gen_counter = 2u;
 
     bool has_emitted = false;
+    const serval::Gf16LogExpTables* gf16_tbl = nullptr;
     uint64_t next_repair_ord = 0u;
     uint32_t bank_step_j = 0u;      // Number of repair steps already executed in cur_q [0..L]
     uint32_t scan_start = 0u;       // Circular physical ring start for nxt_bank
@@ -229,19 +233,26 @@ struct alignas(64) R4Encoder {
 
 namespace {
 
-[[nodiscard]] bool compute_r4_enc_layout(const serval_v2_options_t& opts, R4EncLayout& out) noexcept {
-    R4ProfileParams pp{};
-    if (!r4_get_profile_params(opts.w, pp)) {
+[[nodiscard]] bool compute_r4_enc_layout(const InternalStreamOptions& opts, R4EncLayout& out) noexcept {
+    if (validate_stream_options(&opts, SERVAL_V2_ROLE_ENCODER) != SERVAL_STATUS_OK ||
+        opts.profile != SERVAL_WIRE_V2_STREAM_R4) {
         return false;
     }
-    const bool lazy = (opts.flags & SERVAL_V2_FLAG_LAZY_FULL_SCAN) != 0u;
-    const uint32_t m_mom = (opts.coding_law == SERVAL_V2_LAW_R6_ORTHO) ? 6u : 4u;
-    const uint32_t r_delay = ((opts.w % pp.L) == 4u) ? 4u : 0u;
-    const uint32_t fifo_cap = (opts.coding_law == SERVAL_V2_LAW_R4_D5) ? 5u : 3u;
+    R4ProfileParams pp{};
+    const bool has_rolling = r4_get_profile_params(opts.w, pp);
+    if (!has_rolling) {
+        pp = R4ProfileParams{};
+        pp.w = opts.w;
+    }
+    const bool lazy = !has_rolling || ((opts.flags & SERVAL_V2_FLAG_LAZY_FULL_SCAN) != 0u);
+    const uint32_t m_mom = !has_rolling ? 0u : ((opts.coding_law == SERVAL_V2_LAW_R6_ORTHO) ? 6u : 4u);
+    const uint32_t r_delay = !has_rolling ? 0u : (((opts.w % pp.L) == 4u) ? 4u : 0u);
+    const uint32_t fifo_cap = !has_rolling ? 0u : ((opts.coding_law == SERVAL_V2_LAW_R4_D5) ? 5u : 3u);
     const size_t coded_bytes = static_cast<size_t>(opts.packet_bytes);
 
     out = R4EncLayout{};
     out.r4 = pp;
+    out.has_rolling = has_rolling;
     out.m_mom = m_mom;
     out.r_delay = r_delay;
     out.fifo_cap = fifo_cap;
@@ -263,7 +274,13 @@ namespace {
     if (!checked_mul_sz(opts.w, coded_bytes, sz) || !alloc(sz, out.raw_off)) return false;
     if (!checked_mul_sz(opts.w, sizeof(uint64_t), sz) || !alloc(sz, out.raw_tags_off)) return false;
 
-    if (lazy) {
+    if (!has_rolling) {
+        out.banks_off = cur;
+        out.btags_off = cur;
+        out.moments_off = cur;
+        out.delay_fifo_off = cur;
+        out.scratch_off = cur;
+    } else if (lazy) {
         if (!checked_mul_sz(pp.L, coded_bytes, sz) || !alloc(sz, out.banks_off)) return false;
         out.btags_off = cur;
         if (!checked_mul_sz(m_mom, coded_bytes, sz) || !alloc(sz, out.moments_off)) return false;
@@ -333,10 +350,48 @@ inline void init_pool_indices(R4Encoder* enc) noexcept {
     return rel < enc->next_cursor;
 }
 
+[[nodiscard]] SERVAL_FORCE_INLINE uint16_t bank_gf16_coeff_bq(const uint16_t* exp_tbl,
+                                                 uint32_t b_q,
+                                                 uint64_t seq) noexcept {
+    return exp_tbl[mod65535_u32(b_q * mod65535_u64(seq))];
+}
+
+[[nodiscard]] inline uint16_t bank_gf16_coeff(const R4ProfileParams& r4,
+                                              const uint16_t* exp_tbl,
+                                              uint64_t q_bank,
+                                              uint64_t seq) noexcept {
+    return bank_gf16_coeff_bq(exp_tbl, r4_bank_base_freq(r4, q_bank), seq);
+}
+
 [[nodiscard]] inline uint16_t bank_gf16_coeff(const R4Encoder* enc, uint64_t q_bank, uint64_t seq) noexcept {
-    const uint32_t b_q = r4_bank_base_freq(enc->r4, q_bank);
-    const uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(seq));
-    return serval::gf16_log_exp_tables().exp_table[exp_idx];
+    return bank_gf16_coeff(enc->r4, enc->gf16_tbl->exp_table, q_bank, seq);
+}
+
+SERVAL_NOINLINE void eval_shifted_moment_coeffs(const serval::Gf16LogExpTables& tbl,
+                                                const uint32_t* a_coef,
+                                                uint32_t m_mom,
+                                                uint16_t h_cur,
+                                                uint32_t* a_prime) noexcept {
+    if (h_cur == 0u) {
+        for (uint32_t i = 0u; i < m_mom; ++i) {
+            a_prime[i] = a_coef[i];
+        }
+        return;
+    }
+    uint16_t hpows[6]{};
+    hpows[0] = 1u;
+    for (uint32_t k = 1u; k < m_mom && k < 6u; ++k) {
+        hpows[k] = serval::gf16_mul_log(tbl, hpows[k - 1u], h_cur);
+    }
+    for (uint32_t i = 0u; i < m_mom; ++i) {
+        uint32_t acc = 0u;
+        for (uint32_t j = i; j < m_mom; ++j) {
+            if ((i & j) == i) {
+                acc ^= gf32_mul_gf16(tbl, a_coef[j], hpows[j - i]);
+            }
+        }
+        a_prime[i] = acc;
+    }
 }
 
 // Fold a pre-scaled GF(2^16) delta for residue `bin_r` into a FOLDED bank:
@@ -534,7 +589,7 @@ void advance_next_bank_step(R4Encoder* enc, uint32_t step_j) noexcept {
         const uint32_t L = enc->r4.L;
         const uint32_t d = enc->r4.d;
         const uint32_t b_q = r4_bank_base_freq(enc->r4, enc->nxt_q);
-        const uint16_t* const exp_tbl = serval::gf16_log_exp_tables().exp_table;
+        const uint16_t* const exp_tbl = enc->gf16_tbl->exp_table;
         const size_t S = enc->coded_bytes;
         const serval::KernelTable& kt = *enc->kt;
 
@@ -696,7 +751,7 @@ void finish_and_swap_banks(R4Encoder* enc) noexcept {
             (enc->t_count < enc->r_delay) ? enc->t_count : static_cast<uint64_t>(enc->r_delay);
         const uint64_t newest_lo = enc->next_seq - delay_cnt;
         const uint32_t b_q = r4_bank_base_freq(enc->r4, enc->cur_q);
-        const uint16_t* const exp_tbl = serval::gf16_log_exp_tables().exp_table;
+        const uint16_t* const exp_tbl = enc->gf16_tbl->exp_table;
         uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(newest_lo));
         uint32_t res_s = static_cast<uint32_t>(newest_lo % L);
         uint8_t* d_dsts[4];
@@ -768,13 +823,14 @@ void shift_moment_origin(R4Encoder* enc, uint16_t new_origin) noexcept {
         return;
     }
     const size_t S = enc->coded_bytes;
+    const auto& tbl = *enc->gf16_tbl;
     if (enc->m_mom == 4u) {
         uint8_t* m0 = moment_slot(enc, 0u);
         uint8_t* m1 = moment_slot(enc, 1u);
         uint8_t* m2 = moment_slot(enc, 2u);
         uint8_t* m3 = moment_slot(enc, 3u);
         uint8_t* tmp = scratch_slot(enc, 1u);
-        const uint16_t d2 = serval::gf16_mul_log(delta, delta);
+        const uint16_t d2 = serval::gf16_mul_log(tbl, delta, delta);
 
         packet_mul_add_gf16(*enc->kt, m1, m0, delta, S);
         std::memcpy(tmp, m2, S);
@@ -785,7 +841,7 @@ void shift_moment_origin(R4Encoder* enc, uint16_t new_origin) noexcept {
         uint16_t dpows[6]{};
         dpows[0] = 1u;
         for (uint32_t k = 1u; k < enc->m_mom && k < 6u; ++k) {
-            dpows[k] = serval::gf16_mul_log(dpows[k - 1u], delta);
+            dpows[k] = serval::gf16_mul_log(tbl, dpows[k - 1u], delta);
         }
         for (int j = static_cast<int>(enc->m_mom) - 1; j >= 1; --j) {
             uint8_t* mj = moment_slot(enc, static_cast<uint32_t>(j));
@@ -800,14 +856,17 @@ void shift_moment_origin(R4Encoder* enc, uint16_t new_origin) noexcept {
     enc->moment_origin = new_origin;
 }
 
-void reset_r4_enc_state(R4Encoder* enc, uint64_t new_epoch) noexcept {
+SERVAL_NOINLINE void reset_r4_enc_state(R4Encoder* enc, uint64_t new_epoch) noexcept {
     enc->opts.session_epoch = new_epoch;
     std::memset(enc->raw_tags, 0, static_cast<size_t>(enc->r4.w) * sizeof(uint64_t));
-    std::memset(enc->moments_data, 0, static_cast<size_t>(enc->m_mom) * enc->coded_bytes);
+    if (enc->m_mom > 0u && enc->moments_data != nullptr) {
+        std::memset(enc->moments_data, 0, static_cast<size_t>(enc->m_mom) * enc->coded_bytes);
+    }
     if (!enc->lazy_mode) {
         std::memset(enc->btags, 0, static_cast<size_t>(2u * enc->r4.L) * sizeof(uint64_t));
         init_pool_indices(enc);
     }
+    enc->raw_cursor = 0u;
     enc->base_seq = 0u;
     enc->t_count = 0u;
     enc->next_seq = 0u;
@@ -845,7 +904,7 @@ void reset_r4_enc_state(R4Encoder* enc, uint64_t new_epoch) noexcept {
 
 // Outlined 1-pass zero-copy fused steady-state fastpath for r_delay == 0 (W in {128, 4096, 8192, 16384}, m_mom == 4).
 // Kept NOINLINE so r4_encoder_add_source's r_delay == 4 path retains its minimal register/stack footprint.
-CHEETAH_NOINLINE void r4_add_src_r0_fastpath(R4Encoder* enc,
+SERVAL_NOINLINE void r4_add_src_r0_fastpath(R4Encoder* enc,
                                              uint64_t seq,
                                              uint64_t seq_ev,
                                              uint32_t phys,
@@ -885,8 +944,10 @@ CHEETAH_NOINLINE void r4_add_src_r0_fastpath(R4Encoder* enc,
     enc->fifo_res[tail1] = static_cast<uint16_t>(seq_mod_L);
     enc->fifo_count += 2u;
 
-    const uint16_t ev_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq_ev);
-    const uint16_t in_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq);
+    const uint16_t* const exp_tbl = enc->gf16_tbl->exp_table;
+    const uint32_t b_cur = r4_bank_base_freq(enc->r4, enc->cur_q);
+    const uint16_t ev_cur_c16 = bank_gf16_coeff_bq(exp_tbl, b_cur, seq_ev);
+    const uint16_t in_cur_c16 = bank_gf16_coeff_bq(exp_tbl, b_cur, seq);
     dispatch_stream_r4_add_src_r0_fused(enc->kt->isa, raw_p, enc->moments_data,
                                         fifo_slot(enc, tail0),
                                         fifo_slot(enc, tail1),
@@ -903,7 +964,7 @@ CHEETAH_NOINLINE void r4_add_src_r0_fastpath(R4Encoder* enc,
 
 }  // namespace
 
-serval_status_t r4_encoder_workspace_bytes(const serval_v2_options_t* opts,
+serval_status_t r4_encoder_workspace_bytes(const InternalStreamOptions* opts,
                                            size_t* out_bytes) noexcept {
     if (opts == nullptr || out_bytes == nullptr) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
@@ -922,7 +983,7 @@ serval_status_t r4_encoder_workspace_bytes(const serval_v2_options_t* opts,
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t r4_encoder_create(const serval_v2_options_t* opts,
+serval_status_t r4_encoder_create(const InternalStreamOptions* opts,
                                   void* workspace,
                                   size_t workspace_bytes,
                                   R4Encoder** out_enc) noexcept {
@@ -970,12 +1031,14 @@ serval_status_t r4_encoder_create(const serval_v2_options_t* opts,
     enc->opts = *opts;
     enc->r4 = layout.r4;
     enc->kt = kt;
+    enc->gf16_tbl = &serval::gf16_log_exp_tables();
     enc->workspace_base = workspace;
     enc->workspace_bytes = workspace_bytes;
     enc->coded_bytes = layout.coded_bytes;
     enc->m_mom = layout.m_mom;
     enc->r_delay = layout.r_delay;
     enc->fifo_cap = layout.fifo_cap;
+    enc->has_rolling = layout.has_rolling;
     enc->lazy_mode = layout.lazy_mode;
     enc->ref_shake128 = (opts->flags & SERVAL_V2_FLAG_REF_SHAKE128) != 0u;
 
@@ -988,35 +1051,37 @@ serval_status_t r4_encoder_create(const serval_v2_options_t* opts,
     enc->raw_data = start_trivial_array<uint8_t>(
         base + layout.raw_off, static_cast<size_t>(layout.r4.w) * layout.coded_bytes);
     enc->raw_tags = start_trivial_array<uint64_t>(base + layout.raw_tags_off, layout.r4.w);
-    enc->banks_data = start_trivial_array<uint8_t>(
-        base + layout.banks_off,
-        static_cast<size_t>(layout.lazy_mode ? 1u : 2u) * static_cast<size_t>(layout.r4.L) *
-            layout.coded_bytes);
-    enc->btags = layout.lazy_mode
-                     ? nullptr
-                     : start_trivial_array<uint64_t>(
-                           base + layout.btags_off, static_cast<size_t>(2u) * layout.r4.L);
-    enc->moments_data = start_trivial_array<uint8_t>(
-        base + layout.moments_off, static_cast<size_t>(layout.m_mom) * layout.coded_bytes);
-    enc->delay_fifo_data =
-        layout.lazy_mode
-            ? nullptr
-            : start_trivial_array<uint8_t>(
-                  base + layout.delay_fifo_off,
-                  static_cast<size_t>(layout.r_delay + layout.fifo_cap) * layout.coded_bytes);
-    enc->scratch_data = start_trivial_array<uint8_t>(
-        base + layout.scratch_off,
-        static_cast<size_t>(layout.lazy_mode ? 2u : 8u) * layout.coded_bytes);
+    if (layout.has_rolling) {
+        enc->banks_data = start_trivial_array<uint8_t>(
+            base + layout.banks_off,
+            static_cast<size_t>(layout.lazy_mode ? 1u : 2u) * static_cast<size_t>(layout.r4.L) *
+                layout.coded_bytes);
+        enc->btags = layout.lazy_mode
+                         ? nullptr
+                         : start_trivial_array<uint64_t>(
+                               base + layout.btags_off, static_cast<size_t>(2u) * layout.r4.L);
+        enc->moments_data = start_trivial_array<uint8_t>(
+            base + layout.moments_off, static_cast<size_t>(layout.m_mom) * layout.coded_bytes);
+        enc->delay_fifo_data =
+            layout.lazy_mode
+                ? nullptr
+                : start_trivial_array<uint8_t>(
+                      base + layout.delay_fifo_off,
+                      static_cast<size_t>(layout.r_delay + layout.fifo_cap) * layout.coded_bytes);
+        enc->scratch_data = start_trivial_array<uint8_t>(
+            base + layout.scratch_off,
+            static_cast<size_t>(layout.lazy_mode ? 2u : 8u) * layout.coded_bytes);
 
-    enc->rho_pows[0] = 1u;
-    for (uint32_t k = 1u; k < enc->r4.d && k < 8u; ++k) {
-        enc->rho_pows[k] = serval::gf8_mul(enc->rho_pows[k - 1u], enc->r4.rho);
-    }
-    enc->w_mod_L = static_cast<uint16_t>(enc->r4.w % enc->r4.L);
-    enc->step_L = 65535u / enc->r4.L;
-    for (uint32_t r = 0u; r < enc->r4.L; ++r) {
-        enc->bin_to_a[r] = static_cast<uint8_t>(r % enc->r4.A);
-        enc->bin_to_k[r] = static_cast<uint8_t>(r / enc->r4.A);
+        enc->rho_pows[0] = 1u;
+        for (uint32_t k = 1u; k < enc->r4.d && k < 8u; ++k) {
+            enc->rho_pows[k] = serval::gf8_mul(enc->rho_pows[k - 1u], enc->r4.rho);
+        }
+        enc->w_mod_L = static_cast<uint16_t>(enc->r4.w % enc->r4.L);
+        enc->step_L = 65535u / enc->r4.L;
+        for (uint32_t r = 0u; r < enc->r4.L; ++r) {
+            enc->bin_to_a[r] = static_cast<uint8_t>(r % enc->r4.A);
+            enc->bin_to_k[r] = static_cast<uint8_t>(r / enc->r4.A);
+        }
     }
 
     reset_r4_enc_state(enc, opts->session_epoch);
@@ -1052,12 +1117,7 @@ serval_status_t r4_encoder_add_source(R4Encoder* enc,
     if (data_bytes != static_cast<size_t>(enc->opts.packet_bytes)) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
-    ByteSpan sp_ws{}, sp_in{};
-    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
-        !make_span(data, data_bytes, sp_in) ||
-        spans_overlap(sp_ws, sp_in)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
+
 
     if (enc->t_count == 0u) {
         if (seq != 0u) {
@@ -1070,10 +1130,18 @@ serval_status_t r4_encoder_add_source(R4Encoder* enc,
     }
 
     const uint32_t W = enc->r4.w;
-    const uint32_t phys = static_cast<uint32_t>(seq & static_cast<uint64_t>(W - 1u));
+    uint32_t phys = 0u;
+    if (enc->has_rolling) {
+        phys = static_cast<uint32_t>(seq & static_cast<uint64_t>(W - 1u));
+    } else {
+        phys = enc->raw_cursor;
+        if (++enc->raw_cursor == W) {
+            enc->raw_cursor = 0u;
+        }
+    }
     const size_t S = enc->coded_bytes;
 
-    // Mode 2B: Pure copy-only ring insertion!
+    // Mode 2B (or non-profile Cauchy-only W): Pure copy-only ring insertion!
     if (enc->lazy_mode) {
         std::memcpy(raw_slot(enc, phys), data, S);
         enc->raw_tags[phys] = seq + 1u;
@@ -1135,8 +1203,10 @@ serval_status_t r4_encoder_add_source(R4Encoder* enc,
         enc->fifo_res[tail] = static_cast<uint16_t>(bin_r);
         ++enc->fifo_count;
 
-        const uint16_t ev_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq_ev);
-        const uint16_t in_cur_c16 = bank_gf16_coeff(enc, enc->cur_q, seq);
+        const uint16_t* const exp_tbl = enc->gf16_tbl->exp_table;
+        const uint32_t b_cur = r4_bank_base_freq(enc->r4, enc->cur_q);
+        const uint16_t ev_cur_c16 = bank_gf16_coeff_bq(exp_tbl, b_cur, seq_ev);
+        const uint16_t in_cur_c16 = bank_gf16_coeff_bq(exp_tbl, b_cur, seq);
 
         dispatch_stream_r4_add_src_fused(kt.isa, raw_p, enc->moments_data,
                                          pool_slot(enc, old_delay_idx),
@@ -1282,21 +1352,12 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
                                        uint8_t* out_wire,
                                        size_t out_cap,
                                        size_t* out_written) noexcept {
-    if (enc == nullptr || enc->magic != kR4EncMagic ||
+    if (enc == nullptr || enc->magic != kR4EncMagic || !enc->has_rolling ||
         out_wire == nullptr || out_written == nullptr ||
         repair_ord == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    ByteSpan sp_ws{}, sp_out{}, sp_wr{};
-    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
-        !make_span(out_wire, out_cap, sp_out) ||
-        !make_span(out_written, sizeof(*out_written), sp_wr)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (spans_overlap(sp_out, sp_wr) || spans_overlap(sp_out, sp_ws) ||
-        spans_overlap(sp_wr, sp_ws)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
+
     if (out_cap < static_cast<size_t>(enc->opts.packet_bytes)) {
         *out_written = static_cast<size_t>(enc->opts.packet_bytes);
         return SERVAL_STATUS_INVALID_SIZE;
@@ -1388,7 +1449,7 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
         enc->cached_j_r = nj;
         enc->cached_h_r = nh;
     }
-    const auto& tbl = serval::gf16_log_exp_tables();
+    const auto& tbl = *enc->gf16_tbl;
     const uint32_t step_L = enc->step_L;
 
     uint32_t a_coef[6];
@@ -1466,27 +1527,7 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
         }
 
         uint32_t a_prime[6]{};
-        const uint16_t h_cur = enc->moment_origin;
-        if (h_cur == 0u) {
-            for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-                a_prime[i] = a_coef[i];
-            }
-        } else {
-            uint16_t hpows[6]{};
-            hpows[0] = 1u;
-            for (uint32_t k = 1u; k < enc->m_mom && k < 6u; ++k) {
-                hpows[k] = serval::gf16_mul_log(hpows[k - 1u], h_cur);
-            }
-            for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-                uint32_t acc = 0u;
-                for (uint32_t j = i; j < enc->m_mom; ++j) {
-                    if ((i & j) == i) {
-                        acc ^= gf32_mul_gf16(a_coef[j], hpows[j - i]);
-                    }
-                }
-                a_prime[i] = acc;
-            }
-        }
+        eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
         const uint8_t* mom_ptrs[6];
         for (uint32_t i = 0u; i < enc->m_mom; ++i) {
             mom_ptrs[i] = moment_slot(enc, i);
@@ -1516,27 +1557,7 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     // Consume L1D-hot moments + delay_slot + D-FIFO BEFORE streaming nxt_bank scan/fold through L1D!
     // 1. Apply transposed scalar map + ONE batched matmul_gf32 for all m_mom shifted moments (accum=false).
     uint32_t a_prime[6]{};
-    const uint16_t h_cur = enc->moment_origin;
-    if (h_cur == 0u) {
-        for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-            a_prime[i] = a_coef[i];
-        }
-    } else {
-        uint16_t hpows[6]{};
-        hpows[0] = 1u;
-        for (uint32_t k = 1u; k < enc->m_mom && k < 6u; ++k) {
-            hpows[k] = serval::gf16_mul_log(hpows[k - 1u], h_cur);
-        }
-        for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-            uint32_t acc = 0u;
-            for (uint32_t j = i; j < enc->m_mom; ++j) {
-                if ((i & j) == i) {
-                    acc ^= gf32_mul_gf16(a_coef[j], hpows[j - i]);
-                }
-            }
-            a_prime[i] = acc;
-        }
-    }
+    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
     const uint8_t* mom_ptrs[6];
     for (uint32_t i = 0u; i < enc->m_mom; ++i) {
         mom_ptrs[i] = moment_slot(enc, i);
@@ -1612,6 +1633,65 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     enc->next_repair_ord = repair_ord + 1u;
     *out_written = S;
     return SERVAL_STATUS_OK;
+}
+
+
+serval_status_t r4_encoder_emit_cauchy_overflow(R4Encoder* enc,
+                                                uint32_t cauchy_k,
+                                                uint8_t* out_body,
+                                                size_t out_cap) noexcept {
+    if (enc == nullptr || enc->magic != kR4EncMagic || out_body == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_cap < enc->coded_bytes) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+    ByteSpan sp_ws{}, sp_out{};
+    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+        !make_span(out_body, enc->coded_bytes, sp_out) ||
+        spans_overlap(sp_ws, sp_out)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (enc->t_count == 0u) {
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
+
+    const uint32_t W = enc->r4.w;
+    const size_t S = enc->coded_bytes;
+    const uint64_t win_lo = (enc->t_count > static_cast<uint64_t>(W))
+                                ? (enc->next_seq - static_cast<uint64_t>(W))
+                                : enc->base_seq;
+    uint32_t phys = enc->has_rolling
+                        ? static_cast<uint32_t>(win_lo & static_cast<uint64_t>(W - 1u))
+                        : static_cast<uint32_t>(win_lo % static_cast<uint64_t>(W));
+
+    const uint8_t* ptrs[64];
+    uint32_t coeffs[64];
+    bool acc = false;
+    uint64_t s = win_lo;
+    while (s < enc->next_seq) {
+        const uint32_t chunk =
+            static_cast<uint32_t>(std::min<uint64_t>(64u, enc->next_seq - s));
+        for (uint32_t i = 0u; i < chunk; ++i) {
+            ptrs[i] = raw_slot(enc, phys);
+            coeffs[i] = cauchy_coeff_gf32(*enc->gf16_tbl, cauchy_k, s + i);
+            if (++phys == W) {
+                phys = 0u;
+            }
+        }
+        batch_matmul_gf32_1dst(*enc->kt, out_body, ptrs, chunk, coeffs, S, acc);
+        acc = true;
+        s += chunk;
+    }
+    return SERVAL_STATUS_OK;
+}
+
+uint64_t r4_encoder_source_count(const R4Encoder* enc) noexcept {
+    return (enc != nullptr && enc->magic == kR4EncMagic) ? enc->t_count : 0u;
+}
+
+bool r4_encoder_has_rolling(const R4Encoder* enc) noexcept {
+    return (enc != nullptr && enc->magic == kR4EncMagic) ? enc->has_rolling : false;
 }
 
 R4EncStats r4_encoder_stats(const R4Encoder* enc) noexcept {

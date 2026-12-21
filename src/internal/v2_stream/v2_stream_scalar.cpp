@@ -9,8 +9,8 @@
 //     with consteval pre-expanded 128-entry twiddles for 64-byte T32 & T64 leaves
 //   - 100% baseline ISA pure: ZERO SIMD extensions, ZERO COMDAT, ZERO weak FUNC, ZERO .init_array.
 
-#include "cheetah_rateless/tower.hpp"
-#include "internal/cheetah_compiler.hpp"
+#include "internal/core/tower.hpp"
+#include "internal/serval_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
 #include <cstring>
@@ -68,7 +68,7 @@ consteval Gf8Mul256Table make_gf8_mul256_ce() noexcept {
 
 static constexpr Gf8Mul256Table kGf8Mul = make_gf8_mul256_ce();
 
-static CHEETAH_FORCE_INLINE constexpr uint8_t gf8_mul_fast(uint8_t a, uint8_t b) noexcept {
+static SERVAL_FORCE_INLINE constexpr uint8_t gf8_mul_fast(uint8_t a, uint8_t b) noexcept {
     return kGf8Mul.row[b][a];
 }
 
@@ -105,7 +105,7 @@ consteval uint16_t gf16_inv_ce(uint16_t a) noexcept {
     return static_cast<uint16_t>(lo) | static_cast<uint16_t>(static_cast<uint16_t>(hi) << 8u);
 }
 
-consteval uint32_t gf32_mul_ce(uint32_t a, uint32_t b) noexcept {
+[[maybe_unused]] consteval uint32_t gf32_mul_ce(uint32_t a, uint32_t b) noexcept {
     const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu);
     const uint16_t a1 = static_cast<uint16_t>(a >> 16u);
     const uint16_t b0 = static_cast<uint16_t>(b & 0xFFFFu);
@@ -130,17 +130,6 @@ consteval uint32_t gf32_inv_ce(uint32_t a) noexcept {
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
 }
 
-consteval uint64_t gf64_inv_ce(uint64_t a) noexcept {
-    if (a == 0u) return 0u;
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32u);
-    const uint32_t norm = gf32_mul_ce(a0, a0 ^ a1) ^
-                          gf32_mul_ce(0x20000000u, gf32_mul_ce(a1, a1));
-    const uint32_t inv_n = gf32_inv_ce(norm);
-    const uint32_t lo = gf32_mul_ce(a0 ^ a1, inv_n);
-    const uint32_t hi = gf32_mul_ce(a1, inv_n);
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
-}
 
 // Pre-expanded GF(2^16) Karatsuba triples for T32 & T64 indexed kernels
 struct Tw32Gf16 {
@@ -149,11 +138,6 @@ struct Tw32Gf16 {
     uint16_t cs;
 };
 
-struct Tw64Gf16 {
-    Tw32Gf16 a;
-    Tw32Gf16 b;
-    Tw32Gf16 s;
-};
 
 consteval Tw32Gf16 make_tw32_gf16_ce(uint32_t w) noexcept {
     const uint16_t c0 = static_cast<uint16_t>(w & 0xFFFFu);
@@ -163,19 +147,12 @@ consteval Tw32Gf16 make_tw32_gf16_ce(uint32_t w) noexcept {
 
 struct TinyTw16Tables {
     Tw32Gf16 tw32[128]{};
-    Tw64Gf16 tw64[128]{};
 };
 
 consteval TinyTw16Tables make_tiny_tw16_ce() noexcept {
     TinyTw16Tables tbl{};
     for (uint32_t z = 0u; z < 128u; ++z) {
         tbl.tw32[z] = make_tw32_gf16_ce(gf32_inv_ce(0x80000000u ^ z));
-        const uint64_t c64 = gf64_inv_ce((uint64_t{1u} << 63u) ^ static_cast<uint64_t>(z));
-        const uint32_t c0 = static_cast<uint32_t>(c64);
-        const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
-        tbl.tw64[z].a = make_tw32_gf16_ce(c0);
-        tbl.tw64[z].b = make_tw32_gf16_ce(gf32_mul_ce(0x20000000u, c1));
-        tbl.tw64[z].s = make_tw32_gf16_ce(c0 ^ c1);
     }
     return tbl;
 }
@@ -186,7 +163,7 @@ struct Tw32Entry {
     uint8_t k[9]{};
 };
 
-static CHEETAH_FORCE_INLINE uint16_t gf16_mul_beta_rt(uint16_t x) noexcept {
+static SERVAL_FORCE_INLINE uint16_t gf16_mul_beta_rt(uint16_t x) noexcept {
     const uint8_t x0 = static_cast<uint8_t>(x & 0xFFu);
     const uint8_t x1 = static_cast<uint8_t>(x >> 8u);
     const uint8_t lo = kGf8Mul.a6c[x1];
@@ -194,21 +171,14 @@ static CHEETAH_FORCE_INLINE uint16_t gf16_mul_beta_rt(uint16_t x) noexcept {
     return static_cast<uint16_t>(lo) | static_cast<uint16_t>(static_cast<uint16_t>(hi) << 8u);
 }
 
-static CHEETAH_FORCE_INLINE uint32_t gf32_mul_gamma_rt(uint32_t x) noexcept {
-    const uint16_t x0 = static_cast<uint16_t>(x & 0xFFFFu);
-    const uint16_t x1 = static_cast<uint16_t>(x >> 16u);
-    const uint16_t lo = gf16_mul_beta_rt(gf16_mul_beta_rt(x1));
-    const uint16_t hi = gf16_mul_beta_rt(static_cast<uint16_t>(x0 ^ x1));
-    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
-}
 
-static CHEETAH_FORCE_INLINE Tw32Gf16 make_tw32_gf16_rt(uint32_t w) noexcept {
+static SERVAL_FORCE_INLINE Tw32Gf16 make_tw32_gf16_rt(uint32_t w) noexcept {
     const uint16_t c0 = static_cast<uint16_t>(w & 0xFFFFu);
     const uint16_t c1 = static_cast<uint16_t>(w >> 16u);
     return Tw32Gf16{c0, gf16_mul_beta_rt(c1), static_cast<uint16_t>(c0 ^ c1)};
 }
 
-static CHEETAH_FORCE_INLINE Tw32Entry make_tw32_rt(uint32_t w) noexcept {
+static SERVAL_FORCE_INLINE Tw32Entry make_tw32_rt(uint32_t w) noexcept {
     const uint16_t w0 = static_cast<uint16_t>(w & 0xFFFFu);
     const uint16_t w1 = static_cast<uint16_t>(w >> 16u);
     const uint16_t bw1 = gf16_mul_beta_rt(w1);
@@ -226,13 +196,13 @@ static CHEETAH_FORCE_INLINE Tw32Entry make_tw32_rt(uint32_t w) noexcept {
     return e;
 }
 
-static CHEETAH_FORCE_INLINE uint64_t load_u64(const uint8_t* p) noexcept {
+static SERVAL_FORCE_INLINE uint64_t load_u64(const uint8_t* p) noexcept {
     uint64_t v = 0u;
     std::memcpy(&v, p, 8u);
     return v;
 }
 
-static CHEETAH_FORCE_INLINE void store_u64(uint8_t* p, uint64_t v) noexcept {
+static SERVAL_FORCE_INLINE void store_u64(uint8_t* p, uint64_t v) noexcept {
     std::memcpy(p, &v, 8u);
 }
 
@@ -284,7 +254,7 @@ static inline void scalar_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_
     }
 }
 
-static CHEETAH_NOINLINE void scalar_mul_gf16_range(uint8_t* d0, uint8_t* d1,
+static SERVAL_NOINLINE void scalar_mul_gf16_range(uint8_t* d0, uint8_t* d1,
                                          const uint8_t* s0, const uint8_t* s1,
                                          uint8_t k0, uint8_t k1, uint8_t k2,
                                          size_t n, bool accumulate) noexcept {
@@ -344,14 +314,14 @@ static inline void scalar_mul_gf16_c16_range(uint8_t* d0, uint8_t* d1,
 // 1. T32 & T64 64-Byte Planar Leaves (Branchless 4x-Unrolled GF(2^16) Log/Exp)
 // ============================================================================
 
-static CHEETAH_FORCE_INLINE uint16_t gf16_mul_exp_nz(uint16_t a,
+static SERVAL_FORCE_INLINE uint16_t gf16_mul_exp_nz(uint16_t a,
                                                      const uint16_t* log_tbl,
                                                      const uint16_t* exp_b) noexcept {
     if (a == 0u) [[unlikely]] return 0u;
     return exp_b[log_tbl[a]];
 }
 
-static CHEETAH_FORCE_INLINE void gf32_mac_16sym_gf16(
+static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
     uint16_t acc0[16], uint16_t acc1[16],
     const uint8_t* p, const Tw32Gf16& tw,
     const uint16_t* log_tbl, const uint16_t* exp_tbl) noexcept {
@@ -393,82 +363,6 @@ static CHEETAH_FORCE_INLINE void gf32_mac_16sym_gf16(
     }
 }
 
-static CHEETAH_FORCE_INLINE void gf64_mac_8sym_gf16(
-    uint16_t L0[8], uint16_t L1[8], uint16_t H0[8], uint16_t H1[8],
-    const uint8_t* p, const Tw64Gf16& tw,
-    const uint16_t* log_tbl, const uint16_t* exp_tbl) noexcept {
-    const uint16_t* const ea0 = exp_tbl + log_tbl[tw.a.c0];
-    const uint16_t* const ea1 = exp_tbl + log_tbl[tw.a.bc1];
-    const uint16_t* const eas = exp_tbl + log_tbl[tw.a.cs];
-    const uint16_t* const eb0 = exp_tbl + log_tbl[tw.b.c0];
-    const uint16_t* const eb1 = exp_tbl + log_tbl[tw.b.bc1];
-    const uint16_t* const ebs = exp_tbl + log_tbl[tw.b.cs];
-    const uint16_t* const es0 = exp_tbl + log_tbl[tw.s.c0];
-    const uint16_t* const es1 = exp_tbl + log_tbl[tw.s.bc1];
-    const uint16_t* const ess = exp_tbl + log_tbl[tw.s.cs];
-    const bool all_nz =
-        (tw.a.c0 != 0u && tw.a.bc1 != 0u && tw.a.cs != 0u &&
-         tw.b.c0 != 0u && tw.b.bc1 != 0u && tw.b.cs != 0u &&
-         tw.s.c0 != 0u && tw.s.bc1 != 0u && tw.s.cs != 0u);
-    if (all_nz) [[likely]] {
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            const uint16_t a0 = static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
-                                                      static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) << 8u));
-            const uint16_t a1 = static_cast<uint16_t>(static_cast<uint16_t>(p[8u + j]) |
-                                                      static_cast<uint16_t>(static_cast<uint16_t>(p[24u + j]) << 8u));
-            const uint16_t b0 = static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) |
-                                                      static_cast<uint16_t>(static_cast<uint16_t>(p[48u + j]) << 8u));
-            const uint16_t b1 = static_cast<uint16_t>(static_cast<uint16_t>(p[40u + j]) |
-                                                      static_cast<uint16_t>(static_cast<uint16_t>(p[56u + j]) << 8u));
-            const uint16_t s0 = static_cast<uint16_t>(a0 ^ b0);
-            const uint16_t s1 = static_cast<uint16_t>(a1 ^ b1);
-
-            const uint16_t pa0 = gf16_mul_exp_nz(a0, log_tbl, ea0);
-            const uint16_t pa1 = gf16_mul_exp_nz(a1, log_tbl, ea1);
-            const uint16_t pa2 = gf16_mul_exp_nz(static_cast<uint16_t>(a0 ^ a1), log_tbl, eas);
-            const uint16_t qa0 = static_cast<uint16_t>(pa0 ^ pa1);
-            const uint16_t qa1 = static_cast<uint16_t>(pa0 ^ pa2);
-
-            const uint16_t pb0 = gf16_mul_exp_nz(b0, log_tbl, eb0);
-            const uint16_t pb1 = gf16_mul_exp_nz(b1, log_tbl, eb1);
-            const uint16_t pb2 = gf16_mul_exp_nz(static_cast<uint16_t>(b0 ^ b1), log_tbl, ebs);
-
-            const uint16_t ps0 = gf16_mul_exp_nz(s0, log_tbl, es0);
-            const uint16_t ps1 = gf16_mul_exp_nz(s1, log_tbl, es1);
-            const uint16_t ps2 = gf16_mul_exp_nz(static_cast<uint16_t>(s0 ^ s1), log_tbl, ess);
-
-            L0[j] = static_cast<uint16_t>(L0[j] ^ qa0 ^ pb0 ^ pb1);
-            L1[j] = static_cast<uint16_t>(L1[j] ^ qa1 ^ pb0 ^ pb2);
-            H0[j] = static_cast<uint16_t>(H0[j] ^ qa0 ^ ps0 ^ ps1);
-            H1[j] = static_cast<uint16_t>(H1[j] ^ qa1 ^ ps0 ^ ps2);
-        }
-        return;
-    }
-    auto mul_opt = [&](uint16_t v, uint16_t c, const uint16_t* eb) noexcept -> uint16_t {
-        return (c != 0u && v != 0u) ? eb[log_tbl[v]] : 0u;
-    };
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        const uint16_t a0 = static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
-                                                  static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) << 8u));
-        const uint16_t a1 = static_cast<uint16_t>(static_cast<uint16_t>(p[8u + j]) |
-                                                  static_cast<uint16_t>(static_cast<uint16_t>(p[24u + j]) << 8u));
-        const uint16_t b0 = static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) |
-                                                  static_cast<uint16_t>(static_cast<uint16_t>(p[48u + j]) << 8u));
-        const uint16_t b1 = static_cast<uint16_t>(static_cast<uint16_t>(p[40u + j]) |
-                                                  static_cast<uint16_t>(static_cast<uint16_t>(p[56u + j]) << 8u));
-        const uint16_t s0 = static_cast<uint16_t>(a0 ^ b0);
-        const uint16_t s1 = static_cast<uint16_t>(a1 ^ b1);
-        const uint16_t pa0 = mul_opt(a0, tw.a.c0, ea0);
-        const uint16_t qa0 = static_cast<uint16_t>(pa0 ^ mul_opt(a1, tw.a.bc1, ea1));
-        const uint16_t qa1 = static_cast<uint16_t>(pa0 ^ mul_opt(static_cast<uint16_t>(a0 ^ a1), tw.a.cs, eas));
-        const uint16_t pb0 = mul_opt(b0, tw.b.c0, eb0);
-        const uint16_t ps0 = mul_opt(s0, tw.s.c0, es0);
-        L0[j] = static_cast<uint16_t>(L0[j] ^ qa0 ^ pb0 ^ mul_opt(b1, tw.b.bc1, eb1));
-        L1[j] = static_cast<uint16_t>(L1[j] ^ qa1 ^ pb0 ^ mul_opt(static_cast<uint16_t>(b0 ^ b1), tw.b.cs, ebs));
-        H0[j] = static_cast<uint16_t>(H0[j] ^ qa0 ^ ps0 ^ mul_opt(s1, tw.s.bc1, es1));
-        H1[j] = static_cast<uint16_t>(H1[j] ^ qa1 ^ ps0 ^ mul_opt(static_cast<uint16_t>(s0 ^ s1), tw.s.cs, ess));
-    }
-}
 
 static inline void finish_gf32_16sym(uint8_t* dst, const uint16_t acc0[16], const uint16_t acc1[16],
                                      bool accumulate) noexcept {
@@ -489,34 +383,6 @@ static inline void finish_gf32_16sym(uint8_t* dst, const uint16_t acc0[16], cons
     }
 }
 
-static inline void finish_gf64_8sym(uint8_t* dst,
-                                    const uint16_t L0[8], const uint16_t L1[8],
-                                    const uint16_t H0[8], const uint16_t H1[8],
-                                    bool accumulate) noexcept {
-    if (accumulate) {
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            dst[j] ^= static_cast<uint8_t>(L0[j] & 0xFFu);
-            dst[16u + j] ^= static_cast<uint8_t>(L0[j] >> 8u);
-            dst[8u + j] ^= static_cast<uint8_t>(L1[j] & 0xFFu);
-            dst[24u + j] ^= static_cast<uint8_t>(L1[j] >> 8u);
-            dst[32u + j] ^= static_cast<uint8_t>(H0[j] & 0xFFu);
-            dst[48u + j] ^= static_cast<uint8_t>(H0[j] >> 8u);
-            dst[40u + j] ^= static_cast<uint8_t>(H1[j] & 0xFFu);
-            dst[56u + j] ^= static_cast<uint8_t>(H1[j] >> 8u);
-        }
-    } else {
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            dst[j] = static_cast<uint8_t>(L0[j] & 0xFFu);
-            dst[16u + j] = static_cast<uint8_t>(L0[j] >> 8u);
-            dst[8u + j] = static_cast<uint8_t>(L1[j] & 0xFFu);
-            dst[24u + j] = static_cast<uint8_t>(L1[j] >> 8u);
-            dst[32u + j] = static_cast<uint8_t>(H0[j] & 0xFFu);
-            dst[48u + j] = static_cast<uint8_t>(H0[j] >> 8u);
-            dst[40u + j] = static_cast<uint8_t>(H1[j] & 0xFFu);
-            dst[56u + j] = static_cast<uint8_t>(H1[j] >> 8u);
-        }
-    }
-}
 
 static inline void add_folded5_scaled_scalar(uint8_t* cb, const uint8_t* src, uint16_t c16,
                                              uint8_t k, const uint8_t* rho_pows,
@@ -640,81 +506,8 @@ void tiny_dot_gf32_64b_indexed_scalar(uint8_t* dst, const uint8_t* const* srcs,
     finish_gf32_16sym(dst, acc0, acc1, accumulate);
 }
 
-void tiny_scale_gf64_64b_scalar(uint8_t* dst, const uint8_t* src, uint64_t c64, bool accumulate) noexcept {
-    if (c64 == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    if (c64 == 1u) {
-        if (accumulate) {
-            scalar_xor_range(dst, src, 64u);
-        } else if (dst != src) {
-            std::memcpy(dst, src, 64u);
-        }
-        return;
-    }
-    const auto& tbl = serval::gf16_log_exp_tables();
-    const uint32_t c0 = static_cast<uint32_t>(c64);
-    const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
-    const Tw64Gf16 tw{make_tw32_gf16_rt(c0), make_tw32_gf16_rt(gf32_mul_gamma_rt(c1)),
-                      make_tw32_gf16_rt(c0 ^ c1)};
-    uint16_t L0[8]{}, L1[8]{}, H0[8]{}, H1[8]{};
-    gf64_mac_8sym_gf16(L0, L1, H0, H1, src, tw, tbl.log_table, tbl.exp_table);
-    finish_gf64_8sym(dst, L0, L1, H0, H1, accumulate);
-}
 
-void tiny_dot_gf64_64b_scalar(uint8_t* dst, const uint8_t* const* srcs,
-                              const uint64_t* coeffs, uint32_t cnt, bool accumulate) noexcept {
-    if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    if (cnt == 1u) {
-        tiny_scale_gf64_64b_scalar(dst, srcs[0], coeffs[0], accumulate);
-        return;
-    }
-    const auto& tbl = serval::gf16_log_exp_tables();
-    uint16_t L0[8]{}, L1[8]{}, H0[8]{}, H1[8]{};
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const uint64_t c = coeffs[i];
-        if (c == 0u) continue;
-        const uint8_t* const p = srcs[i];
-        if (c == 1u) {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                L0[j] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
-                                               static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) << 8u));
-                L1[j] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[8u + j]) |
-                                               static_cast<uint16_t>(static_cast<uint16_t>(p[24u + j]) << 8u));
-                H0[j] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) |
-                                               static_cast<uint16_t>(static_cast<uint16_t>(p[48u + j]) << 8u));
-                H1[j] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[40u + j]) |
-                                               static_cast<uint16_t>(static_cast<uint16_t>(p[56u + j]) << 8u));
-            }
-        } else {
-            const uint32_t c0 = static_cast<uint32_t>(c);
-            const uint32_t c1 = static_cast<uint32_t>(c >> 32u);
-            const Tw64Gf16 tw{make_tw32_gf16_rt(c0), make_tw32_gf16_rt(gf32_mul_gamma_rt(c1)),
-                              make_tw32_gf16_rt(c0 ^ c1)};
-            gf64_mac_8sym_gf16(L0, L1, H0, H1, p, tw, tbl.log_table, tbl.exp_table);
-        }
-    }
-    finish_gf64_8sym(dst, L0, L1, H0, H1, accumulate);
-}
 
-void tiny_dot_gf64_64b_indexed_scalar(uint8_t* dst, const uint8_t* const* srcs,
-                                      const uint8_t* z_idx, uint32_t cnt, bool accumulate) noexcept {
-    if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    const auto& tbl = serval::gf16_log_exp_tables();
-    uint16_t L0[8]{}, L1[8]{}, H0[8]{}, H1[8]{};
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        gf64_mac_8sym_gf16(L0, L1, H0, H1, srcs[i], kTinyTw16.tw64[z_idx[i] & 127u],
-                           tbl.log_table, tbl.exp_table);
-    }
-    finish_gf64_8sym(dst, L0, L1, H0, H1, accumulate);
-}
 
 void stream_dot_gf16_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
                                  const uint16_t* coeffs, uint32_t cnt,
@@ -995,7 +788,7 @@ void stream_r4_fold_class_gf8_scalar(uint8_t* class_base, uint32_t d,
 }
 
 template <bool AccumEv>
-static CHEETAH_FORCE_INLINE void stream_r4_add_src_fused_scalar_impl(
+static SERVAL_FORCE_INLINE void stream_r4_add_src_fused_scalar_impl(
     uint8_t* raw_p, uint8_t* mom_base,
     uint8_t* old_delay, uint8_t* new_delay,
     const uint8_t* data, uint8_t z_s,
@@ -1409,112 +1202,6 @@ void stream_mul_add_gf32_1src_scalar(uint8_t* const* dsts, uint32_t cnt,
                 }
             }
         }
-    }
-}
-
-// Self-reciprocal polynomial constant-sharing & loop-inverted register-resident parity leaves:
-// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-void stream_uep_sr4_gf8_scalar(uint8_t* sr_cache, size_t slot_stride,
-                               const uint8_t* const* srcs, uint32_t cnt,
-                               size_t coded_bytes) noexcept {
-    if (coded_bytes == 0u) return;
-    uint8_t* const p0 = sr_cache + 0u * slot_stride;
-    uint8_t* const p1 = sr_cache + 1u * slot_stride;
-    uint8_t* const p2 = sr_cache + 2u * slot_stride;
-    uint8_t* const p3 = sr_cache + 3u * slot_stride;
-    if (cnt == 0u) {
-        std::memset(p0, 0, coded_bytes);
-        std::memset(p1, 0, coded_bytes);
-        std::memset(p2, 0, coded_bytes);
-        std::memset(p3, 0, coded_bytes);
-        return;
-    }
-    const uint8_t* const t38 = kGf8Mul.row[0x38u];
-    const uint8_t* const tCF = kGf8Mul.row[0xCFu];
-    size_t off = 0u;
-    for (; off + 2u <= coded_bytes; off += 2u) {
-        uint8_t r0a = 0u, r1a = 0u, r2a = 0u, r3a = 0u;
-        uint8_t r0b = 0u, r1b = 0u, r2b = 0u, r3b = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t* const sp = srcs[t] + off;
-            const uint8_t fa = static_cast<uint8_t>(r3a ^ sp[0]);
-            const uint8_t fb = static_cast<uint8_t>(r3b ^ sp[1]);
-            const uint8_t aa = t38[fa], ba = tCF[fa];
-            const uint8_t ab = t38[fb], bb = tCF[fb];
-            r3a = static_cast<uint8_t>(r2a ^ aa);
-            r2a = static_cast<uint8_t>(r1a ^ ba);
-            r1a = static_cast<uint8_t>(r0a ^ aa);
-            r0a = fa;
-            r3b = static_cast<uint8_t>(r2b ^ ab);
-            r2b = static_cast<uint8_t>(r1b ^ bb);
-            r1b = static_cast<uint8_t>(r0b ^ ab);
-            r0b = fb;
-        }
-        p0[off] = r0a; p0[off + 1u] = r0b;
-        p1[off] = r1a; p1[off + 1u] = r1b;
-        p2[off] = r2a; p2[off + 1u] = r2b;
-        p3[off] = r3a; p3[off + 1u] = r3b;
-    }
-    for (; off < coded_bytes; ++off) {
-        uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t f = static_cast<uint8_t>(r3 ^ srcs[t][off]);
-            const uint8_t a = t38[f];
-            const uint8_t b = tCF[f];
-            r3 = static_cast<uint8_t>(r2 ^ a);
-            r2 = static_cast<uint8_t>(r1 ^ b);
-            r1 = static_cast<uint8_t>(r0 ^ a);
-            r0 = f;
-        }
-        p0[off] = r0;
-        p1[off] = r1;
-        p2[off] = r2;
-        p3[off] = r3;
-    }
-}
-
-void stream_uep_sr6_gf8_scalar(uint8_t* sr_cache, size_t slot_stride,
-                               const uint8_t* const* srcs, uint32_t cnt,
-                               size_t coded_bytes) noexcept {
-    if (coded_bytes == 0u) return;
-    uint8_t* const p0 = sr_cache + 0u * slot_stride;
-    uint8_t* const p1 = sr_cache + 1u * slot_stride;
-    uint8_t* const p2 = sr_cache + 2u * slot_stride;
-    uint8_t* const p3 = sr_cache + 3u * slot_stride;
-    uint8_t* const p4 = sr_cache + 4u * slot_stride;
-    uint8_t* const p5 = sr_cache + 5u * slot_stride;
-    if (cnt == 0u) {
-        std::memset(p0, 0, coded_bytes);
-        std::memset(p1, 0, coded_bytes);
-        std::memset(p2, 0, coded_bytes);
-        std::memset(p3, 0, coded_bytes);
-        std::memset(p4, 0, coded_bytes);
-        std::memset(p5, 0, coded_bytes);
-        return;
-    }
-    const uint8_t* const t25 = kGf8Mul.row[0x25u];
-    const uint8_t* const t6C = kGf8Mul.row[0x6Cu];
-    const uint8_t* const t8E = kGf8Mul.row[0x8Eu];
-    for (size_t off = 0u; off < coded_bytes; ++off) {
-        uint8_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u, r5 = 0u;
-        for (uint32_t t = 0u; t < cnt; ++t) {
-            const uint8_t f = static_cast<uint8_t>(r5 ^ srcs[t][off]);
-            const uint8_t a = t25[f];
-            const uint8_t b = t6C[f];
-            const uint8_t c = t8E[f];
-            r5 = static_cast<uint8_t>(r4 ^ a);
-            r4 = static_cast<uint8_t>(r3 ^ b);
-            r3 = static_cast<uint8_t>(r2 ^ c);
-            r2 = static_cast<uint8_t>(r1 ^ b);
-            r1 = static_cast<uint8_t>(r0 ^ a);
-            r0 = f;
-        }
-        p0[off] = r0;
-        p1[off] = r1;
-        p2[off] = r2;
-        p3[off] = r3;
-        p4[off] = r4;
-        p5[off] = r5;
     }
 }
 

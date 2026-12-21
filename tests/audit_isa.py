@@ -4,12 +4,12 @@
 
 """Zero-dependency ELF x86-64 ISA purity, COMDAT/init_array, Hooks-OFF & C99 ABI auditor.
 
-Verifies Serval (cheetah-rateless) x86-64 ELF build artifacts against the repository's
+Verifies Unified Serval x86-64 ELF build artifacts against the repository's
 strict zero-SIGILL per-TU ISA isolation and C99 ABI export contracts:
 
 1. Manifest-driven classification of every library object under
-   ``CMakeFiles/{cheetah_rateless,serval_c,serval_shared}.dir`` using
-   ``cheetah_rateless_add_sources(ISA ...)`` from ``CMakeLists.txt`` and ``cmake/*.cmake``
+   ``CMakeFiles/{serval,serval_shared}.dir`` using
+   ``serval_add_sources(ISA ...)`` from ``CMakeLists.txt`` and ``cmake/*.cmake``
    (zero unclassified object files; supports single-config and ``Ninja Multi-Config``).
 2. Strict x86-64 baseline purity across all baseline TUs (13/13):
    - Literal 0 ``tzcnt`` instructions and 0 ``f3 [66] [REX] 0f bc`` raw encodings.
@@ -27,10 +27,10 @@ strict zero-SIGILL per-TU ISA isolation and C99 ABI export contracts:
      symbols in SIMD leaf objects.
 4. Zero ``.init_array`` / ``.ctors`` static constructors across all library objects.
 5. Production Hooks-OFF symbol hygiene (``--hooks-off``, or auto-detected from
-   ``CMakeCache.txt`` when ``CHEETAH_RATELESS_BUILD_TESTS=OFF`` / ``BUILD_TESTING=OFF``):
+   ``CMakeCache.txt`` when ``SERVAL_BUILD_TESTS=OFF`` / ``BUILD_TESTING=OFF``):
    - Zero test-hook / whitebox / diagnostic symbols across all ``.o``, ``.a``, and ``.so`` artifacts.
 6. C99 ABI export & runtime-import verification on ``libserval.so``:
-   - Dynamic defined exports match ``include/serval/serval_c.h`` AND ``cmake/c_api.cmake``
+   - Dynamic defined exports match ``include/serval/serval.h`` AND ``cmake/c_api.cmake``
      1-to-1 (zero missing, zero extra, zero non-``serval_*`` leaks, zero GNU IFUNC).
    - Zero C++ exception / RTTI / ``atomic_wait`` / static-guard dynamic runtime imports.
 7. Optional linked-ELF verification (``--check-linked-elfs``) ensuring no SIMD/EVEX
@@ -96,7 +96,7 @@ MISC_NON_BASELINE_RE = re.compile(
     r"rdssp[dq]|incssp[dq]|monitorx|mwaitx)$"
 )
 
-# Extra instructions forbidden specifically on strict x86-64 BASELINE (matching cheetah_rateless_cpu.cpp)
+# Extra instructions forbidden specifically on strict x86-64 BASELINE (matching serval_cpuid.cpp)
 BASELINE_EXTRA_FORBIDDEN_RE = re.compile(r"^(?:lahf|sahf|monitor|mwait)$")
 
 SSE3_RE = re.compile(
@@ -146,7 +146,7 @@ FORBIDDEN_EXTENDED_SIMD_RE = re.compile(
     r"(?:u?w|u?dq|u?qq|pd)2ph|[a-z0-9]+2phx|(?:sd|ss|si|usi)2sh))$"
 )
 
-# Production Hooks-OFF forbidden symbols (matches every CHEETAH_RATELESS_ENABLE_TEST_HOOKS symbol)
+# Production Hooks-OFF forbidden symbols (matches every SERVAL_ENABLE_TEST_HOOKS symbol)
 HOOK_SYMBOL_RE = re.compile(
     r"(?:"
     r"AlignedAllocTestHooks|set_aligned_alloc_test_hooks|"
@@ -239,15 +239,10 @@ def audit_arm64_neon_object(
     verbose: bool,
     allow_sha3: bool = False,
     is_simd_leaf: bool = True,
-    allow_target_specific: bool = False,
 ) -> int:
     """Audit a single AArch64 baseline/NEON/NEON_SHA3 ELF object for ARMv8.0-A (+ optional FEAT_SHA3)
     purity, zero Crypto/PMULL64/SVE/LSE extensions, zero .init_array, and zero COMDAT/weak FUNC."""
-    tier_lbl = (
-        "NEON_TARGET"
-        if allow_target_specific
-        else ("NEON_SHA3" if allow_sha3 else ("NEON" if is_simd_leaf else "BASELINE"))
-    )
+    tier_lbl = "NEON_SHA3" if allow_sha3 else ("NEON" if is_simd_leaf else "BASELINE")
     if not obj_path.is_file():
         errors.append(f"Requested ARM64 object does not exist: {obj_path}")
         return 0
@@ -323,8 +318,6 @@ def audit_arm64_neon_object(
         if in_data_pool and mnem in (".byte", ".short", ".hword", ".word", ".long", ".quad", ".xword"):
             continue
         insn_count += 1
-        if allow_target_specific:
-            continue
         rest = im.group(2).lower()
         operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
         bad_pmull = (
@@ -349,13 +342,9 @@ def audit_arm64_neon_object(
         errors.append(f"ARM64 {tier_lbl} object decoded 0 instructions: {obj_path}")
     elif verbose:
         sha3_note = (
-            "target-specific flags enabled"
-            if allow_target_specific
-            else (
-                "FEAT_SHA3 allowed, 0 AES/SHA2/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
-                if allow_sha3
-                else "0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
-            )
+            "FEAT_SHA3 allowed, 0 AES/SHA2/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
+            if allow_sha3
+            else "0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
         )
         print(f"  [ARM64-{tier_lbl:9s}] {obj_path}: {insn_count:,} insns clean ({sha3_note})")
     return insn_count
@@ -430,160 +419,398 @@ def is_sse4_pextrw(raw: List[int]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Manifest Extraction (CMakeLists.txt + cmake/*.cmake + serval_c.h)
+# Manifest Extraction (CMakeLists.txt + cmake/*.cmake + serval.h + serval.map)
 # ---------------------------------------------------------------------------
 
-def parse_tu_manifest(source_dir: Path) -> Dict[str, str]:
-    """Return normalized_source_relpath -> ISA tier for all streaming library TUs."""
-    cmake_files = [source_dir / "CMakeLists.txt"] + sorted((source_dir / "cmake").glob("*.cmake"))
-    call_re = re.compile(r"cheetah_rateless_add_sources\s*\(([^)]*)\)", re.S)
-    manifest: Dict[str, str] = {
-        "src/serval_c.cpp": "BASELINE",
-        "src/serval_c_stream.cpp": "BASELINE",
-        "src/serval_v2_c.cpp": "BASELINE",
-    }
+EXPECTED_SERVAL_ABI_COUNT = 22
+FORBIDDEN_LEGACY_EXPORT_RE = re.compile(
+    r"^(?:serval_stream_|serval_v2_|serval_abi_version$|serval_thread_pool_)"
+)
+RETIRED_OBJECT_BASENAMES = frozenset({
+    "serval_c_fountain.cpp",
+    "serval_c_stream.cpp",
+    "serval_v2_c.cpp",
+    "stream_encoder.cpp",
+    "stream_decoder.cpp",
+    "t64_stream.cpp",
+    "poly_trees.cpp",
+})
 
+
+
+# ---------------------------------------------------------------------------
+# Hot-Loop SIMD Vector Stack-Spill Detector (AVX-512 %zmm & ARM64 NEON Q/Z/P)
+# ---------------------------------------------------------------------------
+
+SPILL_FUNC_HDR_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:\s*$")
+SPILL_INSN_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2,8}\s+)+\s*([a-zA-Z0-9_.]+)\s*(.*)$"
+)
+SPILL_INSN_NOHEX_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z][a-zA-Z0-9_.]*)\s+(.*)$")
+SPILL_X86_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s+<")
+SPILL_ARM64_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s*<")
+SPILL_X86_ATT_SLOT_RE = re.compile(r"(-?0x[0-9a-fA-F]+|-?\d+)?\(\s*(%rsp|%rbp)\s*\)")
+SPILL_X86_INTEL_SLOT_RE = re.compile(
+    r"\[\s*(rsp|rbp)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]", re.IGNORECASE
+)
+SPILL_ARM64_SLOT_RE = re.compile(
+    r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?0x[0-9a-fA-F]+|-?\d+)(\s*,\s*mul\s+vl)?)?\s*\]",
+    re.IGNORECASE,
+)
+SPILL_ARM64_QREG_RE = re.compile(r"\bq(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
+SPILL_ARM64_ZREG_RE = re.compile(r"\bz(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?\b", re.IGNORECASE)
+SPILL_ARM64_PREG_RE = re.compile(r"\bp(?:[0-9]|1[0-5])(?:/[zm]|\.[bhsdq])?\b", re.IGNORECASE)
+
+
+def _parse_spill_offset(raw: Optional[str], sign: str = "+") -> int:
+    if not raw:
+        return 0
+    s = raw.strip()
+    val = int(s, 16) if s.lower().startswith(("-0x", "+0x", "0x")) else int(s, 10)
+    return -val if sign == "-" else val
+
+
+def _fn_uses_frame_ptr(arch: str, fn_insns: Sequence[Tuple[int, str, str]]) -> bool:
+    if arch == "x86_64":
+        for _, mnem, ops in fn_insns:
+            lm = mnem.lower()
+            if lm == "enter":
+                return True
+            if lm in ("mov", "movq", "lea", "leaq"):
+                if re.search(r"%rsp\b.*,\s*%rbp\s*$", ops, re.IGNORECASE):
+                    return True
+                if re.search(r"^\s*rbp\s*,.*\brsp\b", ops, re.IGNORECASE):
+                    return True
+        return False
+    for _, mnem, ops in fn_insns:
+        lm = mnem.lower()
+        if lm in ("mov", "add", "sub"):
+            if re.search(r"^\s*(?:x29|fp)\s*,\s*sp\b", ops, re.IGNORECASE):
+                return True
+    return False
+
+
+def _extract_zmm_stack_access(
+    mnem: str, ops: str, allow_rbp: bool
+) -> Optional[Tuple[str, Tuple[str, int]]]:
+    if "zmm" not in ops.lower():
+        return None
+    low_mnem = mnem.lower()
+    if low_mnem.startswith("vpbroadcast"):
+        return None
+    att_m = SPILL_X86_ATT_SLOT_RE.search(ops)
+    if att_m:
+        base = att_m.group(2).lower().lstrip("%")
+        if base == "rbp" and not allow_rbp:
+            return None
+        disp = _parse_spill_offset(att_m.group(1))
+        parts = [p.strip() for p in ops.split(",")]
+        if SPILL_X86_ATT_SLOT_RE.search(parts[-1]):
+            if low_mnem.startswith((
+                "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
+                "vextracti", "vextractf", "vpcompress", "vcompress",
+            )):
+                return ("W", (base, disp))
+            return None
+        return ("R", (base, disp))
+    intel_m = SPILL_X86_INTEL_SLOT_RE.search(ops)
+    if intel_m:
+        base = intel_m.group(1).lower()
+        if base == "rbp" and not allow_rbp:
+            return None
+        sign = intel_m.group(2) or "+"
+        disp = _parse_spill_offset(intel_m.group(3), sign)
+        parts = [p.strip() for p in ops.split(",")]
+        if SPILL_X86_INTEL_SLOT_RE.search(parts[0]):
+            if low_mnem.startswith((
+                "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
+                "vextracti", "vextractf", "vpcompress", "vcompress",
+            )):
+                return ("W", (base, disp))
+            return None
+        return ("R", (base, disp))
+    return None
+
+
+def _extract_arm64_q_stack_access(
+    mnem: str, ops: str, allow_fp: bool
+) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
+    low_mnem = mnem.lower()
+    is_store = low_mnem in ("str", "stur", "stp")
+    is_load = low_mnem in ("ldr", "ldur", "ldp")
+    if not (is_store or is_load):
+        return None
+    has_q = bool(SPILL_ARM64_QREG_RE.search(ops))
+    has_z = bool(SPILL_ARM64_ZREG_RE.search(ops))
+    has_p = (not has_z) and (not has_q) and low_mnem in ("str", "ldr") and bool(SPILL_ARM64_PREG_RE.search(ops))
+    if not (has_q or has_z or has_p):
+        return None
+    sm = SPILL_ARM64_SLOT_RE.search(ops)
+    if not sm:
+        return None
+    base = sm.group(1).lower()
+    if base == "fp":
+        base = "x29"
+    if base == "x29" and not allow_fp:
+        return None
+    disp = _parse_spill_offset(sm.group(2))
+    is_mul_vl = bool(sm.group(3))
+    if has_p:
+        slot_base = f"{base}_pl" if (is_mul_vl and disp != 0) else f"{base}_p"
+        slots = [(slot_base, disp)]
+    elif has_z and is_mul_vl and disp != 0:
+        slots = [(f"{base}_vl", disp)]
+    elif has_q and low_mnem in ("stp", "ldp"):
+        q_regs = SPILL_ARM64_QREG_RE.findall(ops)
+        slots = [(base, disp), (base, disp + 16)] if len(q_regs) >= 2 else [(base, disp)]
+    else:
+        slots = [(base, disp)]
+    return ("W" if is_store else "R", slots)
+
+
+def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str) -> List[str]:
+    """Return list of hot-loop vector register stack-spill diagnostics (empty if clean)."""
+    findings: List[str] = []
+    cur_func: Optional[str] = None
+    fn_insns: List[Tuple[int, str, str]] = []
+
+    def flush_fn() -> None:
+        if not cur_func or not fn_insns:
+            return
+        f_start = fn_insns[0][0]
+        uses_fp = _fn_uses_frame_ptr(arch, fn_insns)
+        loops: List[Tuple[int, int]] = []
+        for addr, mnem, ops in fn_insns:
+            lm = mnem.lower()
+            if arch == "x86_64":
+                if (lm.startswith("j") and lm != "jmpq") or lm == "jmp":
+                    if not ops.startswith("*"):
+                        m = SPILL_X86_BR_RE.search(ops)
+                        if m:
+                            tgt = int(m.group(1), 16)
+                            if f_start <= tgt < addr:
+                                loops.append((tgt, addr))
+            else:
+                if lm in ("b", "cbz", "cbnz", "tbz", "tbnz") or lm.startswith("b."):
+                    m = SPILL_ARM64_BR_RE.search(ops)
+                    if m:
+                        tgt = int(m.group(1), 16)
+                        if f_start <= tgt < addr:
+                            loops.append((tgt, addr))
+        seen: Set[Tuple[int, str]] = set()
+        for lo, hi in loops:
+            has_call = any(
+                (arch == "x86_64" and mn.lower() in ("call", "callq"))
+                or (arch == "arm64" and mn.lower() in ("bl", "blr"))
+                for a, mn, _ in fn_insns
+                if lo <= a <= hi
+            )
+            if has_call:
+                continue
+            w_slots: Set[Tuple[str, int]] = set()
+            r_slots: Set[Tuple[str, int]] = set()
+            cands: List[Tuple[int, str, str, List[Tuple[str, int]], str]] = []
+            for a, mn, ops in fn_insns:
+                if not (lo <= a <= hi):
+                    continue
+                if arch == "x86_64":
+                    acc = _extract_zmm_stack_access(mn, ops, allow_rbp=uses_fp)
+                    if acc is not None:
+                        rw, sl = acc
+                        (w_slots if rw == "W" else r_slots).add(sl)
+                        cands.append((a, mn, ops, [sl], rw))
+                else:
+                    acc_a = _extract_arm64_q_stack_access(mn, ops, allow_fp=uses_fp)
+                    if acc_a is not None:
+                        rw, sls = acc_a
+                        for sl in sls:
+                            (w_slots if rw == "W" else r_slots).add(sl)
+                        cands.append((a, mn, ops, sls, rw))
+            spilled = w_slots & r_slots
+            if not spilled:
+                continue
+            for a, mn, ops, sls, rw in cands:
+                hit = [sl for sl in sls if sl in spilled]
+                if hit and (a, rw) not in seen:
+                    seen.add((a, rw))
+                    br, dp = hit[0]
+                    findings.append(
+                        f"{obj_label}:{cur_func} hot-loop [0x{lo:x}..0x{hi:x}] {arch} SIMD spill "
+                        f"{rw} [{br}{dp:+d}] at 0x{a:x}: {mn} {ops}"
+                    )
+
+    for raw_ln in asm_text.splitlines():
+        line = raw_ln.rstrip()
+        if not line:
+            continue
+        fh = SPILL_FUNC_HDR_RE.match(line)
+        if fh:
+            flush_fn()
+            cur_func = fh.group(2)
+            fn_insns = []
+            continue
+        im = SPILL_INSN_RE.match(line) or SPILL_INSN_NOHEX_RE.match(line)
+        if im and cur_func is not None:
+            fn_insns.append((int(im.group(1), 16), im.group(2), im.group(3).strip()))
+    flush_fn()
+    return findings
+
+
+def audit_simd_hot_loop_spills(obj_path: Path, arch: str, errors: List[str]) -> None:
+    objdump_bin = (find_arm64_objdump() or "objdump") if arch == "arm64" else (shutil.which("objdump") or "objdump")
+    asm = run_cmd([objdump_bin, "-d", "-C", str(obj_path)])
+    for sp in detect_hot_loop_simd_spills_in_asm(asm, obj_path.name, arch):
+        errors.append(f"Hot-loop SIMD vector stack spill: {sp}")
+
+
+def parse_tu_manifest(source_dir: Path) -> Dict[str, str]:
+    """Return normalized_source_relpath -> ISA tier from canonical cmake/native_sources.manifest."""
+    cmake_files = [source_dir / "CMakeLists.txt"] + sorted((source_dir / "cmake").glob("*.cmake"))
+    legacy_re = re.compile(r"\bcheetah_rateless_add_sources\s*\(")
     for cf in cmake_files:
         if not cf.is_file():
             continue
         cleaned_lines = [re.sub(r"#.*$", "", ln) for ln in cf.read_text(encoding="utf-8").splitlines()]
-        text = "\n".join(cleaned_lines)
-        for m in call_re.finditer(text):
-            tokens = m.group(1).split()
-            if not tokens:
-                continue
-            tier = "BASELINE"
-            idx = 0
-            if len(tokens) >= 2 and tokens[0] == "ISA":
-                tier = tokens[1]
-                idx = 2
-            if tier not in VALID_TIERS:
-                continue
-            for tok in tokens[idx:]:
-                tok = tok.strip('"').strip("'").replace("\\", "/")
-                if not tok or tok.startswith("$") or not tok.endswith((".cpp", ".cc", ".c")):
-                    continue
-                rel = os.path.normpath(tok).replace("\\", "/")
-                if rel in manifest and manifest[rel] != tier:
-                    raise RuntimeError(f"Conflicting ISA tier for {rel}: {manifest[rel]} vs {tier}")
-                manifest[rel] = tier
+        if legacy_re.search("\n".join(cleaned_lines)):
+            raise RuntimeError(f"Forbidden legacy cheetah_rateless_add_sources() call in {cf}")
+
+    manifest_file = source_dir / "cmake" / "native_sources.manifest"
+    if not manifest_file.is_file():
+        raise RuntimeError(f"Missing canonical native source manifest: {manifest_file}")
+    manifest: Dict[str, str] = {}
+    for lineno, raw in enumerate(manifest_file.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "|" not in line:
+            raise RuntimeError(f"Malformed manifest line {manifest_file}:{lineno}: {raw!r}")
+        tier_raw, rel_raw = line.split("|", 1)
+        tier = tier_raw.strip()
+        rel = os.path.normpath(rel_raw.strip().replace("\\", "/")).replace("\\", "/")
+        if tier not in VALID_TIERS:
+            raise RuntimeError(f"Unknown ISA tier '{tier}' in {manifest_file}:{lineno}")
+        if not rel.endswith((".cpp", ".cc", ".c")) or not (source_dir / rel).is_file():
+            raise RuntimeError(f"Missing or invalid source path '{rel}' in {manifest_file}:{lineno}")
+        if rel in manifest and manifest[rel] != tier:
+            raise RuntimeError(f"Conflicting ISA tier for {rel}: {manifest[rel]} vs {tier}")
+        manifest[rel] = tier
     return manifest
 
 
+def _validate_serval_export_list(syms: Sequence[str], label: str) -> List[str]:
+    seen: Set[str] = set()
+    dups: List[str] = []
+    legacy: List[str] = []
+    for sym in syms:
+        if sym in seen:
+            dups.append(sym)
+        seen.add(sym)
+        if FORBIDDEN_LEGACY_EXPORT_RE.search(sym):
+            legacy.append(sym)
+    if dups:
+        raise RuntimeError(f"Duplicate SERVAL_1.0 symbols in {label}: {sorted(set(dups))}")
+    if legacy:
+        raise RuntimeError(f"Forbidden legacy v1/v2 symbol(s) in {label}: {sorted(set(legacy))}")
+    if len(seen) != EXPECTED_SERVAL_ABI_COUNT:
+        raise RuntimeError(
+            f"Expected exact {EXPECTED_SERVAL_ABI_COUNT} SERVAL_1.0 symbols in {label} (found {len(seen)})"
+        )
+    return sorted(seen)
+
+
 def parse_header_c_exports(header_path: Path) -> List[str]:
+    if not header_path.is_file():
+        raise RuntimeError(f"Missing public C99 header: {header_path}")
     text = header_path.read_text(encoding="utf-8")
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     text = re.sub(r"//[^\n]*", "", text)
+    if re.search(r"\bSERVAL_C_API\b", text):
+        raise RuntimeError(f"Forbidden legacy SERVAL_C_API macro in {header_path}")
     syms = re.findall(
-        r"\bSERVAL_C_API\b[^;{}]*?\bSERVAL_CALL\s+(serval_[A-Za-z0-9_]+)\s*\(",
+        r"\bSERVAL_API\b[^;{}]*?\bSERVAL_CALL\s+(serval_[A-Za-z0-9_]+)\s*\(",
         text,
         flags=re.S,
     )
-    if len(syms) != len(set(syms)):
-        dups = sorted(s for s in set(syms) if syms.count(s) > 1)
-        raise RuntimeError(f"Duplicate SERVAL_C_API declarations in {header_path}: {dups}")
-    return sorted(syms)
+    return _validate_serval_export_list(syms, str(header_path))
 
 
 def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
-    """Parse _serval_c_v1_exported_symbols (83), _serval_c_v2_exported_symbols (18),
-    and _serval_c_exported_symbols (101 union) in a single global source-order pass over
-    set() and list(APPEND ...) statements, rejecting unknown tokens, missing lists, or
-    duplicate entries before set() conversion."""
+    """Parse exact 22-symbol `_serval_exported_symbols` in cmake/c_api.cmake, rejecting legacy
+    v1/v2 symbol lists, variable indirection, unknown tokens, or duplicate entries."""
+    if not cmake_path.is_file():
+        raise RuntimeError(f"Missing CMake C ABI manifest: {cmake_path}")
     text = cmake_path.read_text(encoding="utf-8")
     text = re.sub(r"#.*$", "", text, flags=re.M)
 
-    tracked = (
-        "_serval_c_v1_exported_symbols",
-        "_serval_c_v2_exported_symbols",
-        "_serval_c_exported_symbols",
-    )
-    tracked_alt = "|".join(re.escape(v) for v in tracked)
+    if re.search(r"\b_serval_c_(?:v1_|v2_)?exported_symbols\b", text):
+        raise RuntimeError(f"Forbidden legacy _serval_c_*_exported_symbols manifest in {cmake_path}")
+
     stmt_re = re.compile(
-        rf"\b(?:(set)\s*\(\s*({tracked_alt})\b|(list)\s*\(\s*APPEND\s+({tracked_alt})\b)(.*?)\)",
+        r"\b(?:(set)\s*\(\s*(_serval_exported_symbols)\b|(list)\s*\(\s*APPEND\s+(_serval_exported_symbols)\b)(.*?)\)",
         flags=re.S,
     )
-    var_ref_re = re.compile(r"^\$\{\s*([A-Za-z0-9_]+)\s*\}$")
     sym_tok_re = re.compile(r"^serval_[A-Za-z0-9_]+$")
 
-    vars_map: Dict[str, List[str]] = {}
+    items: Optional[List[str]] = None
     for m in stmt_re.finditer(text):
         is_set = m.group(1) is not None
-        var_name = m.group(2) if is_set else m.group(4)
         body = m.group(5)
         expanded: List[str] = []
         for raw_tok in body.split():
             tok = raw_tok.strip('"')
             if not tok:
                 continue
-            vm = var_ref_re.match(tok)
-            if vm:
-                ref_name = vm.group(1)
-                if var_name != "_serval_c_exported_symbols":
-                    raise RuntimeError(
-                        f"Unexpected variable indirection '${{{ref_name}}}' in {var_name} in {cmake_path}"
-                    )
-                if ref_name not in vars_map:
-                    raise RuntimeError(
-                        f"Undefined variable reference '${{{ref_name}}}' in {var_name} in {cmake_path}"
-                    )
-                expanded.extend(vars_map[ref_name])
-            elif sym_tok_re.match(tok):
-                expanded.append(tok)
-            else:
+            if tok.startswith("${"):
                 raise RuntimeError(
-                    f"Unexpected non-serval token '{raw_tok}' in {var_name} in {cmake_path}"
+                    f"Forbidden variable indirection '{raw_tok}' in _serval_exported_symbols in {cmake_path}"
                 )
-        if is_set or var_name not in vars_map:
-            vars_map[var_name] = expanded
+            if not sym_tok_re.match(tok):
+                raise RuntimeError(
+                    f"Unexpected non-serval token '{raw_tok}' in _serval_exported_symbols in {cmake_path}"
+                )
+            expanded.append(tok)
+        if is_set or items is None:
+            items = expanded
         else:
-            vars_map[var_name].extend(expanded)
+            items.extend(expanded)
 
-    missing_vars = [v for v in tracked if v not in vars_map]
-    if missing_vars:
-        raise RuntimeError(
-            f"Missing required C ABI export manifest(s) in {cmake_path}: {missing_vars}"
-        )
+    if items is None:
+        raise RuntimeError(f"Missing required _serval_exported_symbols manifest in {cmake_path}")
+    return _validate_serval_export_list(items, str(cmake_path))
 
-    def check_no_dups(var_name: str, items: List[str]) -> Set[str]:
-        seen: Set[str] = set()
-        dups: List[str] = []
-        for sym in items:
-            if sym in seen:
-                dups.append(sym)
-            seen.add(sym)
-        if dups:
-            raise RuntimeError(f"Duplicate symbols in {var_name} in {cmake_path}: {sorted(set(dups))}")
-        return seen
 
-    v1_syms = check_no_dups("_serval_c_v1_exported_symbols", vars_map["_serval_c_v1_exported_symbols"])
-    v2_syms = check_no_dups("_serval_c_v2_exported_symbols", vars_map["_serval_c_v2_exported_symbols"])
-    resolved = check_no_dups("_serval_c_exported_symbols", vars_map["_serval_c_exported_symbols"])
+def parse_version_script_manifest(map_path: Path) -> List[str]:
+    """Parse `src/serval.map` strictly as a SINGLE standalone `SERVAL_1.0 { global: ...; local: *; };`
+    version block, rejecting multiple blocks, parent inheritance, wildcards in global:, or extra tokens."""
+    if not map_path.is_file():
+        raise RuntimeError(f"Missing linker version script: {map_path}")
+    text = map_path.read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"#.*$", "", text, flags=re.M).strip()
 
-    if len(v1_syms) != 83:
+    block_m = re.fullmatch(
+        r"SERVAL_1\.0\s*\{\s*global\s*:(.*?)\blocal\s*:\s*\*\s*;\s*\}\s*;",
+        text,
+        flags=re.S,
+    )
+    if block_m is None:
         raise RuntimeError(
-            f"Expected exact 83 streaming v1 symbols in _serval_c_v1_exported_symbols "
-            f"(found {len(v1_syms)}) in {cmake_path}"
+            f"{map_path} must contain exactly one standalone 'SERVAL_1.0 {{ global: ...; local: *; }};' block "
+            f"(no extra version blocks, no parent-node inheritance, no extra trailing tokens)"
         )
-    if len(v2_syms) != 18:
-        raise RuntimeError(
-            f"Expected exact 18 v2 streaming symbols in _serval_c_v2_exported_symbols "
-            f"(found {len(v2_syms)}) in {cmake_path}"
-        )
-    if v1_syms & v2_syms:
-        raise RuntimeError(
-            f"Overlap between v1 and v2 C ABI manifests: {sorted(v1_syms & v2_syms)}"
-        )
-
-    expected_union = v1_syms | v2_syms
-    if resolved != expected_union or len(resolved) != 101:
-        only_exp = sorted(expected_union - resolved)
-        only_got = sorted(resolved - expected_union)
-        raise RuntimeError(
-            f"_serval_c_exported_symbols must equal exact 101-symbol streaming v1|v2 union "
-            f"(found {len(resolved)}, missing={only_exp[:5]}, extra={only_got[:5]}) in {cmake_path}"
-        )
-    return sorted(resolved)
+    global_body = block_m.group(1)
+    if "{" in global_body or "}" in global_body or ":" in global_body:
+        raise RuntimeError(f"Malformed tokens/nested block inside global: section of {map_path}")
+    raw_entries = [e.strip() for e in global_body.split(";")]
+    if not raw_entries or raw_entries[-1] != "":
+        raise RuntimeError(f"Missing trailing semicolon in global: section of {map_path}")
+    syms: List[str] = []
+    sym_tok_re = re.compile(r"^serval_[A-Za-z0-9_]+$")
+    for ent in raw_entries[:-1]:
+        if not ent or not sym_tok_re.match(ent):
+            raise RuntimeError(f"Invalid symbol entry '{ent}' in global: section of {map_path}")
+        syms.append(ent)
+    return _validate_serval_export_list(syms, str(map_path))
 
 
 def detect_cmake_bool_from_cache(build_dir: Path, var_name: str) -> Optional[bool]:
@@ -603,11 +830,11 @@ def detect_cmake_bool_from_cache(build_dir: Path, var_name: str) -> Optional[boo
 
 
 def detect_hooks_off_from_cache(build_dir: Path) -> Optional[bool]:
-    bt_tests = detect_cmake_bool_from_cache(build_dir, "CHEETAH_RATELESS_BUILD_TESTS")
+    bt_serval = detect_cmake_bool_from_cache(build_dir, "SERVAL_BUILD_TESTS")
     bt_global = detect_cmake_bool_from_cache(build_dir, "BUILD_TESTING")
-    if bt_tests is False or bt_global is False:
+    if bt_serval is False or bt_global is False:
         return True
-    if bt_tests is True:
+    if bt_serval is True:
         return False
     return None
 
@@ -634,8 +861,7 @@ def find_artifact(build_dir: Path, name: str, config: Optional[str]) -> Optional
 def discover_objects(build_dir: Path, config: Optional[str]) -> List[Path]:
     """Discover library .o files for single-config or Ninja Multi-Config build trees."""
     target_dirs = [
-        build_dir / "CMakeFiles" / "cheetah_rateless.dir",
-        build_dir / "CMakeFiles" / "serval_c.dir",
+        build_dir / "CMakeFiles" / "serval.dir",
         build_dir / "CMakeFiles" / "serval_shared.dir",
     ]
     objs: List[Path] = []
@@ -774,7 +1000,7 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
             return f"forbidden GFNI/FMA/F16C instruction in AVX2 TU ('{mnem}')"
         if PCLMUL_RE.match(mnem) and (has_ymm or is_evex):
             return "forbidden 256-bit/EVEX vpclmulqdq in AVX2 TU"
-        # Note: CPUID gates AVX2+ on has_bmi1 (src/cheetah_rateless_cpu.cpp) and Clang -mtune=znver5
+        # Note: CPUID gates AVX2+ on has_bmi1 (src/serval_cpuid.cpp) and Clang -mtune=znver5
         # emits `rep bsf` (f3 [66] [REX] 0f bc, disassembled as tzcnt) in AVX2+ leaf TUs.
         return None
 
@@ -1062,7 +1288,7 @@ def audit_shared_library(
                                     f"is not in toolchain CRT allowlist {sorted(hex(x) for x in crt_addrs)}"
                                 )
 
-    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 101 exports)
+    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 22 exports)
     if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
         ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
         has_serval_verdef, verdef_sec_count, bad_verdefs = parse_verdef_readelf_output(ver_info)
@@ -1195,11 +1421,9 @@ def audit_arm64_linked_elf(
     simd_objs_by_tier: Dict[str, List[Path]],
     errors: List[str],
     verbose: bool,
-    allow_target_specific: bool = False,
 ) -> int:
     """Verify zero non-ARMv8.0-A instructions leaked outside NEON_SHA3 leaf functions in a linked AArch64 ELF."""
     allowed_sha3_syms: Set[str] = set()
-    allowed_target_syms: Set[str] = set()
     for tier, tier_objs in simd_objs_by_tier.items():
         for obj in tier_objs:
             nm_out = run_cmd(["nm", "--defined-only", str(obj)])
@@ -1209,8 +1433,6 @@ def audit_arm64_linked_elf(
                     sym_name = parts[2].split("@")[0]
                     if tier == "NEON_SHA3":
                         allowed_sha3_syms.add(sym_name)
-                    elif tier == "NEON" and allow_target_specific:
-                        allowed_target_syms.add(sym_name)
 
     od = find_arm64_objdump()
     if od is None:
@@ -1255,8 +1477,6 @@ def audit_arm64_linked_elf(
             continue
         insn_count += 1
         base_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
-        if allow_target_specific and (cur_sym in allowed_target_syms or base_sym in allowed_target_syms):
-            continue
         allow_sha3_here = (cur_sym in allowed_sha3_syms) or (base_sym in allowed_sha3_syms)
         rest = im.group(2).lower()
         operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
@@ -1304,18 +1524,21 @@ def run_audit(args: argparse.Namespace) -> int:
     expected_x86_simd = sorted(
         k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_SHA3")
     )
-    arm64_target_specific = (
-        detect_cmake_bool_from_cache(build_dir, "CHEETAH_RATELESS_NEON_TARGET_SPECIFIC") is True
-    )
-    arm64_has_sha3_cache = detect_cmake_bool_from_cache(build_dir, "_cr_has_arm64_sha3")
-    arm64_expect_sha3 = (not arm64_target_specific) and (arm64_has_sha3_cache is not False)
+    if detect_cmake_bool_from_cache(build_dir, "SERVAL_NEON_TARGET_SPECIFIC") is True:
+        print(
+            f"ERROR: forbidden SERVAL_NEON_TARGET_SPECIFIC=ON in {build_dir}/CMakeCache.txt (ARMv8.0-A baseline required)",
+            file=sys.stderr,
+        )
+        return 2
+    arm64_has_sha3_cache = detect_cmake_bool_from_cache(build_dir, "_sv_has_arm64_sha3")
+    arm64_expect_sha3 = arm64_has_sha3_cache is not False
     expected_arm64_simd = sorted(
         k
         for k, v in active_manifest.items()
         if v == "NEON" or (v == "NEON_SHA3" and arm64_expect_sha3)
     )
-    min_baseline = 13
-    min_x86_simd = 10
+    min_baseline = 11
+    min_x86_simd = 13
     if len(expected_baseline) < min_baseline:
         print(
             f"ERROR: expected >={min_baseline} baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
@@ -1360,7 +1583,7 @@ def run_audit(args: argparse.Namespace) -> int:
             rel_str = rel_str[:-4]
         return os.path.normpath(rel_str).replace("\\", "/")
 
-    cr_archive = find_artifact(build_dir, "libcheetah_rateless.a", args.config)
+    cr_archive = find_artifact(build_dir, "libserval.a", args.config)
     cr_archive_members: Optional[Set[str]] = None
     if cr_archive is not None and shutil.which("ar") is not None:
         cr_archive_members = {
@@ -1377,12 +1600,15 @@ def run_audit(args: argparse.Namespace) -> int:
         if (
             src_bn.startswith("fountain_")
             or src_bn.startswith("v2_fountain_")
-            or src_bn == "serval_c_fountain.cpp"
+            or src_bn.startswith("fwht_")
+            or src_bn in RETIRED_OBJECT_BASENAMES
             or "/fountain/" in f"/{src_rel}/"
             or "/v2_fountain/" in f"/{src_rel}/"
+            or "/stream/" in f"/{src_rel}/"
+            or "/poly_trees/" in f"/{src_rel}/"
         ):
             errors.append(
-                f"Unexpected removed fountain object file present (clean/reconfigure build dir): {obj}"
+                f"Unexpected retired legacy object file present (clean/reconfigure build dir): {obj}"
             )
             continue
         tier = active_manifest.get(src_rel)
@@ -1406,13 +1632,16 @@ def run_audit(args: argparse.Namespace) -> int:
                 args.verbose,
                 allow_sha3=(tier == "NEON_SHA3"),
                 is_simd_leaf=(tier != "BASELINE"),
-                allow_target_specific=(tier == "NEON" and arm64_target_specific),
             )
+            if tier in ("NEON", "NEON_SHA3"):
+                audit_simd_hot_loop_spills(obj, "arm64", errors)
         else:
             if tier in ("NEON", "NEON_SHA3"):
                 errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
                 continue
             insns, _ = audit_object(obj, tier, errors, args.verbose)
+            if tier in ("AVX512", "AVX512_GFNI"):
+                audit_simd_hot_loop_spills(obj, "x86_64", errors)
         total_insns += insns
         if tier == "BASELINE":
             baseline_obj_count += 1
@@ -1422,25 +1651,35 @@ def run_audit(args: argparse.Namespace) -> int:
             seen_simd_sources.add(src_rel)
             simd_objs_by_tier.setdefault(tier, []).append(obj)
 
-    for tgt_dir_name in ("cheetah_rateless.dir", "serval_c.dir", "serval_shared.dir"):
-        cr_dir = build_dir / "CMakeFiles" / tgt_dir_name
-        if not cr_dir.is_dir():
-            continue
-        for cand in sorted(cr_dir.rglob("*.o")):
-            if cand.resolve() in seen_obj_paths:
-                continue
-            cand_rel = object_source_relpath(cand)
-            cand_bn = os.path.basename(cand_rel)
-            if (
-                cand_bn.startswith("fountain_")
-                or cand_bn.startswith("v2_fountain_")
-                or cand_bn == "serval_c_fountain.cpp"
-                or "/fountain/" in f"/{cand_rel}/"
-                or "/v2_fountain/" in f"/{cand_rel}/"
-            ):
-                errors.append(
-                    f"Stale removed fountain object file present (clean/reconfigure build dir): {cand}"
-                )
+    for legacy_dir_name in ("cheetah_rateless.dir", "serval_c.dir"):
+        leg_dir = build_dir / "CMakeFiles" / legacy_dir_name
+        if leg_dir.is_dir():
+            errors.append(f"Forbidden legacy CMake target directory present in {build_dir}: {leg_dir}")
+    if find_artifact(build_dir, "libcheetah_rateless.a", args.config) is not None:
+        errors.append(f"Forbidden legacy static archive libcheetah_rateless.a present in {build_dir}")
+
+    for legacy_hdr in (
+        source_dir / "include" / "serval" / "serval_c.h",
+        source_dir / "include" / "cheetah_rateless.hpp",
+        source_dir / "include" / "cheetah_rateless",
+    ):
+        if legacy_hdr.exists():
+            errors.append(f"Forbidden legacy header path present in source tree: {legacy_hdr}")
+
+    # Require complete native static archive libserval.a containing all expected baseline + arch SIMD objects
+    if cr_archive is None:
+        errors.append(f"Required complete static library libserval.a not found under {build_dir}")
+    elif cr_archive_members is not None:
+        expected_all_tus = list(expected_baseline) + list(
+            expected_arm64_simd if is_arm64_build else expected_x86_simd
+        )
+        missing_in_ar = sorted(
+            tu for tu in expected_all_tus if f"{os.path.basename(tu)}.o" not in cr_archive_members
+        )
+        if missing_in_ar:
+            errors.append(
+                f"Incomplete static archive {cr_archive.name}: missing {len(missing_in_ar)} object(s): {missing_in_ar}"
+            )
 
     missing_baseline = sorted(set(expected_baseline) - seen_baseline_sources)
     if missing_baseline:
@@ -1460,7 +1699,7 @@ def run_audit(args: argparse.Namespace) -> int:
     extra_linked_elfs: List[Path] = [Path(p).resolve() for p in (args.linked_elf or [])]
     if check_hooks_off:
         artifacts: List[Path] = list(objs)
-        for extra_name in ("libcheetah_rateless.a", "libserval.a", "libserval.so", "libserval.dylib"):
+        for extra_name in ("libserval.a", "libserval.so", "libserval.dylib"):
             p = find_artifact(build_dir, extra_name, args.config)
             if p is not None:
                 artifacts.append(p)
@@ -1469,15 +1708,23 @@ def run_audit(args: argparse.Namespace) -> int:
                 artifacts.append(elf_p)
         hooks_checked_count = audit_hooks_off_symbols(artifacts, errors)
 
-    # Shared library C99 ABI audit (check header vs CMake manifest drift unconditionally!)
-    header_exports = parse_header_c_exports(source_dir / "include" / "serval" / "serval_c.h")
+    # Shared library C99 ABI audit (check serval.h vs cmake/c_api.cmake vs src/serval.map drift unconditionally!)
+    header_exports = parse_header_c_exports(source_dir / "include" / "serval" / "serval.h")
     cmake_exports = parse_cmake_c_manifest(source_dir / "cmake" / "c_api.cmake")
+    map_exports = parse_version_script_manifest(source_dir / "src" / "serval.map")
     if header_exports != cmake_exports:
         only_hdr = sorted(set(header_exports) - set(cmake_exports))
         only_cm = sorted(set(cmake_exports) - set(header_exports))
         errors.append(
-            f"serval_c.h ({len(header_exports)}) vs cmake/c_api.cmake ({len(cmake_exports)}) "
+            f"serval.h ({len(header_exports)}) vs cmake/c_api.cmake ({len(cmake_exports)}) "
             f"manifest drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
+        )
+    if header_exports != map_exports:
+        only_hdr = sorted(set(header_exports) - set(map_exports))
+        only_mp = sorted(set(map_exports) - set(header_exports))
+        errors.append(
+            f"serval.h ({len(header_exports)}) vs src/serval.map ({len(map_exports)}) "
+            f"manifest drift! only_hdr={only_hdr[:5]} only_map={only_mp[:5]}"
         )
     expected_so_exports = header_exports
     shared_export_count = 0
@@ -1517,7 +1764,6 @@ def run_audit(args: argparse.Namespace) -> int:
                 simd_objs_by_tier,
                 errors,
                 args.verbose,
-                allow_target_specific=arm64_target_specific,
             )
             linked_elfs_checked += 1
             continue
@@ -1546,7 +1792,7 @@ def run_audit(args: argparse.Namespace) -> int:
         f"PASS: Serval {arch_lbl} ELF ISA audit clean ({build_dir}) — "
         f"baseline_TUs={len(seen_baseline_sources)}/{len(expected_baseline)} "
         f"({baseline_obj_count} objs, {base_detail}), "
-        f"simd_leaves={simd_obj_count}/{len(expected_simd_for_arch)} (0 .text COMDAT, 0 weak FUNC), "
+        f"simd_leaves={simd_obj_count}/{len(expected_simd_for_arch)} (0 .text COMDAT, 0 weak FUNC, 0 hot-loop ZMM/Q spills), "
         f"0 project .init_array (CRT-only), {hooks_msg}, {abi_msg}{linked_msg}, {total_insns:,} insns scanned."
     )
     return 0
@@ -1653,7 +1899,92 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise RuntimeError(f"self-test unstripped constructor .so was not caught: {e_ctor}")
                 if not any(".init_array" in x for x in e_strip):
                     raise RuntimeError(f"self-test stripped constructor .so failed open: {e_strip}")
-            print("PASS: audit_isa.py --self-test (CRT-only .so accepted; unstripped & stripped .init_array constructors rejected fail-closed).")
+                # Verify live 22-symbol SERVAL_1.0 manifest parity + fail-closed negative manifest tests
+                src_root = args.source_dir.resolve()
+                live_hdr = parse_header_c_exports(src_root / "include" / "serval" / "serval.h")
+                live_cm = parse_cmake_c_manifest(src_root / "cmake" / "c_api.cmake")
+                live_mp = parse_version_script_manifest(src_root / "src" / "serval.map")
+                if not (len(live_hdr) == EXPECTED_SERVAL_ABI_COUNT and live_hdr == live_cm == live_mp):
+                    raise RuntimeError(f"Live 22-symbol SERVAL_1.0 manifest mismatch: {len(live_hdr)}/{len(live_cm)}/{len(live_mp)}")
+
+                def _expect_rt_err(lbl: str, fn) -> None:
+                    try:
+                        fn()
+                    except RuntimeError:
+                        return
+                    raise RuntimeError(f"Self-test {lbl} failed open!")
+
+                bad_hdr = td_p / "bad_serval.h"
+                bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in live_hdr[:-1]))
+                _expect_rt_err("missing_export_21", lambda: parse_header_c_exports(bad_hdr))
+                bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in (live_hdr + ["serval_extra_fn"])))
+                _expect_rt_err("extra_export_23", lambda: parse_header_c_exports(bad_hdr))
+                bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in (live_hdr + [live_hdr[0]])))
+                _expect_rt_err("dup_export", lambda: parse_header_c_exports(bad_hdr))
+                # Positive & negative hot-loop SIMD spill self-tests (x86-64 ZMM + ARM64 NEON Q)
+                zmm_clean_asm = (
+                    "0000000000000000 <kern_ok>:\n"
+                    "   0: 55                    push   %rbp\n"
+                    "   1: 48 89 e5              mov    %rsp,%rbp\n"
+                    "   4: 62 f1 7f 48 7f 45 c0  vmovdqu8 %zmm0,-0x100(%rbp)\n"
+                    "  10: 62 f1 fd 48 ef c1     vpxorq %zmm1,%zmm0,%zmm0\n"
+                    "  16: 48 ff c8              dec    %rax\n"
+                    "  19: 75 f5                 jne    10 <kern_ok+0x10>\n"
+                    "  1b: c3                    ret\n"
+                )
+                zmm_spill_asm = (
+                    "0000000000000000 <kern_spill>:\n"
+                    "  10: 62 f1 fd 48 7f 44 24 01 vmovdqa64 %zmm0,0x40(%rsp)\n"
+                    "  18: 62 f1 fd 48 6f 4c 24 01 vmovdqa64 0x40(%rsp),%zmm1\n"
+                    "  20: 48 ff c8              dec    %rax\n"
+                    "  23: 75 eb                 jne    10 <kern_spill+0x10>\n"
+                    "  25: c3                    ret\n"
+                )
+                arm_clean_asm = (
+                    "0000000000000000 <neon_ok>:\n"
+                    "   0: 6d be 27 e8           stp    q8, q9, [sp, #-32]!\n"
+                    "  10: 4e 21 1c 00           eor    v0.16b, v0.16b, v1.16b\n"
+                    "  14: f1 00 04 00           subs   x0, x0, #0x1\n"
+                    "  18: 54 ff ff c1           b.ne   10 <neon_ok+0x10>\n"
+                    "  1c: d6 5f 03 c0           ret\n"
+                )
+                arm_spill_asm = (
+                    "0000000000000000 <neon_spill>:\n"
+                    "  10: 3d 80 13 f2           str    q18, [sp, #64]\n"
+                    "  14: 3d c0 13 f2           ldr    q18, [sp, #64]\n"
+                    "  18: f1 00 04 00           subs   x0, x0, #0x1\n"
+                    "  1c: 54 ff ff a1           b.ne   10 <neon_spill+0x10>\n"
+                    "  20: d6 5f 03 c0           ret\n"
+                )
+                if detect_hot_loop_simd_spills_in_asm(zmm_clean_asm, "zmm_ok.o", "x86_64"):
+                    raise RuntimeError("zmm_clean_asm falsely flagged as spill")
+                if not detect_hot_loop_simd_spills_in_asm(zmm_spill_asm, "zmm_bad.o", "x86_64"):
+                    raise RuntimeError("zmm_spill_asm failed open!")
+                if detect_hot_loop_simd_spills_in_asm(arm_clean_asm, "arm_ok.o", "arm64"):
+                    raise RuntimeError("arm_clean_asm falsely flagged as spill")
+                if not detect_hot_loop_simd_spills_in_asm(arm_spill_asm, "arm_bad.o", "arm64"):
+                    raise RuntimeError("arm_spill_asm failed open!")
+
+                bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in (live_hdr[:-1] + ["serval_stream_v2_encoder_create"])))
+                _expect_rt_err("legacy_v2_export", lambda: parse_header_c_exports(bad_hdr))
+
+                bad_cm = td_p / "bad_c_api.cmake"
+                bad_cm.write_text("set(_serval_c_v1_exported_symbols serval_version)\n")
+                _expect_rt_err("legacy_cmake_var", lambda: parse_cmake_c_manifest(bad_cm))
+
+                bad_map = td_p / "bad.map"
+                good_map_body = "; ".join(live_hdr) + ";"
+                bad_map.write_text(
+                    f"SERVAL_1.0 {{ global: {good_map_body} local: *; }};\n"
+                    f"SERVAL_2.0 {{ global: serval_version; }};\n"
+                )
+                _expect_rt_err("multi_ver_block", lambda: parse_version_script_manifest(bad_map))
+                bad_map.write_text(f"SERVAL_1.0 {{ global: {good_map_body} local: *; }} SERVAL_0.9;\n")
+                _expect_rt_err("parent_ver_inherit", lambda: parse_version_script_manifest(bad_map))
+                bad_map.write_text(f"SERVAL_1.0 {{ global: {good_map_body} }};\n")
+                _expect_rt_err("missing_local_wildcard", lambda: parse_version_script_manifest(bad_map))
+
+            print("PASS: audit_isa.py --self-test (CRT-only .so, .init_array fail-closed, and 22-symbol SERVAL_1.0 header/CMake/map negative gates verified).")
             return 0
         if args.build_dir is None:
             if not args.arm64_obj and not args.arm64_sha3_obj:

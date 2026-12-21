@@ -36,50 +36,50 @@ struct Arm64NibbleOps {
         uint8x16_t hi;
     };
 
-    static CHEETAH_FORCE_INLINE Lut load_lut(const uint8_t* lo, const uint8_t* hi) noexcept {
+    static SERVAL_FORCE_INLINE Lut load_lut(const uint8_t* lo, const uint8_t* hi) noexcept {
         return Lut{vld1q_u8(lo), vld1q_u8(hi)};
     }
-    static CHEETAH_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
+    static SERVAL_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
         return load_lut(lo, hi);
     }
-    static CHEETAH_FORCE_INLINE Lut load_lut_lanes(const uint8_t* const lo_p[1],
+    static SERVAL_FORCE_INLINE Lut load_lut_lanes(const uint8_t* const lo_p[1],
                                                    const uint8_t* const hi_p[1]) noexcept {
         return load_lut(lo_p[0], hi_p[0]);
     }
-    static CHEETAH_FORCE_INLINE Vec loadu(const uint8_t* p) noexcept { return vld1q_u8(p); }
-    static CHEETAH_FORCE_INLINE void storeu(uint8_t* p, Vec v) noexcept { vst1q_u8(p, v); }
-    static CHEETAH_FORCE_INLINE Vec zero() noexcept { return vdupq_n_u8(0u); }
-    static CHEETAH_FORCE_INLINE Vec vxor(Vec a, Vec b) noexcept { return veorq_u8(a, b); }
-    static CHEETAH_FORCE_INLINE Vec vxor3(Vec a, Vec b, Vec c) noexcept {
+    static SERVAL_FORCE_INLINE Vec loadu(const uint8_t* p) noexcept { return vld1q_u8(p); }
+    static SERVAL_FORCE_INLINE void storeu(uint8_t* p, Vec v) noexcept { vst1q_u8(p, v); }
+    static SERVAL_FORCE_INLINE Vec zero() noexcept { return vdupq_n_u8(0u); }
+    static SERVAL_FORCE_INLINE Vec vxor(Vec a, Vec b) noexcept { return veorq_u8(a, b); }
+    static SERVAL_FORCE_INLINE Vec vxor3(Vec a, Vec b, Vec c) noexcept {
 #if defined(__ARM_FEATURE_SHA3)
         return veor3q_u8(a, b, c);
 #else
         return veorq_u8(veorq_u8(a, b), c);
 #endif
     }
-    static CHEETAH_FORCE_INLINE Split split(Vec x) noexcept {
+    static SERVAL_FORCE_INLINE Split split(Vec x) noexcept {
         const Vec m0f = vdupq_n_u8(0x0Fu);
         return Split{vandq_u8(x, m0f), vshrq_n_u8(x, 4)};
     }
-    static CHEETAH_FORCE_INLINE Split split_xor(const Split& a, const Split& b) noexcept {
+    static SERVAL_FORCE_INLINE Split split_xor(const Split& a, const Split& b) noexcept {
         return Split{veorq_u8(a.lo, b.lo), veorq_u8(a.hi, b.hi)};
     }
-    static CHEETAH_FORCE_INLINE Vec mul_split(const Split& s, const Lut& l) noexcept {
+    static SERVAL_FORCE_INLINE Vec mul_split(const Split& s, const Lut& l) noexcept {
         return veorq_u8(vqtbl1q_u8(l.lo, s.lo), vqtbl1q_u8(l.hi, s.hi));
     }
-    static CHEETAH_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
+    static SERVAL_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
 #if defined(__ARM_FEATURE_SHA3)
         return veor3q_u8(acc, vqtbl1q_u8(l.lo, s.lo), vqtbl1q_u8(l.hi, s.hi));
 #else
         return veorq_u8(acc, mul_split(s, l));
 #endif
     }
-    static CHEETAH_FORCE_INLINE void madd_split_both(Vec& a0, Vec& a1, const Split& s, const Lut& l) noexcept {
+    static SERVAL_FORCE_INLINE void madd_split_both(Vec& a0, Vec& a1, const Split& s, const Lut& l) noexcept {
         const Vec m = mul_split(s, l);
         a0 = veorq_u8(a0, m);
         a1 = veorq_u8(a1, m);
     }
-    static CHEETAH_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
+    static SERVAL_FORCE_INLINE void prefetch_r(const uint8_t* p) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
         __builtin_prefetch(p, 0, 3);
 #else
@@ -87,19 +87,19 @@ struct Arm64NibbleOps {
 #endif
     }
 
-    static CHEETAH_FORCE_INLINE Vec load_pkt_lanes16(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
+    static SERVAL_FORCE_INLINE Vec load_pkt_lanes16(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
         return vld1q_u8(srcs[0] + off);
     }
-    static CHEETAH_FORCE_INLINE Vec load_pkt_lanes8(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
+    static SERVAL_FORCE_INLINE Vec load_pkt_lanes8(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
         return vcombine_u8(vld1_u8(srcs[0] + off), vdup_n_u8(0u));
     }
-    static CHEETAH_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept { return v; }
-    static CHEETAH_FORCE_INLINE Vec16 loadu16(const uint8_t* p) noexcept { return vld1q_u8(p); }
-    static CHEETAH_FORCE_INLINE void storeu16(uint8_t* p, Vec16 v) noexcept { vst1q_u8(p, v); }
-    static CHEETAH_FORCE_INLINE Vec16 pack_lo64(Vec16 a, Vec16 b) noexcept {
+    static SERVAL_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept { return v; }
+    static SERVAL_FORCE_INLINE Vec16 loadu16(const uint8_t* p) noexcept { return vld1q_u8(p); }
+    static SERVAL_FORCE_INLINE void storeu16(uint8_t* p, Vec16 v) noexcept { vst1q_u8(p, v); }
+    static SERVAL_FORCE_INLINE Vec16 pack_lo64(Vec16 a, Vec16 b) noexcept {
         return vcombine_u8(vget_low_u8(a), vget_low_u8(b));
     }
-    static CHEETAH_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return veorq_u8(a, b); }
+    static SERVAL_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return veorq_u8(a, b); }
 };
 
 #include "internal/v2_stream/v2_stream_nibble_impl.hpp"
@@ -112,15 +112,9 @@ struct alignas(16) Arm64Tw32Pad {
     uint8_t k[16]{};
 };
 
-struct alignas(16) Arm64Tw64Pad {
-    Arm64Tw32Pad a{};
-    Arm64Tw32Pad b{};
-    Arm64Tw32Pad s{};
-};
 
 struct Arm64TinyTwTables {
     Arm64Tw32Pad tw32[128]{};
-    Arm64Tw64Pad tw64[128]{};
 };
 
 consteval Arm64Tw32Pad pad_tw32_ce(const Tw32Entry& e) noexcept {
@@ -133,16 +127,13 @@ consteval Arm64TinyTwTables make_arm64_tiny_tw_ce() noexcept {
     Arm64TinyTwTables t{};
     for (uint32_t z = 0u; z < 128u; ++z) {
         t.tw32[z] = pad_tw32_ce(kTinyTw.tw32[z]);
-        t.tw64[z].a = pad_tw32_ce(kTinyTw.tw64[z].a);
-        t.tw64[z].b = pad_tw32_ce(kTinyTw.tw64[z].b);
-        t.tw64[z].s = pad_tw32_ce(kTinyTw.tw64[z].s);
     }
     return t;
 }
 
 static constexpr Arm64TinyTwTables kArm64TinyTw = make_arm64_tiny_tw_ce();
 
-static CHEETAH_FORCE_INLINE uint8x16_t arm64_make_tw32_vec_rt(uint32_t w) noexcept {
+static SERVAL_FORCE_INLINE uint8x16_t arm64_make_tw32_vec_rt(uint32_t w) noexcept {
     const Tw32Entry e = make_tw32_rt(w);
     alignas(16) uint8_t buf[16] = {
         e.k[0], e.k[1], e.k[2], e.k[3], e.k[4], e.k[5], e.k[6], e.k[7],
@@ -151,7 +142,7 @@ static CHEETAH_FORCE_INLINE uint8x16_t arm64_make_tw32_vec_rt(uint32_t w) noexce
     return vld1q_u8(buf);
 }
 
-static CHEETAH_FORCE_INLINE uint8x16_t arm64_xor3(uint8x16_t a,
+static SERVAL_FORCE_INLINE uint8x16_t arm64_xor3(uint8x16_t a,
                                                   uint8x16_t b,
                                                   uint8x16_t c) noexcept {
 #if defined(__ARM_FEATURE_SHA3)
@@ -161,7 +152,7 @@ static CHEETAH_FORCE_INLINE uint8x16_t arm64_xor3(uint8x16_t a,
 #endif
 }
 
-static CHEETAH_FORCE_INLINE uint8x16_t arm64_reduce_pmull_p8(uint8x16_t acc_lo,
+static SERVAL_FORCE_INLINE uint8x16_t arm64_reduce_pmull_p8(uint8x16_t acc_lo,
                                                              uint8x16_t acc_hi,
                                                              uint8x16_t red_lo_tbl,
                                                              uint8x16_t red_hi_tbl,
@@ -181,13 +172,13 @@ static CHEETAH_FORCE_INLINE uint8x16_t arm64_reduce_pmull_p8(uint8x16_t acc_lo,
 }
 
 template <int Lane>
-static CHEETAH_FORCE_INLINE uint8x16_t arm64_pmull8_lane(uint8x8_t x, uint8x16_t tw_v) noexcept {
+static SERVAL_FORCE_INLINE uint8x16_t arm64_pmull8_lane(uint8x8_t x, uint8x16_t tw_v) noexcept {
     const poly8x8_t pc = vreinterpret_p8_u8(vdup_laneq_u8(tw_v, Lane));
     return vreinterpretq_u8_p16(vmull_p8(vreinterpret_p8_u8(x), pc));
 }
 
 template <int Lane>
-static CHEETAH_FORCE_INLINE void arm64_pmull16_lane(uint8x16_t x,
+static SERVAL_FORCE_INLINE void arm64_pmull16_lane(uint8x16_t x,
                                                     uint8x16_t tw_v,
                                                     uint8x16_t& out_lo,
                                                     uint8x16_t& out_hi) noexcept {
@@ -197,7 +188,7 @@ static CHEETAH_FORCE_INLINE void arm64_pmull16_lane(uint8x16_t x,
     out_hi = vreinterpretq_u8_p16(vmull_high_p8(px, pc));
 }
 
-static CHEETAH_FORCE_INLINE void arm64_pmull16_acc_c8(uint8x16_t& acc_lo,
+static SERVAL_FORCE_INLINE void arm64_pmull16_acc_c8(uint8x16_t& acc_lo,
                                                       uint8x16_t& acc_hi,
                                                       uint8x16_t x,
                                                       poly8x16_t pc) noexcept {
@@ -217,7 +208,7 @@ static CHEETAH_FORCE_INLINE void arm64_pmull16_acc_c8(uint8x16_t& acc_lo,
 
 // Unreduced 16-lane GF(2^32) Karatsuba MAC on 16-byte planes (`poly8x16_t -> poly16x8_t x 2`),
 // taking all 9 Karatsuba bytes packed in ONE Q-register `tw_v` (1 vector load, 0 spills!).
-static CHEETAH_FORCE_INLINE void arm64_gf32_mac16_pmull_vec(
+static SERVAL_FORCE_INLINE void arm64_gf32_mac16_pmull_vec(
     uint8x16_t& y0_lo, uint8x16_t& y0_hi,
     uint8x16_t& y1_lo, uint8x16_t& y1_hi,
     uint8x16_t& y2_lo, uint8x16_t& y2_hi,
@@ -274,7 +265,7 @@ static CHEETAH_FORCE_INLINE void arm64_gf32_mac16_pmull_vec(
     ARM64_PIN_VEC4(y2_lo, y2_hi, y3_lo, y3_hi);
 }
 
-static CHEETAH_FORCE_INLINE void arm64_finish_gf32_64b_pmull(
+static SERVAL_FORCE_INLINE void arm64_finish_gf32_64b_pmull(
     uint8_t* dst,
     uint8x16_t y0_lo, uint8x16_t y0_hi,
     uint8x16_t y1_lo, uint8x16_t y1_hi,
@@ -300,7 +291,7 @@ static CHEETAH_FORCE_INLINE void arm64_finish_gf32_64b_pmull(
     vst1q_u8(dst + 48u, r3);
 }
 
-static CHEETAH_NOINLINE void arm64_tiny_scale_gf32_64b(uint8_t* dst,
+static SERVAL_NOINLINE void arm64_tiny_scale_gf32_64b(uint8_t* dst,
                                                        const uint8_t* src,
                                                        uint32_t c32,
                                                        bool accumulate) noexcept {
@@ -335,7 +326,7 @@ static CHEETAH_NOINLINE void arm64_tiny_scale_gf32_64b(uint8_t* dst,
                                 accumulate);
 }
 
-static CHEETAH_NOINLINE void arm64_tiny_dot_gf32_64b(uint8_t* dst,
+static SERVAL_NOINLINE void arm64_tiny_dot_gf32_64b(uint8_t* dst,
                                                      const uint8_t* const* srcs,
                                                      const uint32_t* coeffs,
                                                      uint32_t cnt,
@@ -365,7 +356,7 @@ static CHEETAH_NOINLINE void arm64_tiny_dot_gf32_64b(uint8_t* dst,
                                 accumulate);
 }
 
-static CHEETAH_NOINLINE void arm64_tiny_dot_gf32_64b_indexed(uint8_t* dst,
+static SERVAL_NOINLINE void arm64_tiny_dot_gf32_64b_indexed(uint8_t* dst,
                                                              const uint8_t* const* srcs,
                                                              const uint8_t* z_idx,
                                                              uint32_t cnt,
@@ -391,7 +382,7 @@ static CHEETAH_NOINLINE void arm64_tiny_dot_gf32_64b_indexed(uint8_t* dst,
 
 // Unreduced 8-lane GF(2^32) Karatsuba MAC on 8-byte planes (`poly8x8_t -> poly16x8_t`),
 // taking all 9 Karatsuba bytes packed in ONE Q-register `tw_v` (1 vector load, 0 spills!).
-static CHEETAH_FORCE_INLINE void arm64_gf32_mac8_pmull_vec(
+static SERVAL_FORCE_INLINE void arm64_gf32_mac8_pmull_vec(
     uint8x16_t& y0, uint8x16_t& y1,
     uint8x16_t& y2, uint8x16_t& y3,
     uint8x8_t v0, uint8x8_t v1,
@@ -420,218 +411,11 @@ static CHEETAH_FORCE_INLINE void arm64_gf32_mac8_pmull_vec(
     }
 }
 
-static CHEETAH_FORCE_INLINE void arm64_gf64_mac_pkt_pmull_vec(
-    uint8x16_t& L0, uint8x16_t& L1, uint8x16_t& L2, uint8x16_t& L3,
-    uint8x16_t& H0, uint8x16_t& H1, uint8x16_t& H2, uint8x16_t& H3,
-    const uint8_t* sp,
-    const uint8_t* tw_a_p,
-    const uint8_t* tw_b_p,
-    const uint8_t* tw_s_p) noexcept {
-    // 64B T64 layout: [a0(8B), a2(8B) | a1(8B), a3(8B) | b0(8B), b2(8B) | b1(8B), b3(8B)].
-    uint8x16_t a02 = vld1q_u8(sp + 0u);
-    uint8x16_t a13 = vld1q_u8(sp + 16u);
-    {
-        const uint8x16_t tw_a = vld1q_u8(tw_a_p);
-        uint8x16_t y0 = vdupq_n_u8(0u), y1 = vdupq_n_u8(0u);
-        uint8x16_t y2 = vdupq_n_u8(0u), y3 = vdupq_n_u8(0u);
-        arm64_gf32_mac8_pmull_vec(y0, y1, y2, y3,
-                                  vget_low_u8(a02), vget_low_u8(a13),
-                                  vget_high_u8(a02), vget_high_u8(a13), tw_a);
-        L0 = veorq_u8(L0, y0); H0 = veorq_u8(H0, y0);
-        L1 = veorq_u8(L1, y1); H1 = veorq_u8(H1, y1);
-        L2 = veorq_u8(L2, y2); H2 = veorq_u8(H2, y2);
-        L3 = veorq_u8(L3, y3); H3 = veorq_u8(H3, y3);
-    }
-    ARM64_PIN_VEC4(L0, L1, L2, L3);
-    ARM64_PIN_VEC4(H0, H1, H2, H3);
 
-    const uint8x16_t b02 = vld1q_u8(sp + 32u);
-    const uint8x16_t b13 = vld1q_u8(sp + 48u);
-    {
-        const uint8x16_t tw_b = vld1q_u8(tw_b_p);
-        arm64_gf32_mac8_pmull_vec(L0, L1, L2, L3,
-                                  vget_low_u8(b02), vget_low_u8(b13),
-                                  vget_high_u8(b02), vget_high_u8(b13), tw_b);
-    }
-    ARM64_PIN_VEC4(L0, L1, L2, L3);
 
-    a02 = veorq_u8(a02, b02);
-    a13 = veorq_u8(a13, b13);
-    {
-        const uint8x16_t tw_s = vld1q_u8(tw_s_p);
-        arm64_gf32_mac8_pmull_vec(H0, H1, H2, H3,
-                                  vget_low_u8(a02), vget_low_u8(a13),
-                                  vget_high_u8(a02), vget_high_u8(a13), tw_s);
-    }
-    ARM64_PIN_VEC4(H0, H1, H2, H3);
-}
 
-static CHEETAH_FORCE_INLINE void arm64_finish_gf64_64b_pmull(
-    uint8_t* dst,
-    uint8x16_t L0, uint8x16_t L1, uint8x16_t L2, uint8x16_t L3,
-    uint8x16_t H0, uint8x16_t H1, uint8x16_t H2, uint8x16_t H3,
-    bool accumulate) noexcept {
-    const uint8x16_t red_lo = vld1q_u8(kNibble.entry[0x1Du].lo);
-    const uint8x16_t red_hi = vld1q_u8(kNibble.entry[0x1Du].hi);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-    // arm64_reduce_pmull_p8 simultaneously reduces mod 0x11D and packs [lo8B | hi8B]!
-    uint8x16_t lo0 = arm64_reduce_pmull_p8(L0, L2, red_lo, red_hi, mask_0f);
-    uint8x16_t lo1 = arm64_reduce_pmull_p8(L1, L3, red_lo, red_hi, mask_0f);
-    uint8x16_t hi0 = arm64_reduce_pmull_p8(H0, H2, red_lo, red_hi, mask_0f);
-    uint8x16_t hi1 = arm64_reduce_pmull_p8(H1, H3, red_lo, red_hi, mask_0f);
-    if (accumulate) {
-        lo0 = veorq_u8(lo0, vld1q_u8(dst + 0u));
-        lo1 = veorq_u8(lo1, vld1q_u8(dst + 16u));
-        hi0 = veorq_u8(hi0, vld1q_u8(dst + 32u));
-        hi1 = veorq_u8(hi1, vld1q_u8(dst + 48u));
-    }
-    vst1q_u8(dst + 0u, lo0);
-    vst1q_u8(dst + 16u, lo1);
-    vst1q_u8(dst + 32u, hi0);
-    vst1q_u8(dst + 48u, hi1);
-}
 
-static CHEETAH_FORCE_INLINE void arm64_pack_tw64_rt(uint64_t c64, Arm64Tw64Pad& out) noexcept {
-    const uint32_t c0 = static_cast<uint32_t>(c64);
-    const uint32_t c1 = static_cast<uint32_t>(c64 >> 32u);
-    const Tw32Entry ea = make_tw32_rt(c0);
-    const Tw32Entry eb = make_tw32_rt(gf32_mul_gamma_rt(c1));
-    const Tw32Entry es = make_tw32_rt(c0 ^ c1);
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
-    for (uint32_t m = 0u; m < 9u; ++m) {
-        out.a.k[m] = ea.k[m];
-        out.b.k[m] = eb.k[m];
-        out.s.k[m] = es.k[m];
-    }
-}
 
-static CHEETAH_NOINLINE void arm64_tiny_scale_gf64_64b(uint8_t* dst,
-                                                       const uint8_t* src,
-                                                       uint64_t c64,
-                                                       bool accumulate) noexcept {
-    if (c64 == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    if (c64 == 1u) {
-        if (accumulate) {
-            vec_xor_range<Arm64NibbleOps>(dst, src, 64u);
-        } else if (dst != src) {
-            std::memcpy(dst, src, 64u);
-        }
-        return;
-    }
-    Arm64Tw64Pad p{};
-    arm64_pack_tw64_rt(c64, p);
-    uint8x16_t L0 = vdupq_n_u8(0u), L1 = vdupq_n_u8(0u), L2 = vdupq_n_u8(0u), L3 = vdupq_n_u8(0u);
-    uint8x16_t H0 = vdupq_n_u8(0u), H1 = vdupq_n_u8(0u), H2 = vdupq_n_u8(0u), H3 = vdupq_n_u8(0u);
-    arm64_gf64_mac_pkt_pmull_vec(L0, L1, L2, L3, H0, H1, H2, H3, src, p.a.k, p.b.k, p.s.k);
-    arm64_finish_gf64_64b_pmull(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
-}
-
-static CHEETAH_NOINLINE void arm64_tiny_dot_gf64_64b(uint8_t* dst,
-                                                     const uint8_t* const* srcs,
-                                                     const uint64_t* coeffs,
-                                                     uint32_t cnt,
-                                                     bool accumulate) noexcept {
-    if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    if (cnt == 1u) {
-        arm64_tiny_scale_gf64_64b(dst, srcs[0], coeffs[0], accumulate);
-        return;
-    }
-    // 3-stage 4-accumulator Karatsuba schedule: keeps live Q-registers <= 23/32
-    // across baseline ARMv8.0-A NEON and NEON+SHA3 under GCC & Clang -O2/-O3 (0 Q-spills).
-    uint8x16_t H0 = vdupq_n_u8(0u), H1 = vdupq_n_u8(0u), H2 = vdupq_n_u8(0u), H3 = vdupq_n_u8(0u);
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const uint32_t c0 = static_cast<uint32_t>(coeffs[i]);
-        if (c0 == 0u) continue;
-        const uint8x16_t tw_a = arm64_make_tw32_vec_rt(c0);
-        const uint8_t* const sp = srcs[i];
-        const uint8x16_t a02 = vld1q_u8(sp + 0u);
-        const uint8x16_t a13 = vld1q_u8(sp + 16u);
-        arm64_gf32_mac8_pmull_vec(H0, H1, H2, H3,
-                                  vget_low_u8(a02), vget_low_u8(a13),
-                                  vget_high_u8(a02), vget_high_u8(a13), tw_a);
-        ARM64_PIN_VEC4(H0, H1, H2, H3);
-    }
-
-    uint8x16_t L0 = H0, L1 = H1, L2 = H2, L3 = H3;
-    ARM64_PIN_VEC4(L0, L1, L2, L3);
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const uint32_t c1 = static_cast<uint32_t>(coeffs[i] >> 32u);
-        if (c1 == 0u) continue;
-        const uint8x16_t tw_b = arm64_make_tw32_vec_rt(gf32_mul_gamma_rt(c1));
-        const uint8_t* const sp = srcs[i];
-        const uint8x16_t b02 = vld1q_u8(sp + 32u);
-        const uint8x16_t b13 = vld1q_u8(sp + 48u);
-        arm64_gf32_mac8_pmull_vec(L0, L1, L2, L3,
-                                  vget_low_u8(b02), vget_low_u8(b13),
-                                  vget_high_u8(b02), vget_high_u8(b13), tw_b);
-        ARM64_PIN_VEC4(L0, L1, L2, L3);
-    }
-
-    uint8x16_t lo0, lo1;
-    {
-        const uint8x16_t red_lo = vld1q_u8(kNibble.entry[0x1Du].lo);
-        const uint8x16_t red_hi = vld1q_u8(kNibble.entry[0x1Du].hi);
-        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-        lo0 = arm64_reduce_pmull_p8(L0, L2, red_lo, red_hi, mask_0f);
-        lo1 = arm64_reduce_pmull_p8(L1, L3, red_lo, red_hi, mask_0f);
-    }
-
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const uint64_t c = coeffs[i];
-        const uint32_t cs = static_cast<uint32_t>(c) ^ static_cast<uint32_t>(c >> 32u);
-        if (cs == 0u) continue;
-        const uint8x16_t tw_s = arm64_make_tw32_vec_rt(cs);
-        const uint8_t* const sp = srcs[i];
-        const uint8x16_t u02 = veorq_u8(vld1q_u8(sp + 0u), vld1q_u8(sp + 32u));
-        const uint8x16_t u13 = veorq_u8(vld1q_u8(sp + 16u), vld1q_u8(sp + 48u));
-        arm64_gf32_mac8_pmull_vec(H0, H1, H2, H3,
-                                  vget_low_u8(u02), vget_low_u8(u13),
-                                  vget_high_u8(u02), vget_high_u8(u13), tw_s);
-        ARM64_PIN_VEC4(H0, H1, H2, H3);
-    }
-
-    const uint8x16_t red_lo = vld1q_u8(kNibble.entry[0x1Du].lo);
-    const uint8x16_t red_hi = vld1q_u8(kNibble.entry[0x1Du].hi);
-    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
-    uint8x16_t hi0 = arm64_reduce_pmull_p8(H0, H2, red_lo, red_hi, mask_0f);
-    uint8x16_t hi1 = arm64_reduce_pmull_p8(H1, H3, red_lo, red_hi, mask_0f);
-    if (accumulate) {
-        lo0 = veorq_u8(lo0, vld1q_u8(dst + 0u));
-        lo1 = veorq_u8(lo1, vld1q_u8(dst + 16u));
-        hi0 = veorq_u8(hi0, vld1q_u8(dst + 32u));
-        hi1 = veorq_u8(hi1, vld1q_u8(dst + 48u));
-    }
-    vst1q_u8(dst + 0u, lo0);
-    vst1q_u8(dst + 16u, lo1);
-    vst1q_u8(dst + 32u, hi0);
-    vst1q_u8(dst + 48u, hi1);
-}
-
-static CHEETAH_NOINLINE void arm64_tiny_dot_gf64_64b_indexed(uint8_t* dst,
-                                                             const uint8_t* const* srcs,
-                                                             const uint8_t* z_idx,
-                                                             uint32_t cnt,
-                                                             bool accumulate) noexcept {
-    if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
-        return;
-    }
-    uint8x16_t L0 = vdupq_n_u8(0u), L1 = vdupq_n_u8(0u), L2 = vdupq_n_u8(0u), L3 = vdupq_n_u8(0u);
-    uint8x16_t H0 = vdupq_n_u8(0u), H1 = vdupq_n_u8(0u), H2 = vdupq_n_u8(0u), H3 = vdupq_n_u8(0u);
-    for (uint32_t i = 0u; i < cnt; ++i) {
-        const Arm64Tw64Pad& e = kArm64TinyTw.tw64[z_idx[i] & 127u];
-        arm64_gf64_mac_pkt_pmull_vec(L0, L1, L2, L3, H0, H1, H2, H3, srcs[i], e.a.k, e.b.k, e.s.k);
-    }
-    arm64_finish_gf64_64b_pmull(dst, L0, L1, L2, L3, H0, H1, H2, H3, accumulate);
-}
 
 // Multi-source GF(2^32) planar dot-product (`dst =[^] sum_{i=0}^{cnt-1} coeffs[i] * srcs[i]`).
 // Uses PMULL.P8 deferred reduction across batches of active sources so `dst` is read/written
@@ -641,7 +425,7 @@ struct alignas(16) Arm64Dot32Term {
     const uint8_t* sp;
 };
 
-static CHEETAH_NOINLINE void arm64_stream_dot_gf32_pmull_batch(
+static SERVAL_NOINLINE void arm64_stream_dot_gf32_pmull_batch(
     uint8_t* dst,
     const uint8_t* const* unit_srcs,
     uint32_t n_unit,

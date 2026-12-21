@@ -352,13 +352,30 @@ theorem rateless_constant_read_mds_tight_witness :
     ∃ (enc : (Fin 2 → ZMod 2) →ₗ[ZMod 2] (Fin 2 → ZMod 2))
       (supp : Fin 4 → Finset (Fin 2))
       (readMap : Fin 4 → ((Fin 2 → ZMod 2) →ₗ[ZMod 2] ZMod 2)),
+      enc ≠ LinearMap.id ∧
       (∀ r, (supp r).card ≤ 1) ∧
       (∀ r (u : Fin 2 → ZMod 2), (∀ m ∈ supp r, u m = 0) → readMap r u = 0) ∧
       (∀ I : Finset (Fin 4), I.card = 2 + 1 →
         Function.Injective (fun (x : Fin 2 → ZMod 2) (r : I) => readMap r.1 (enc x))) ∧
       4 * Nat.choose (2 - 1) 1 = (2 + 1 - 1) * Nat.choose 2 1 := by
   let idx : Fin 4 → Fin 2 := fun r => ⟨r.1 / 2, by omega⟩
-  refine ⟨LinearMap.id, fun r => {idx r}, fun r => LinearMap.proj (idx r), ?_, ?_, ?_, ?_⟩
+  let enc : (Fin 2 → ZMod 2) →ₗ[ZMod 2] (Fin 2 → ZMod 2) :=
+    { toFun := fun x i => if i = 0 then x 0 + x 1 else x 1
+      map_add' := by
+        intro x y; funext i; fin_cases i
+        · dsimp; ring
+        · rfl
+      map_smul' := by
+        intro c x; funext i; fin_cases i
+        · dsimp; ring
+        · rfl }
+  have henc_ne : enc ≠ LinearMap.id := by
+    intro heq
+    have hv : enc (![0, 1] : Fin 2 → ZMod 2) 0 = LinearMap.id (![0, 1] : Fin 2 → ZMod 2) 0 :=
+      congrFun (LinearMap.congr_fun heq ![0, 1]) 0
+    dsimp [enc] at hv
+    exact one_ne_zero hv
+  refine ⟨enc, fun r => {idx r}, fun r => LinearMap.proj (idx r), henc_ne, ?_, ?_, ?_, ?_⟩
   · intro r
     simp
   · intro r u hu
@@ -382,14 +399,20 @@ theorem rateless_constant_read_mds_tight_witness :
       have hle := Finset.card_le_card hsub
       have h01 : ({0, 1} : Finset (Fin 4)).card ≤ 2 := Finset.card_insert_le _ _
       omega
+    have he1 : x 1 = y 1 := by
+      rcases h1 with hr | hr
+      · simpa [idx, enc] using congrFun hxy ⟨2, hr⟩
+      · simpa [idx, enc] using congrFun hxy ⟨3, hr⟩
+    have he01 : x 0 + x 1 = y 0 + y 1 := by
+      rcases h0 with hr | hr
+      · simpa [idx, enc] using congrFun hxy ⟨0, hr⟩
+      · simpa [idx, enc] using congrFun hxy ⟨1, hr⟩
+    rw [he1] at he01
+    have he0 : x 0 = y 0 := add_right_cancel he01
     funext i
     fin_cases i
-    · rcases h0 with hr | hr
-      · simpa [idx] using congrFun hxy ⟨0, hr⟩
-      · simpa [idx] using congrFun hxy ⟨1, hr⟩
-    · rcases h1 with hr | hr
-      · simpa [idx] using congrFun hxy ⟨2, hr⟩
-      · simpa [idx] using congrFun hxy ⟨3, hr⟩
+    · exact he0
+    · exact he1
   · decide
 
 end ServalV2Bounds

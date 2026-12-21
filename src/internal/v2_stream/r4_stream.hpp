@@ -28,7 +28,7 @@
 #include <cstdint>
 
 #include "internal/v2_common/v2_primitives.hpp"
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 
 namespace serval::v2::stream {
 
@@ -42,10 +42,10 @@ struct R4EncStats {
     uint32_t folded_a = 0u;
 };
 
-[[nodiscard]] serval_status_t r4_encoder_workspace_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t r4_encoder_workspace_bytes(const InternalStreamOptions* opts,
                                                          size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t r4_encoder_create(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t r4_encoder_create(const InternalStreamOptions* opts,
                                                 void* workspace,
                                                 size_t workspace_bytes,
                                                 R4Encoder** out_enc) noexcept;
@@ -63,6 +63,15 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept;
                                                      uint8_t* out_wire,
                                                      size_t out_cap,
                                                      size_t* out_written) noexcept;
+
+[[nodiscard]] serval_status_t r4_encoder_emit_cauchy_overflow(
+    R4Encoder* enc,
+    uint32_t cauchy_k,
+    uint8_t* out_body,
+    size_t out_cap) noexcept;
+
+[[nodiscard]] uint64_t r4_encoder_source_count(const R4Encoder* enc) noexcept;
+[[nodiscard]] bool r4_encoder_has_rolling(const R4Encoder* enc) noexcept;
 
 [[nodiscard]] R4EncStats r4_encoder_stats(const R4Encoder* enc) noexcept;
 

@@ -14,13 +14,14 @@ public import Mathlib.LinearAlgebra.Matrix.Determinant.Basic
 public section
 
 /-!
-# Serval v2 Erasure-Coding Bounds and Algebraic Nonsingularity Theorems
+# Serval Streaming Erasure-Coding Bounds and Algebraic Nonsingularity Theorems
 
-This file is the human-auditable statement surface (`Challenge.lean`) for three
-foundational algebraic and combinatorial results governing the `Serval v2`
-fountain and sliding-window erasure-coding architecture:
+This file is the human-auditable statement surface (`Challenge.lean`) for four
+foundational algebraic and combinatorial theorem families spanning the unified
+`Serval` sliding-window streaming erasure-coding architecture and its historical
+`PC6`/`PC5` and `T64` design models:
 
-1. **Constant-Read Low-RAM Rateless MDS Impossibility (`report.md` §15.3):**
+1. **Constant-Read Low-RAM Rateless MDS Impossibility:**
    For both linear encoders with linear repair functionals over an arbitrary field
    `F` and arbitrary (possibly nonlinear) encoders and repair maps over a finite
    alphabet `α` with `1 < Fintype.card α`, any non-adaptive packet-cell erasure
@@ -31,33 +32,36 @@ fountain and sliding-window erasure-coding architecture:
    ceiling `R ≤ ((K + t - 1) * M.choose d) / (K - 1).choose d` for linear codes
    whenever `d ≤ K - 1`), ruling out rateless exact-MDS (`t = 0`) linear codes
    under constant read degree (with exact integer upper bounds `R ≤ 2003`, `6556`,
-   `26626`, `123871` on the four `PC6`/`PC5` stored-cell anchor regimes).
-2. **Degree-`D` Matrix-Pencil Non-Vanishing & `PC6`/`PC5` Repair-Pencil Recovery (`A + θ B`) (`report.md` §8.2–8.3):**
+   `26626`, `123871` on the four historical `PC6`/`PC5` stored-cell anchor regimes).
+2. **Degree-`D` Matrix-Pencil Non-Vanishing & Historical `PC6`/`PC5` Repair-Pencil Models (`A + θ B`):**
    Evaluating an `m × m` matrix pencil `A + X B` over a field `F` at an algebraic
    element `θ ∈ L` of minimal-polynomial degree `D > m` preserves determinant
    non-vanishing (`det(A + θ B) = 0 ↔ det(A + X B) = 0`), preserves maximal-minor
    full column rank on rectangular `r × f` pencils (`f < D`), makes every
    Krylov-reduced system `θ I_f + T` unconditionally nonsingular, and yields the
-   binary `48 × 48` degree-64 (`GF(2) → GF(2^64)`) `PC6`/`PC5` pencil criterion.
-   Lifting any Stage-1 binary sparse-nullspace basis `G_free ∈ GF(2)^{n × f}`
-   (`f ≤ 48`) to `L^n` proves exact equivalence between triviality of the joint
+   binary `48 × 48` degree-64 (`GF(2) → GF(2^64)`) historical `PC6`/`PC5` pencil
+   criterion (historical block-pencil design models, absent from the active
+   unified streaming C++ runtime). Lifting any genuine Stage-1 binary
+   sparse-nullspace basis `G_free ∈ GF(2)^{n × f}` (`IsPcBinaryNullspaceBasis`,
+   `f ≤ 48`) to `L^n` proves exact equivalence between triviality of the joint
    homogeneous `(H_pre, pkt, A + θ B)` kernel over `L` and full `GF(2)[X]` column
    rank of the `48 × f` repair pencil `(A G_free) + X (B G_free)` (implying
    conditional pairwise block and source uniqueness `D₁ = D₂ ∧ src₁ = src₂`),
-   proves that every sufficient `GF(2)` block-upper-triangular recursive
-   singular-`B'` + Krylov-core reduction certificate (`num_rec ≤ f`) implies that
+   proves under `IsPcBinaryNullspaceBasis` that every sufficient `GF(2)`
+   block-upper-triangular recursive singular-`B'` + Krylov-core reduction
+   certificate (`IsPcSingularBKrylovSchedule`, `num_rec ≤ f`) implies that
    rank condition and conditional pairwise recovery, and constructs explicit
    deterministic 3-bucket 2D Latin-67 (`PC6`, `K = 1024`), 2D Latin-87 (`PC5`,
-   `K = 4096`), and 3D Triple-80 (`PC5`, `K = 16384`) codes (with pairwise distinct
-   `K + 48` systematic and repair packet rows) proving total unique systematic
-   encoding (`∀ src, ∃! D`) and—for each prescribed `+0`-overhead
-   prefix-replacement schedule (`0 ≤ r ≤ 48`, erasing systematic packet IDs
-   `0 .. r - 1` and receiving repair packet IDs `K .. K + r - 1`)—nonzero repair
-   pencil determinant `det((A G_free) + X (B G_free)) ≠ 0` in `GF(2)[X]` (with
-   both `A G_free` and `B G_free` individually singular at `r = 48`) and unique
-   `+0`-overhead recovery.
+   `K = 4096`), and 3D Triple-80 (`PC5`, `K = 16384`) historical design models
+   (with pairwise distinct `K + 48` systematic and repair packet rows) proving
+   total unique systematic encoding (`∀ src, ∃! D`) and—for each prescribed
+   `+0`-overhead prefix-replacement schedule (`0 ≤ r ≤ 48`, erasing systematic
+   packet IDs `0 .. r - 1` and receiving repair packet IDs `K .. K + r - 1`)—nonzero
+   repair pencil determinant `det((A G_free) + X (B G_free)) ≠ 0` in `GF(2)[X]`
+   (with both `A G_free` and `B G_free` individually singular at `r = 48`) and
+   unique `+0`-overhead recovery.
 3. **Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity
-   (`T32` / `T64`, `report.md` §7.1):**
+   (Shipped `T32` & Historical `T64`):**
    Clearing visible denominators in a masked shifted-Cauchy matrix
    `G_{i,j} = (T + x_i + y_j)⁻¹` (`M_{i,j} = true`) over an extension `L/K` with
    `[K(T) : K] = D ≥ 2` yields an explicit numerator polynomial `P_M ∈ K[X]` such
@@ -67,8 +71,17 @@ fountain and sliding-window erasure-coding architecture:
    to characteristic 2 with separately injective row and column label families
    `x` and `y` inside an additive subgroup `W < K` avoiding `(minpoly K T).coeff (D - 1)`
    proves nonsingularity across all `30` causal sliding-window staircase masks
-   of `T32` (`e ∈ {1, 2, 3}`, `D = 4`, under separately injective `x, y`) and all
-   `3` critical degree-8 four-hole masks of `T64` (`e = 4`, `D = 8`).
+   of shipped streaming mode `T32` (`e ∈ {1, 2, 3}`, `D = 4`, under separately
+   injective `x, y`) and all `3` critical degree-8 four-hole masks of the
+   historical `T64` (`e = 4`, `D = 8`) design model.
+4. **Hybrid Rolling + Sticky-Tail Cauchy Overflow Singularity & Conditional Window Recovery:**
+   Proves the characteristic-2 Möbius pole condition `(a + b) x = a y₀ + b y₁`
+   and explicit `0x11D / 0x20 / 0x2000` `GF(2^32)` two-erasure mixed rolling+Cauchy
+   singularity counterexample despite top-bit separation, the degree-`≤ e - 1`
+   cleared nullvector annihilation bound, sticky-latch transition invariants with
+   nonzero square top-bit Cauchy determinants, and conditional full-window
+   uniqueness (`u₁ = u₂` from agreement on surviving source symbols outside `E`
+   and matching full-support sticky-tail Cauchy repair observations).
 -/
 
 open scoped BigOperators Matrix Polynomial
@@ -190,6 +203,7 @@ theorem rateless_constant_read_mds_tight_witness :
     ∃ (enc : (Fin 2 → ZMod 2) →ₗ[ZMod 2] (Fin 2 → ZMod 2))
       (supp : Fin 4 → Finset (Fin 2))
       (readMap : Fin 4 → ((Fin 2 → ZMod 2) →ₗ[ZMod 2] ZMod 2)),
+      enc ≠ LinearMap.id ∧
       (∀ r, (supp r).card ≤ 1) ∧
       (∀ r (u : Fin 2 → ZMod 2), (∀ m ∈ supp r, u m = 0) → readMap r u = 0) ∧
       (∀ I : Finset (Fin 4), I.card = 2 + 1 →
@@ -338,8 +352,8 @@ over `GF(2)`, and are `GF(2)`-linearly independent. -/
   (∀ u : Fin f → ZMod 2, G_free.mulVec u = 0 → u = 0)
 
 /-- Sufficient `GF(2)` block-upper-triangular recursive singular-`B'` + Krylov-core
-reduction certificate (matching the output shape of `compile_pencil_schedule` in
-`Serval v2`): `L_sel ∈ GF(2)^{f × h}` and invertible `R_col ∈ GL_f(GF(2))` reduce
+reduction certificate (matching the output shape of the historical `PC6`/`PC5`
+`compile_pencil_schedule` block-pencil design model): `L_sel ∈ GF(2)^{f × h}` and invertible `R_col ∈ GL_f(GF(2))` reduce
 `(A', B')` to `(A_red, B_red) = (L_sel A' R_col, L_sel B' R_col)` with
 `num_rec ≤ f` degree-0 `A`-pivots in the active `B`-kernel above an invertible
 `(f - num_rec) × (f - num_rec)` `B_core` block (allowing arbitrary
@@ -425,16 +439,17 @@ theorem pc_two_stage_unique_recovery_iff
   sorry
 
 /-- **Recursive Singular-`B'` + Krylov-Core Schedule Rank & Recovery Guarantee:**
-If `L_sel ∈ GF(2)^{f × 48}` and `R_col ∈ GL_f(GF(2))` form a sufficient `GF(2)`
+Given a genuine Stage-1 `GF(2)` sparse-nullspace basis `G_free ∈ GF(2)^{(K + s + 48) × f}`
+(`hbasis : IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free`, `f ≤ 48`), if
+`L_sel ∈ GF(2)^{f × 48}` and `R_col ∈ GL_f(GF(2))` form a sufficient `GF(2)`
 block-upper-triangular reduction certificate
-`IsPcSingularBKrylovSchedule (A * G_free) (B * G_free) num_rec L_sel R_col`
-(`f ≤ 48`, with `num_rec ≤ f` singular-`B'` degree-0 `A`-pivots above an
-invertible `(f - num_rec) × (f - num_rec)` `B_core` block, matching the output
-shape of `compile_pencil_schedule`), then the `48 × f` binary repair pencil
-`(A G_free) + X (B G_free)` has full `GF(2)[X]` column rank and any valid
-intermediate codewords and `K`-symbol source blocks agreeing on the `M_rx`
-received packets satisfy `D₁ = D₂ ∧ src₁ = src₂` over any extension field
-`L/GF(2)` containing a root `θ` of an irreducible degree-64 polynomial `p ∈ GF(2)[X]`. -/
+`hsched : IsPcSingularBKrylovSchedule (A * G_free) (B * G_free) num_rec L_sel R_col`
+(with `num_rec ≤ f` singular-`B'` degree-0 `A`-pivots above an invertible
+`(f - num_rec) × (f - num_rec)` `B_core` block, matching the historical `PC6`/`PC5`
+block-pencil schedule shape), then `(A G_free) + X (B G_free)` has a nonzero `f × f`
+minor in `GF(2)[X]` and any valid intermediate codewords and `K`-symbol source blocks
+agreeing on the `M_rx` received packets satisfy `D₁ = D₂ ∧ src₁ = src₂` over any
+extension field `L/GF(2)` containing a root `θ` of an irreducible degree-64 `p ∈ GF(2)[X]`. -/
 theorem pc_singular_b_krylov_schedule_rank_and_recovery
     {L : Type*} [Field L] [Algebra (ZMod 2) L]
     {K s M_rx f : ℕ} (hf : f ≤ 48)
@@ -641,7 +656,7 @@ theorem pc5_k16384_triple80_repair_pencil_rank_and_recovery :
 
 /-- Formal cleared-determinant polynomial `P_M(X) ∈ K[X]` obtained by clearing all
 visible denominators `∏_{(i,j) ∈ E} (X + x_i + y_j)` in the Leibniz expansion of
-`shiftedCauchyMatrix M T x y` (`report.md` §7.1 Eq. 907–910). -/
+`shiftedCauchyMatrix M T x y`. -/
 @[expose] noncomputable def shiftedCauchyClearedPoly
     {K : Type*} [CommRing K]
     {e : ℕ} (M : Fin e → Fin e → Bool) (x y : Fin e → K) : K[X] :=
@@ -708,7 +723,7 @@ theorem masked_shifted_cauchy_det_ne_zero_of_trace_mismatch
 In characteristic 2, for the unique degree-4 tridiagonal 3-hole causal staircase
 `L_idx = ![0, 0, 1]`, `R_idx = ![1, 2, 2]`, the cleared determinant polynomial
 `P_M(X)` is monic of degree `4` with cubic trace coefficient `x 0 + x 2 + y 0 + y 2`
-(`report.md` §7.1 Eq. 919). -/
+-/
 theorem t32_band_three_hole_cleared_poly
     {K : Type*} [Field K] [CharP K 2]
     (x y : Fin 3 → K) :
@@ -724,7 +739,7 @@ label families `x` and `y` lie in an additive subgroup `W < K` (such as the 7-bi
 `0x80`), then *every* causal sliding-window staircase mask across `1 ≤ e ≤ 3` (`30`
 total masks: `1` for `e = 1`, `4` for `e = 2`, `25` for `e = 3`; note reducible
 masks also factor across independent diagonal blocks) yields a nonsingular repair
-matrix over `L` (`report.md` §7.1). -/
+matrix over `L`. -/
 theorem t32_causal_staircase_nonsingular
     {K L : Type*} [Field K] [CharP K 2] [Field L] [Algebra K L]
     (T : L) (hdeg : (minpoly K T).natDegree = 4)
@@ -737,7 +752,7 @@ theorem t32_causal_staircase_nonsingular
   sorry
 
 /-- **Exact Symbolic Polynomial Characterization of the Three `T64` Critical
-Degree-8 Four-Hole Masks (`report.md` §7.1 lines 924–930):**
+Degree-8 Four-Hole Masks:**
 In characteristic 2, for separately injective row and column label families
 `x, y : Fin 4 → K`, the three critical degree-8 four-hole causal staircase masks
 have degree-8 cleared determinant polynomials whose leading (`X^8`) and
@@ -767,7 +782,7 @@ theorem t64_four_hole_critical_deg8_cleared_polys
 In characteristic 2, if `[K(T) : K] = 8`, separately injective row and column
 label families `x, y : Fin 4 → K` lie in an additive subgroup `W < K`, and
 `(minpoly K T).coeff 7 ∉ W`, then all three critical degree-8 four-hole causal
-staircase masks (`report.md` §7.1 lines 924–930) yield nonsingular `4 × 4`
+staircase masks yield nonsingular `4 × 4`
 masked shifted-Cauchy matrices over `L`. -/
 theorem t64_four_hole_critical_deg8_nonsingular
     {K L : Type*} [Field K] [CharP K 2] [Field L] [Algebra K L]
@@ -803,6 +818,156 @@ theorem nonvacuous_t32_and_t64_trace_mismatch :
       (minpoly K T₆₄).coeff 7 ∉ W ∧
       Function.Injective x ∧ Function.Injective y ∧
       (∀ i, x i ∈ W) ∧ (∀ j, y j ∈ W) := by
+  sorry
+
+/-! ## 4. Hybrid Rolling + Sticky-Tail Cauchy Overflow Singularity & Conditional Window Recovery -/
+
+/-- Shift-and-reduce step in `GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x^2 + 1)` (`0x11D`). -/
+@[expose] def servalGf8Step0x11D (p a b : UInt32) : UInt32 × UInt32 × UInt32 :=
+  (if (b &&& 1) == 1 then p ^^^ a else p,
+   ((a <<< 1) &&& 0xFF) ^^^ (if (a &&& 0x80) != 0 then 0x1D else 0), b >>> 1)
+
+/-- Multiplication in `GF(2^8)` modulo `0x11D`. -/
+@[expose] def servalGf8Mul0x11D (a b : UInt32) : UInt32 :=
+  let s1 := servalGf8Step0x11D 0 (a &&& 0xFF) (b &&& 0xFF)
+  let s2 := servalGf8Step0x11D s1.1 s1.2.1 s1.2.2; let s3 := servalGf8Step0x11D s2.1 s2.2.1 s2.2.2
+  let s4 := servalGf8Step0x11D s3.1 s3.2.1 s3.2.2; let s5 := servalGf8Step0x11D s4.1 s4.2.1 s4.2.2
+  let s6 := servalGf8Step0x11D s5.1 s5.2.1 s5.2.2; let s7 := servalGf8Step0x11D s6.1 s6.2.1 s6.2.2
+  (servalGf8Step0x11D s7.1 s7.2.1 s7.2.2).1
+
+/-- Multiplication in `GF(2^16) = GF(2^8)[u] / (u^2 + u + 0x20)`. -/
+@[expose] def servalGf16Mul0x20 (a b : UInt32) : UInt32 :=
+  let a0 := a &&& 0xFF; let a1 := (a >>> 8) &&& 0xFF; let b0 := b &&& 0xFF; let b1 := (b >>> 8) &&& 0xFF
+  let p0 := servalGf8Mul0x11D a0 b0; let p1 := servalGf8Mul0x11D 0x20 (servalGf8Mul0x11D a1 b1)
+  (p0 ^^^ p1) ||| ((p0 ^^^ servalGf8Mul0x11D (a0 ^^^ a1) (b0 ^^^ b1)) <<< 8)
+
+/-- Multiplication in Serval's canonical `GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000)` tower. -/
+@[expose] def servalTower32Mul (a b : UInt32) : UInt32 :=
+  let a0 := a &&& 0xFFFF; let a1 := (a >>> 16) &&& 0xFFFF; let b0 := b &&& 0xFFFF; let b1 := (b >>> 16) &&& 0xFFFF
+  let p0 := servalGf16Mul0x20 a0 b0; let p1 := servalGf16Mul0x20 0x2000 (servalGf16Mul0x20 a1 b1)
+  (p0 ^^^ p1) ||| ((p0 ^^^ servalGf16Mul0x20 (a0 ^^^ a1) (b0 ^^^ b1)) <<< 16)
+
+/-- `2 × 2` mixed recovery matrix `[a, b; (x + y₀)⁻¹, (x + y₁)⁻¹]` on two erased source packets. -/
+@[expose] noncomputable def hybridMixed2x2 {L : Type*} [Field L] (a b x y₀ y₁ : L) : Matrix (Fin 2) (Fin 2) L :=
+  Matrix.of ![![a, b], ![(x + y₀)⁻¹, (x + y₁)⁻¹]]
+
+/-- Cleared Cauchy-orthogonality polynomial `P_z(X) = ∑_j z_j ∏_{k ≠ j} (X + y_k) ∈ L[X]`. -/
+@[expose] noncomputable def cauchyNullClearedPoly {L : Type*} [CommRing L] {e : ℕ} (z y : Fin e → L) : L[X] :=
+  ∑ j : Fin e, Polynomial.C (z j) * ∏ k ∈ Finset.univ.erase j, (Polynomial.X + Polynomial.C (y k))
+
+/-- Top-bit-separated `m × w` Cauchy overflow matrix `C_{i,j} = ((τ + rowOff i) + srcCoord j)⁻¹`. -/
+@[expose] noncomputable def topBitCauchyMatrix {L : Type*} [Field L] {m w : ℕ}
+    (τ : L) (rowOff : Fin m → L) (srcCoord : Fin w → L) : Matrix (Fin m) (Fin w) L :=
+  Matrix.of fun i j => ((τ + rowOff i) + srcCoord j)⁻¹
+
+/-- Encoder scheduling state for Serval's hybrid rolling + sticky-tail Cauchy overflow emitter. -/
+structure HybridStickyState where
+  rolling_next : ℕ
+  endpoint_rolling_emits : ℕ
+  cauchy_next : ℕ
+  tail_mode : Bool
+
+/-- Source-insertion state transition resetting per-endpoint counters and sticky `tail_mode`. -/
+@[expose] def hybridAddSourceStep (st : HybridStickyState) : HybridStickyState :=
+  { st with endpoint_rolling_emits := 0, cauchy_next := 0, tail_mode := false }
+
+/-- Single repair-emission step: freezes `rolling_next` and emits Cauchy overflow once the
+per-endpoint rolling allowance is reached or sticky `tail_mode` / `req_tail` is active. -/
+@[expose] def hybridEmitStep (rolling_budget : ℕ) (req_tail : Bool) (st : HybridStickyState) :
+    HybridStickyState × (ℕ ⊕ ℕ) :=
+  if !st.tail_mode && !req_tail && decide (st.endpoint_rolling_emits < rolling_budget) then
+    ({ st with rolling_next := st.rolling_next + 1, endpoint_rolling_emits := st.endpoint_rolling_emits + 1 },
+     Sum.inl st.rolling_next)
+  else
+    ({ st with cauchy_next := st.cauchy_next + 1, tail_mode := st.tail_mode || req_tail }, Sum.inr st.cauchy_next)
+
+/-- Execute a burst of `m` sticky-tail repair emissions (`req_tail = true`) at a fixed endpoint. -/
+@[expose] def hybridStickyTailBurst (rolling_budget : ℕ) : HybridStickyState → ℕ → HybridStickyState
+  | st, 0 => st
+  | st, m + 1 => hybridStickyTailBurst rolling_budget (hybridEmitStep rolling_budget true st).1 m
+
+/-- **Naive Mixed Rolling+Cauchy 2-Erasure Singularity & `GF(2^32)` Counterexample:**
+Under `x + y₀ ≠ 0` and `x + y₁ ≠ 0`, proves `det = 0 ↔ (a + b) x = a y₀ + b y₁`; for distinct
+`y₀ ≠ y₁` and `r` in `H` (`τ ∉ H`), constructs nonzero distinct rolling weights `a, b` with
+`d₁ ≠ d₂` yielding identical syndromes; and kernel-verifies the `0x11D / 0x20 / 0x2000` `GF(2^32)`
+witness (`s₀ = 4121`, `s₁ = 12791`, `x₆₀ = 0x8000003c`, `a = 0xc7d49780`, `b = 0x8ecb4d74`). -/
+theorem naive_mixed_rolling_cauchy_two_erasure_singularity {L : Type*} [Field L] [CharP L 2]
+    (H : AddSubgroup L) (τ : L) (hτ : τ ∉ H)
+    (y₀ y₁ r : L) (hy₀ : y₀ ∈ H) (hy₁ : y₁ ∈ H) (hr : r ∈ H) (hy_ne : y₀ ≠ y₁) :
+    (∀ a b x : L, x + y₀ ≠ 0 → x + y₁ ≠ 0 →
+      ((hybridMixed2x2 a b x y₀ y₁).det = 0 ↔ a * (x + y₀) = b * (x + y₁)) ∧
+      (a * (x + y₀) = b * (x + y₁) ↔ (a + b) * x = a * y₀ + b * y₁)) ∧
+    (∃ a b : L, let x := τ + r
+      a ≠ 0 ∧ b ≠ 0 ∧ a ≠ b ∧ x + y₀ ≠ 0 ∧ x + y₁ ≠ 0 ∧ (hybridMixed2x2 a b x y₀ y₁).det = 0 ∧
+      ∃ d₁ d₂ : Fin 2 → L, d₁ ≠ d₂ ∧ hybridMixed2x2 a b x y₀ y₁ *ᵥ d₁ = hybridMixed2x2 a b x y₀ y₁ *ᵥ d₂) ∧
+    ((0x8000003c : UInt32) >>> 31 = 1 ∧ (4121 : UInt32) >>> 31 = 0 ∧ (12791 : UInt32) >>> 31 = 0 ∧
+      servalTower32Mul (0x8000003c ^^^ 4121) 0xc398e5b6 = 1 ∧
+      servalTower32Mul (0x8000003c ^^^ 12791) 0x9af17028 = 1 ∧
+      servalTower32Mul 0xc7d49780 (0x8000003c ^^^ 4121) = 0x2e9124da ∧
+      servalTower32Mul 0x8ecb4d74 (0x8000003c ^^^ 12791) = 0x2e9124da ∧
+      (servalTower32Mul 0xc7d49780 0x9af17028 ^^^ servalTower32Mul 0x8ecb4d74 0xc398e5b6) = 0) := by
+  sorry
+
+/-- **Cleared-Denominator Degree Ceiling on Mixed Rolling+Cauchy Collisions:**
+For any nonzero right-nullvector `z : Fin e → L` and injective missing-source coordinates `y`,
+`P_z = cauchyNullClearedPoly z y` is nonzero of degree `≤ e - 1`, so at most `e - 1` Cauchy row
+labels `x ∉ range y` can annihilate `z` (bounding rank-advancement failures as a corollary). -/
+theorem mixed_rolling_nullvector_cauchy_bad_label_bound {L : Type*} [Field L] [CharP L 2]
+    {e : ℕ} (z y : Fin e → L) (hz : z ≠ 0) (hy : Function.Injective y) :
+    let P := cauchyNullClearedPoly z y
+    P ≠ 0 ∧ P.natDegree ≤ e - 1 ∧
+    (∀ x : L, (∀ j : Fin e, x + y j ≠ 0) → ((∑ j : Fin e, z j * (x + y j)⁻¹ = 0) ↔ P.eval x = 0)) ∧
+    (∀ B : Finset L, (∀ x ∈ B, (∀ j : Fin e, x + y j ≠ 0) ∧ ∑ j : Fin e, z j * (x + y j)⁻¹ = 0) →
+      B.card ≤ e - 1) := by
+  sorry
+
+/-- **Sticky-Tail Frozen-Cursor Cauchy Overflow Transition & Conditional Window Uniqueness:**
+Proves the requested-tail burst transition invariants on `HybridStickyState`, nonzero square
+top-bit Cauchy determinants (`τ ∉ H`, injective coordinates in `H`), and full-window injectivity
+(`u₁ = u₂`) from agreement on surviving symbols outside `E` (`|E| ≤ m`) and matching Cauchy rows. -/
+theorem sticky_tail_frozen_cursor_cauchy_mds_recovery {L : Type*} [Field L] [CharP L 2]
+    (H : AddSubgroup L) (τ : L) (hτ : τ ∉ H) :
+    (∀ (rolling_budget m : ℕ) (st : HybridStickyState),
+      let st' := hybridStickyTailBurst rolling_budget st m
+      st'.rolling_next = st.rolling_next ∧ st'.cauchy_next = st.cauchy_next + m ∧
+      (1 ≤ m → st'.tail_mode = true ∧
+        (hybridEmitStep rolling_budget false st').1.rolling_next = st.rolling_next ∧
+        (hybridEmitStep rolling_budget false st').2 = Sum.inr (st.cauchy_next + m) ∧
+        (hybridAddSourceStep st').tail_mode = false)) ∧
+    (∀ {e : ℕ} (rowOffE srcCoordE : Fin e → L),
+      Function.Injective rowOffE → Function.Injective srcCoordE →
+      (∀ i, rowOffE i ∈ H) → (∀ j, srcCoordE j ∈ H) →
+      (∀ i j, (τ + rowOffE i) + srcCoordE j ≠ 0) ∧ (topBitCauchyMatrix τ rowOffE srcCoordE).det ≠ 0) ∧
+    (∀ {m w : ℕ} (rowOff : Fin m → L) (srcCoord : Fin w → L),
+      Function.Injective rowOff → Function.Injective srcCoord →
+      (∀ i, rowOff i ∈ H) → (∀ j, srcCoord j ∈ H) →
+      ∀ (E : Finset (Fin w)), E.card ≤ m → ∀ (u₁ u₂ : Fin w → L), (∀ j ∉ E, u₁ j = u₂ j) →
+        topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₁ = topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₂ →
+        u₁ = u₂) := by
+  sorry
+
+/-- **Constructive `GF(2^32)` Non-Vacuity Witness (`|L| = 2^32`, `|H| = 2^31`, `W = 16384`):**
+Simultaneously instantiates the 2-erasure mixed rolling+Cauchy singularity (`s₀ = 4121`,
+`s₁ = 12791`), nonzero `16 × 16` sticky-tail Cauchy determinants, and conditional 16-erasure
+window uniqueness (given agreement outside `E` and matching Cauchy repair rows) over `GF(2^32)`. -/
+theorem nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail :
+    ∃ (L : Type) (_ : Field L) (_ : CharP L 2) (_ : Fintype L)
+      (H : AddSubgroup L) (_ : Fintype H) (τ : L)
+      (rowOff : Fin 16 → L) (srcCoord : Fin 16384 → L),
+      Fintype.card L = 2 ^ 32 ∧ Fintype.card H = 2 ^ 31 ∧ τ ∉ H ∧
+      Function.Injective rowOff ∧ Function.Injective srcCoord ∧
+      (∀ i, rowOff i ∈ H) ∧ (∀ j, srcCoord j ∈ H) ∧
+      (∃ a b : L,
+        let x := τ + rowOff 0
+        let y₀ := srcCoord 4121
+        let y₁ := srcCoord 12791
+        a ≠ 0 ∧ b ≠ 0 ∧ a ≠ b ∧ (hybridMixed2x2 a b x y₀ y₁).det = 0 ∧
+        ∃ d₁ d₂ : Fin 2 → L, d₁ ≠ d₂ ∧
+          hybridMixed2x2 a b x y₀ y₁ *ᵥ d₁ = hybridMixed2x2 a b x y₀ y₁ *ᵥ d₂) ∧
+      (topBitCauchyMatrix τ rowOff (fun i : Fin 16 => srcCoord ⟨i.1, Nat.lt_trans i.2 (of_decide_eq_true rfl)⟩)).det ≠ 0 ∧
+      (∀ (E : Finset (Fin 16384)), E.card ≤ 16 → ∀ u₁ u₂ : Fin 16384 → L, (∀ j ∉ E, u₁ j = u₂ j) →
+        topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₁ = topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₂ →
+        u₁ = u₂) := by
   sorry
 
 end ServalV2Bounds

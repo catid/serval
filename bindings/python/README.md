@@ -1,24 +1,15 @@
-# Serval Python Bindings (`bindings/python`)
+# Serval Python Bindings
 
-Zero-CMake, zero-runtime-dependency Python bindings (`serval`) for **Serval (`SERVAL_1.0`, 101 C99 exports)** covering v1 causal sliding-window streaming FEC and v2 streaming FEC (`R4`, `R4_D5`, `R6_ORTHO`, `M2-DEC`, `T32`, and `STREAM_UEP` Unequal Error Protection).
+Zero-runtime-dependency Python bindings for the unified Serval streaming erasure codec (`include/serval/serval.h`).
 
-`pyproject.toml` lives strictly inside `bindings/python/`.
+## Allocation & Buffer-Protocol Guarantee
 
-## Build, Test & Run
-
-From the repository root:
+- **Zero native packet-path allocations:** `Encoder` and `Decoder` preallocate one 64-byte-aligned native workspace at construction time and release both the native handle and workspace deterministically on `close()` or context-manager exit (`0` `libserval` heap allocations on `add_source`, `emit_repair`, `add_repair`, or `pop_recovered`).
+- **Zero payload-sized buffer copies:** `bytes`, `bytearray`, and C-contiguous `memoryview` slices (writable and read-only, including embedded NUL bytes) are pinned directly in place via CPython's `PyObject_GetBuffer` / `PyBuffer_Release` C-API using small per-call `Py_buffer` descriptors.
+- **Interpreter object overhead:** While native `libserval` performs zero steady-state allocations, each Python call constructs small `_PyBuffer` context helpers and immutable Python return values (`Frame`, `Packet`, and `Stats` frozen dataclasses; `Outcome` is an `IntEnum`) without copying packet payloads.
 
 ```bash
-cd bindings/python
-python3 setup.py build_ext --inplace
-python3 -B -m pytest -v
+python3 -m pip install -e . --no-build-isolation
+python3 -B -m pytest
 python3 -B demo.py
 ```
-
-Or install into a virtual environment:
-
-```bash
-pip install --no-build-isolation --no-deps ./bindings/python
-```
-
-To build against an out-of-tree Serval checkout, set `SERVAL_SRC_DIR=/path/to/serval`.

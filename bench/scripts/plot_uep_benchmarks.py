@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 2 publication-grade, high-DPI UEP streaming benchmark charts for Serval v2.
+"""Generate 2 publication-grade, high-DPI UEP streaming benchmark charts for Serval.
 
 Reads exclusively from verified CSV artifacts under `simulations/uep_eval/results/`
 (zero hardcoded numbers) and writes crisp 200-DPI PNGs to `docs/charts/`:
@@ -156,11 +156,11 @@ def plot_video_protection(uep_dir, out_dir):
     closed_suites = all_suites[1:]
 
     arms = [
-        ("B3_Serval_v2_R4", "Serval v2 R4 (Equal Prot.)", "#CC3311"),
+        ("B3_Serval_v2_R4", "Serval R4 (Equal Prot.)", "#CC3311"),
         ("B4_EW_RS_Tuned", "Expanding-Window RS", "#E67E00"),
         ("B4_EW_RS_Paced_Tau", "Time-Paced EW-RS", "#8E44AD"),
-        ("E11_R4_Unified_Champion", "Serval v2 UEP (GF(2^32) Cauchy)", "#009988"),
-        ("E11_R4_GF8_M1_Schur_Champion", "Serval v2 UEP (GF(2^8) Schur)", "#004488"),
+        ("E11_R4_Unified_Champion", "Serval UEP (GF(2^32) Cauchy)", "#009988"),
+        ("E11_R4_GF8_M1_Schur_Champion", "Serval UEP (GF(2^8) Schur)", "#004488"),
     ]
     plotted_arm_keys = {a[0] for a in arms}
 
@@ -228,7 +228,7 @@ def plot_video_protection(uep_dir, out_dir):
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 6.1), dpi=200)
     fig.suptitle(
-        "Serval v2 UEP — 1080p60 3-Layer Live Video Protection Under Strict 1.25x Chronological Wire Cap",
+        "Serval Priority UEP — 1080p60 3-Layer Live Video Protection Under Strict 1.25x Chronological Wire Cap",
         fontsize=13.0, fontweight="bold", y=0.97, color="#111111",
     )
 
@@ -367,10 +367,10 @@ def plot_uep_throughput(uep_dir, out_dir):
         ("Scalar", "Scalar"),
     ]
     isa_engines = [
-        ("V2_UEP_GF8_JeffReid_SR4", "UEP GF(2^8) SR4 (Self-Reciprocal)", "#004488"),
-        ("V2_UEP_GF8_M1_Schur", "UEP GF(2^8) Norm-Cauchy (H-First)", "#009988"),
-        ("V2_UEP_GF32_M4", "UEP GF(2^32) 2-Tier EGS Cauchy", "#E67E00"),
-        ("V2_UEP_GF16_M3", "UEP GF(2^16) Cauchy", "#8E44AD"),
+        ("V2_UEP_GF8_M1_Schur", "Priority UEP GF(2^8) Norm-Cauchy (H-First)", "#004488"),
+        ("V2_UEP_GF8_M1_Schur_FullScope", "Priority UEP GF(2^8) Norm-Cauchy (Full-Scope)", "#009988"),
+        ("V2_UEP_GF16_M3", "Priority UEP GF(2^16) Cauchy", "#8E44AD"),
+        ("V2_STREAM_R4_FullSlot1204", "General R4 Streaming (1,204 B Slot)", "#E67E00"),
     ]
 
     isa_map = {}
@@ -391,18 +391,18 @@ def plot_uep_throughput(uep_dir, out_dir):
 
     thread_pts = [1, 2, 4, 8, 16]
     sfu_series = [
-        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "L1_L2_warm",
-         "GF(2^8) SR4 Encode (Warm)", "#004488", "-", "o"),
         ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm",
-         "GF(2^8) Norm-Cauchy Encode (Warm)", "#009988", "-", "s"),
-        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "Cold_SFU_32x",
-         "GF(2^8) SR4 Encode (32 streams/core Cold)", "#117733", "--", "^"),
-        ("V2_UEP_GF32_M4", "Encode", "L1_L2_warm",
-         "GF(2^32) 2-Tier EGS Encode (Warm)", "#E67E00", "-", "D"),
+         "UEP GF(2^8) Norm-Cauchy Encode (Warm)", "#004488", "-", "o"),
+        ("V2_UEP_GF16_M3", "Encode", "L1_L2_warm",
+         "UEP GF(2^16) Cauchy Encode (Warm)", "#8E44AD", "-", "s"),
+        ("V2_UEP_GF8_M1_Schur", "Encode", "Cold_SFU_32x",
+         "UEP GF(2^8) Encode (32 streams/core Cold)", "#117733", "--", "^"),
+        ("V2_STREAM_R4_FullSlot1204", "Encode", "L1_L2_warm",
+         "General R4 Encode (1,204 B Warm)", "#E67E00", "-", "D"),
         ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm",
-         "GF(2^8) Schur Decode->Re-Encode Relay (Warm)", "#8E44AD", "-.", "P"),
-        ("V2_UEP_GF8_JeffReid_SR4", "SFU_Relay", "Cold_SFU_32x",
-         "GF(2^8) SR4 Decode->Re-Encode Relay (Cold)", "#CC3311", ":", "X"),
+         "UEP GF(2^8) Decode->Re-Encode Relay (Warm)", "#009988", "-.", "P"),
+        ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "Cold_SFU_32x",
+         "UEP GF(2^8) Decode->Re-Encode Relay (Cold)", "#CC3311", ":", "X"),
     ]
     for eng, op, reg, _, _, _, _ in sfu_series:
         for t in thread_pts:
@@ -411,7 +411,7 @@ def plot_uep_throughput(uep_dir, out_dir):
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 6.0), dpi=200)
     fig.suptitle(
-        "Serval v2 UEP Streaming Throughput — Multi-ISA 1-Core Portability & 1–16 Core SFU Scaling",
+        "Serval Priority UEP & SFU Streaming Throughput — Multi-ISA 1-Core Portability & 1–16 Core Scaling",
         fontsize=13.0, fontweight="bold", y=0.97, color="#111111",
     )
 
@@ -430,7 +430,7 @@ def plot_uep_throughput(uep_dir, out_dir):
             error_kw=dict(lw=0.8, ecolor="#1F2937"),
             label=label, color=color, edgecolor="#1F2937", linewidth=0.55, zorder=3,
         )
-        if eng == "V2_UEP_GF8_JeffReid_SR4":
+        if eng == "V2_UEP_GF8_M1_Schur":
             for xi, v, c in zip(x1 + offs1[idx], means, cis):
                 ax1.text(
                     xi, v + c + max(0.25, max_y1 * 0.02), f"{v:.1f}", ha="center", va="bottom",
@@ -463,12 +463,12 @@ def plot_uep_throughput(uep_dir, out_dir):
     ylim2 = max(142.0, math.ceil((max_y2 * 1.12) / 20.0) * 20.0)
     # Collision-free vertical placement for 16T endpoint annotations
     end_specs = [
-        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "L1_L2_warm", "#004488"),
-        ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm", "#009988"),
-        ("V2_UEP_GF8_JeffReid_SR4", "Encode", "Cold_SFU_32x", "#117733"),
-        ("V2_UEP_GF32_M4", "Encode", "L1_L2_warm", "#B45309"),
-        ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm", "#6B21A8"),
-        ("V2_UEP_GF8_JeffReid_SR4", "SFU_Relay", "Cold_SFU_32x", "#991B1B"),
+        ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm", "#004488"),
+        ("V2_UEP_GF16_M3", "Encode", "L1_L2_warm", "#6B21A8"),
+        ("V2_UEP_GF8_M1_Schur", "Encode", "Cold_SFU_32x", "#117733"),
+        ("V2_STREAM_R4_FullSlot1204", "Encode", "L1_L2_warm", "#B45309"),
+        ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm", "#007A6E"),
+        ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "Cold_SFU_32x", "#991B1B"),
     ]
     pts_16 = sorted(
         [(sfu_map[(e, o, r, 16)][0], c) for e, o, r, c in end_specs],
@@ -505,7 +505,7 @@ def plot_uep_throughput(uep_dir, out_dir):
     fig.text(
         0.5, 0.015,
         f"Source: simulations/uep_eval/results/{{r4_stage3_multi_isa_sr_ab,r4_stage1_sfu_multistream}}.csv "
-        f"({host_label}, W = 128, packet_bytes = 1201, 24+4 cohorts [3 pkts dropped] / 16+6 SR6, "
+        f"({host_label}, W = 128, packet_bytes = 1200/1204, 24+4 cohorts [3 pkts dropped], "
         f"100% memcmp-verified on Decode & SFU_Relay).",
         ha="center", va="bottom", fontsize=8.1, color="#475569",
     )
@@ -519,7 +519,7 @@ def plot_uep_throughput(uep_dir, out_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate Serval v2 UEP publication benchmark charts.")
+    parser = argparse.ArgumentParser(description="Generate Serval UEP publication benchmark charts.")
     parser.add_argument("--uep-results-dir", default=DEFAULT_UEP_RESULTS_DIR,
                         help="Directory containing verified r4_*.csv files")
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR,

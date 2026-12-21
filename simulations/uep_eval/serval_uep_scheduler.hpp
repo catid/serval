@@ -31,7 +31,7 @@
 
 #pragma once
 
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 #include "serval_uep_channel.hpp"
 
 #include <algorithm>

@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 fn emit_rerun_if_changed_headers(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -19,9 +22,9 @@ fn emit_rerun_if_changed_headers(dir: &Path) {
 }
 
 fn is_serval_root(p: &Path) -> bool {
-    p.join("include/serval/serval_c.h").is_file()
+    p.join("include/serval/serval.h").is_file()
         && p.join("src/serval_c.cpp").is_file()
-        && p.join("src/serval_v2_c.cpp").is_file()
+        && p.join("cmake/native_sources.manifest").is_file()
 }
 
 fn find_serval_root() -> PathBuf {
@@ -31,7 +34,7 @@ fn find_serval_root() -> PathBuf {
             return p;
         }
         panic!(
-            "SERVAL_SRC_DIR={} does not contain include/serval/serval_c.h and src/serval_c.cpp",
+            "SERVAL_SRC_DIR={} does not contain include/serval/serval.h, src/serval_c.cpp, and cmake/native_sources.manifest",
             p.display()
         );
     }
@@ -40,7 +43,6 @@ fn find_serval_root() -> PathBuf {
         env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
     );
 
-    // <repo>/bindings/rust/serval-sys -> <repo> (3 levels up)
     for up in [3usize, 2, 4, 1] {
         let mut candidate = manifest_dir.clone();
         let mut ok = true;
@@ -61,17 +63,36 @@ fn find_serval_root() -> PathBuf {
     );
 }
 
+fn parse_native_manifest(root: &Path) -> BTreeMap<String, Vec<String>> {
+    let manifest_path = root.join("cmake/native_sources.manifest");
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let content = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", manifest_path.display(), e));
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (tier, rel) = line
+            .split_once('|')
+            .unwrap_or_else(|| panic!("malformed manifest line: {}", line));
+        let rel_s = rel.trim().to_string();
+        println!("cargo:rerun-if-changed={}", root.join(&rel_s).display());
+        map.entry(tier.trim().to_string()).or_default().push(rel_s);
+    }
+    map
+}
+
 fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
     let mut b = cc::Build::new();
     b.cpp(true)
         .include(root.join("include"))
         .include(root.join("src"))
         .include(root.join("src/internal"))
-        .define("SERVAL_C_STATIC", None)
-        .define("SERVAL_ENABLE_EXPERIMENTAL_V2", "0")
+        .define("SERVAL_BUILDING", "1")
         .warnings(true);
 
-    // Keep debug test runs fast while preserving release -O3.
     if env::var("OPT_LEVEL").as_deref() == Ok("0") {
         b.opt_level(2);
     }
@@ -109,55 +130,44 @@ fn all_supported(root: &Path, is_msvc: bool, flags: &[&str]) -> bool {
         .all(|&f| probe.is_flag_supported(f).unwrap_or(false))
 }
 
+fn is_non_apple_clang_lt19(compiler_path: &Path) -> bool {
+    let probe = b"#if defined(__clang__) && !defined(__apple_build_version__) && (__clang_major__ < 19)
+int main(){return 0;}
+#else
+#error not clang_lt19
+#endif
+";
+    let Ok(mut child) = Command::new(compiler_path)
+        .args(["-std=c++20", "-x", "c++", "-fsyntax-only", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(probe);
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=SERVAL_SRC_DIR");
 
     let root = find_serval_root();
     emit_rerun_if_changed_headers(&root.join("include"));
     emit_rerun_if_changed_headers(&root.join("src"));
-
-    let baseline_sources = [
-        "src/workspace.cpp",
-        "src/cheetah_rateless_cpu.cpp",
-        "src/internal/core/tower_tables.cpp",
-        "src/internal/core/fwht_scalar.cpp",
-        "src/internal/kernels/kernels_dispatch.cpp",
-        "src/internal/kernels/kernels_scalar.cpp",
-        "src/internal/poly/poly_trees.cpp",
-        "src/internal/poly/locators.cpp",
-        "src/internal/stream/stream_encoder.cpp",
-        "src/internal/stream/stream_decoder.cpp",
-        "src/internal/v2_common/v2_primitives.cpp",
-        "src/internal/v2_stream/m2_dec.cpp",
-        "src/internal/v2_stream/r4_stream.cpp",
-        "src/internal/v2_stream/t32_stream.cpp",
-        "src/internal/v2_stream/t64_stream.cpp",
-        "src/internal/v2_stream/uep_stream.cpp",
-        "src/internal/v2_stream/v2_stream_scalar.cpp",
-        "src/internal/v2_stream/v2_stream_dispatch.cpp",
-        "src/serval_c.cpp",
-        "src/serval_c_stream.cpp",
-        "src/serval_v2_c.cpp",
-    ];
-    for rel in baseline_sources {
-        println!("cargo:rerun-if-changed={}", root.join(rel).display());
-    }
-    for rel in [
-        "src/internal/kernels/kernels_neon_impl.hpp",
-        "src/internal/v2_stream/v2_stream_arm64_impl.hpp",
-        "src/internal/v2_stream/v2_stream_nibble_impl.hpp",
-        "src/internal/v2_stream/v2_stream_kernels_dispatch.hpp",
-    ] {
-        let p = root.join(rel);
-        if p.is_file() {
-            println!("cargo:rerun-if-changed={}", p.display());
-        }
-    }
+    let manifest_by_tier = parse_native_manifest(&root);
+    let baseline_sources = manifest_by_tier
+        .get("BASELINE")
+        .expect("cmake/native_sources.manifest missing BASELINE tier");
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let compiler = cc::Build::new().cpp(true).get_compiler();
+
+    let compiler = base_cpp_build(&root, target_env == "msvc").get_compiler();
     let is_msvc = target_env == "msvc" || compiler.is_like_msvc();
     let is_gnu = compiler.is_like_gnu();
     let is_clang = compiler.is_like_clang();
@@ -215,9 +225,9 @@ fn main() {
 
     struct LeafGroup {
         lib_name: &'static str,
+        tier: &'static str,
         core_defs: &'static [&'static str],
         tu_defs: &'static [&'static str],
-        files: &'static [&'static str],
         req_flags: &'static [&'static str],
         extra_flags: Vec<String>,
     }
@@ -226,7 +236,7 @@ fn main() {
     let mut leaves: Vec<LeafGroup> = Vec::new();
 
     if !is_msvc && target_arch == "x86_64" {
-        core_global_defs.push("CHEETAH_RATELESS_HAS_X86_SIMD");
+        core_global_defs.push("SERVAL_HAS_X86_SIMD");
         let simd_neg = filter_supported(
             &root,
             is_msvc,
@@ -244,14 +254,19 @@ fn main() {
                 "-mno-cx16",
             ],
         );
+        let clang18_unroll: Vec<String> = if is_clang && is_non_apple_clang_lt19(compiler.path()) {
+            vec!["-mllvm".to_string(), "-unroll-runtime=false".to_string()]
+        } else {
+            Vec::new()
+        };
 
         let mk_extra = |base: &[&str]| -> Vec<String> {
             let mut v = filter_supported(&root, is_msvc, base);
             v.extend(simd_neg.iter().cloned());
+            v.extend(clang18_unroll.iter().cloned());
             v
         };
 
-        // 1. SSSE3
         if all_supported(&root, is_msvc, &["-mssse3", "-mpclmul"]) {
             let mut extra = mk_extra(&[
                 "-march=x86-64",
@@ -277,18 +292,14 @@ fn main() {
             }
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_ssse3",
-                core_defs: &["CHEETAH_RATELESS_HAS_SSSE3_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_SSSE3"],
-                files: &[
-                    "src/internal/kernels/kernels_ssse3.cpp",
-                    "src/internal/v2_stream/v2_stream_ssse3.cpp",
-                ],
+                tier: "SSSE3",
+                core_defs: &["SERVAL_HAS_SSSE3_KERNELS"],
+                tu_defs: &["SERVAL_TU_SSSE3"],
                 req_flags: &["-mssse3", "-mpclmul"],
                 extra_flags: extra,
             });
         }
 
-        // 2. AVX128
         if all_supported(&root, is_msvc, &["-mavx", "-mssse3", "-mpclmul"]) {
             let mut extra = mk_extra(&[
                 "-march=x86-64",
@@ -321,15 +332,14 @@ fn main() {
             }
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_avx128",
-                core_defs: &["CHEETAH_RATELESS_HAS_AVX128_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_AVX128"],
-                files: &["src/internal/kernels/kernels_avx128.cpp"],
+                tier: "AVX128",
+                core_defs: &["SERVAL_HAS_AVX128_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX128"],
                 req_flags: &["-mavx", "-mssse3", "-mpclmul"],
                 extra_flags: extra,
             });
         }
 
-        // 3. AVX2
         if all_supported(&root, is_msvc, &["-mavx2", "-mssse3", "-mpclmul"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
@@ -347,19 +357,14 @@ fn main() {
             ]);
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_avx2",
-                core_defs: &["CHEETAH_RATELESS_HAS_AVX2_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_AVX2"],
-                files: &[
-                    "src/internal/core/fwht_avx2.cpp",
-                    "src/internal/kernels/kernels_avx2.cpp",
-                    "src/internal/v2_stream/v2_stream_avx2.cpp",
-                ],
+                tier: "AVX2",
+                core_defs: &["SERVAL_HAS_AVX2_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX2"],
                 req_flags: &["-mavx2", "-mssse3", "-mpclmul"],
                 extra_flags: extra,
             });
         }
 
-        // 4. AVX2 + GFNI
         if all_supported(&root, is_msvc, &["-mavx2", "-mgfni", "-mvpclmulqdq"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
@@ -375,24 +380,15 @@ fn main() {
             ]);
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_avx2_gfni",
-                core_defs: &["CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_AVX2_GFNI", "CHEETAH_ENABLE_GFNI"],
-                files: &[
-                    "src/internal/kernels/kernels_avx2_gfni.cpp",
-                    "src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp",
-                    "src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp",
-                ],
+                tier: "AVX2_GFNI",
+                core_defs: &["SERVAL_HAS_AVX2_GFNI_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX2_GFNI", "SERVAL_ENABLE_GFNI"],
                 req_flags: &["-mavx2", "-mgfni", "-mvpclmulqdq"],
                 extra_flags: extra,
             });
         }
 
-        // 5. AVX512
-        if all_supported(
-            &root,
-            is_msvc,
-            &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"],
-        ) {
+        if all_supported(&root, is_msvc, &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mprefer-vector-width=512",
@@ -403,33 +399,18 @@ fn main() {
             ]);
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_avx512",
-                core_defs: &[
-                    "CHEETAH_RATELESS_HAS_AVX512_KERNELS",
-                    "CHEETAH_RATELESS_HAS_FWHT_AVX512",
-                ],
-                tu_defs: &["CHEETAH_RATELESS_TU_AVX512"],
-                files: &[
-                    "src/internal/core/fwht_avx512.cpp",
-                    "src/internal/kernels/kernels_avx512.cpp",
-                    "src/internal/v2_stream/v2_stream_avx512.cpp",
-                ],
+                tier: "AVX512",
+                core_defs: &["SERVAL_HAS_AVX512_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX512"],
                 req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"],
                 extra_flags: extra,
             });
         }
 
-        // 6. AVX512 + GFNI
         if all_supported(
             &root,
             is_msvc,
-            &[
-                "-mavx512f",
-                "-mavx512bw",
-                "-mavx512vl",
-                "-mavx512dq",
-                "-mgfni",
-                "-mvpclmulqdq",
-            ],
+            &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni", "-mvpclmulqdq"],
         ) {
             let extra = mk_extra(&[
                 "-march=x86-64",
@@ -439,176 +420,23 @@ fn main() {
             ]);
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_avx512_gfni",
-                core_defs: &["CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_AVX512_GFNI", "CHEETAH_ENABLE_GFNI"],
-                files: &[
-                    "src/internal/kernels/kernels_avx512_gfni.cpp",
-                    "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp",
-                    "src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp",
-                ],
-                req_flags: &[
-                    "-mavx512f",
-                    "-mavx512bw",
-                    "-mavx512vl",
-                    "-mavx512dq",
-                    "-mgfni",
-                    "-mvpclmulqdq",
-                ],
+                tier: "AVX512_GFNI",
+                core_defs: &["SERVAL_HAS_AVX512_GFNI_KERNELS"],
+                tu_defs: &["SERVAL_TU_AVX512_GFNI", "SERVAL_ENABLE_GFNI"],
+                req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni", "-mvpclmulqdq"],
                 extra_flags: extra,
             });
-        }
-    } else if is_msvc && target_arch == "x86_64" {
-        core_global_defs.push("CHEETAH_RATELESS_HAS_X86_SIMD");
-        let is_clang_cl = all_supported(&root, is_msvc, &["/clang:-mssse3", "/clang:-mpclmul"]);
-        if is_clang_cl {
-            let wrap = |flags: &[&str]| -> Vec<String> {
-                flags.iter().map(|f| format!("/clang:{f}")).collect()
-            };
-            x86_baseline_flags = filter_supported(
-                &root,
-                is_msvc,
-                &[
-                    "/clang:-march=x86-64",
-                    "/clang:-mno-sse3",
-                    "/clang:-mno-ssse3",
-                    "/clang:-mno-sse4.1",
-                    "/clang:-mno-sse4.2",
-                    "/clang:-mno-pclmul",
-                    "/clang:-mno-avx",
-                    "/clang:-mno-avx2",
-                    "/clang:-mno-avx512f",
-                    "/clang:-mno-gfni",
-                    "/clang:-mno-vpclmulqdq",
-                ],
-            );
-            leaves.push(LeafGroup {
-                lib_name: "serval_isa_ssse3",
-                core_defs: &["CHEETAH_RATELESS_HAS_SSSE3_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_SSSE3"],
-                files: &[
-                    "src/internal/kernels/kernels_ssse3.cpp",
-                    "src/internal/v2_stream/v2_stream_ssse3.cpp",
-                ],
-                req_flags: &["/clang:-mssse3", "/clang:-mpclmul"],
-                extra_flags: wrap(&["-march=x86-64", "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni"]),
-            });
-            leaves.push(LeafGroup {
-                lib_name: "serval_isa_avx2",
-                core_defs: &["CHEETAH_RATELESS_HAS_AVX2_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_AVX2"],
-                files: &[
-                    "src/internal/core/fwht_avx2.cpp",
-                    "src/internal/kernels/kernels_avx2.cpp",
-                    "src/internal/v2_stream/v2_stream_avx2.cpp",
-                ],
-                req_flags: &["/clang:-mavx2", "/clang:-mssse3", "/clang:-mpclmul"],
-                extra_flags: wrap(&["-march=x86-64", "-mno-avx512f", "-mno-gfni", "-mno-vpclmulqdq"]),
-            });
-            if all_supported(&root, is_msvc, &["/clang:-mavx2", "/clang:-mgfni", "/clang:-mvpclmulqdq"]) {
-                leaves.push(LeafGroup {
-                    lib_name: "serval_isa_avx2_gfni",
-                    core_defs: &["CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS"],
-                    tu_defs: &["CHEETAH_RATELESS_TU_AVX2_GFNI", "CHEETAH_ENABLE_GFNI"],
-                    files: &[
-                        "src/internal/kernels/kernels_avx2_gfni.cpp",
-                        "src/internal/v2_stream/v2_stream_tiny_avx2_gfni.cpp",
-                    "src/internal/v2_stream/v2_stream_uep_avx2_gfni.cpp",
-                    ],
-                    req_flags: &["/clang:-mavx2", "/clang:-mgfni", "/clang:-mvpclmulqdq"],
-                    extra_flags: wrap(&["-march=x86-64", "-mno-avx512f"]),
-                });
-            }
-            if all_supported(&root, is_msvc, &["/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl", "/clang:-mavx512dq"]) {
-                leaves.push(LeafGroup {
-                    lib_name: "serval_isa_avx512",
-                    core_defs: &["CHEETAH_RATELESS_HAS_AVX512_KERNELS", "CHEETAH_RATELESS_HAS_FWHT_AVX512"],
-                    tu_defs: &["CHEETAH_RATELESS_TU_AVX512"],
-                    files: &[
-                        "src/internal/core/fwht_avx512.cpp",
-                        "src/internal/kernels/kernels_avx512.cpp",
-                        "src/internal/v2_stream/v2_stream_avx512.cpp",
-                    ],
-                    req_flags: &["/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl", "/clang:-mavx512dq"],
-                    extra_flags: wrap(&["-march=x86-64", "-mno-gfni", "-mno-vpclmulqdq"]),
-                });
-            }
-            if all_supported(&root, is_msvc, &["/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl", "/clang:-mavx512dq", "/clang:-mgfni", "/clang:-mvpclmulqdq"]) {
-                leaves.push(LeafGroup {
-                    lib_name: "serval_isa_avx512_gfni",
-                    core_defs: &["CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS"],
-                    tu_defs: &["CHEETAH_RATELESS_TU_AVX512_GFNI", "CHEETAH_ENABLE_GFNI"],
-                    files: &[
-                        "src/internal/kernels/kernels_avx512_gfni.cpp",
-                        "src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp",
-                    "src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp",
-                    ],
-                    req_flags: &["/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl", "/clang:-mavx512dq", "/clang:-mgfni", "/clang:-mvpclmulqdq"],
-                    extra_flags: wrap(&["-march=x86-64"]),
-                });
-            }
-        } else {
-            if all_supported(&root, is_msvc, &["/arch:AVX"]) {
-                leaves.push(LeafGroup {
-                    lib_name: "serval_isa_avx128",
-                    core_defs: &["CHEETAH_RATELESS_HAS_AVX128_KERNELS"],
-                    tu_defs: &["CHEETAH_RATELESS_TU_AVX128"],
-                    files: &["src/internal/kernels/kernels_avx128.cpp"],
-                    req_flags: &["/arch:AVX"],
-                    extra_flags: Vec::new(),
-                });
-            }
-            if all_supported(&root, is_msvc, &["/arch:AVX2"]) {
-                leaves.push(LeafGroup {
-                    lib_name: "serval_isa_avx2",
-                    core_defs: &["CHEETAH_RATELESS_HAS_AVX2_KERNELS"],
-                    tu_defs: &["CHEETAH_RATELESS_TU_AVX2"],
-                    files: &[
-                        "src/internal/core/fwht_avx2.cpp",
-                        "src/internal/kernels/kernels_avx2.cpp",
-                        "src/internal/v2_stream/v2_stream_avx2.cpp",
-                    ],
-                    req_flags: &["/arch:AVX2"],
-                    extra_flags: Vec::new(),
-                });
-            }
-            if all_supported(&root, is_msvc, &["/arch:AVX512"]) {
-                leaves.push(LeafGroup {
-                    lib_name: "serval_isa_avx512",
-                    core_defs: &[
-                        "CHEETAH_RATELESS_HAS_AVX512_KERNELS",
-                        "CHEETAH_RATELESS_HAS_FWHT_AVX512",
-                    ],
-                    tu_defs: &["CHEETAH_RATELESS_TU_AVX512"],
-                    files: &[
-                        "src/internal/core/fwht_avx512.cpp",
-                        "src/internal/kernels/kernels_avx512.cpp",
-                        "src/internal/v2_stream/v2_stream_avx512.cpp",
-                    ],
-                    req_flags: &["/arch:AVX512"],
-                    extra_flags: Vec::new(),
-                });
-            }
-            println!(
-                "cargo:warning=serval-sys: native cl.exe enables /arch:AVX,/arch:AVX2,/arch:AVX512 leaves without GFNI/SSSE3; set CXX=clang-cl for full GFNI/SSSE3 SIMD tiers"
-            );
         }
     } else if target_arch == "aarch64" {
         if is_msvc {
             arm64_baseline_flags = filter_supported(&root, is_msvc, &["/arch:armv8.0"]);
         }
-        core_global_defs.push("CHEETAH_RATELESS_HAS_NEON");
+        core_global_defs.push("SERVAL_HAS_NEON");
         leaves.push(LeafGroup {
             lib_name: "serval_isa_neon",
-            core_defs: &[
-                "CHEETAH_RATELESS_HAS_NEON_KERNELS",
-                "CHEETAH_RATELESS_HAS_FWHT_NEON",
-            ],
-            tu_defs: &["CHEETAH_RATELESS_TU_NEON"],
-            files: &[
-                "src/internal/core/fwht_neon.cpp",
-                "src/internal/kernels/kernels_neon.cpp",
-                "src/internal/v2_stream/v2_stream_neon.cpp",
-            ],
+            tier: "NEON",
+            core_defs: &["SERVAL_HAS_NEON_KERNELS"],
+            tu_defs: &["SERVAL_TU_NEON"],
             req_flags: &[],
             extra_flags: arm64_baseline_flags.clone(),
         });
@@ -620,19 +448,15 @@ fn main() {
         if all_supported(&root, is_msvc, sha3_flags) {
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_neon_sha3",
-                core_defs: &["CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS"],
-                tu_defs: &["CHEETAH_RATELESS_TU_NEON_SHA3"],
-                files: &[
-                    "src/internal/kernels/kernels_neon_sha3.cpp",
-                    "src/internal/v2_stream/v2_stream_neon_sha3.cpp",
-                ],
+                tier: "NEON_SHA3",
+                core_defs: &["SERVAL_HAS_NEON_SHA3_KERNELS"],
+                tu_defs: &["SERVAL_TU_NEON_SHA3"],
                 req_flags: sha3_flags,
                 extra_flags: Vec::new(),
             });
         }
     }
 
-    // 1. Compile baseline core archive FIRST so GNU ld resolves references to leaf archives.
     let mut core = base_cpp_build(&root, is_msvc);
     for rel in baseline_sources {
         core.file(root.join(rel));
@@ -653,7 +477,6 @@ fn main() {
     }
     core.compile("serval_core");
 
-    // 2. Compile each SIMD leaf group in its own isolated archive.
     for leaf in &leaves {
         let mut lb = base_cpp_build(&root, is_msvc);
         for &d in &core_global_defs {
@@ -671,19 +494,16 @@ fn main() {
         for &f in leaf.req_flags {
             lb.flag(f);
         }
-        for &rel in leaf.files {
-            let p = root.join(rel);
-            if p.is_file() {
-                println!("cargo:rerun-if-changed={}", p.display());
-                lb.file(p);
-            }
+        let files = manifest_by_tier
+            .get(leaf.tier)
+            .unwrap_or_else(|| panic!("manifest missing tier {}", leaf.tier));
+        for rel in files {
+            lb.file(root.join(rel));
         }
         lb.compile(leaf.lib_name);
     }
 
-    // Re-emit serval_core AFTER leaves too if any leaf references core symbols (e.g., tower tables / helpers).
     println!("cargo:rustc-link-lib=static=serval_core");
-
     if target_os == "linux" {
         println!("cargo:rustc-link-lib=pthread");
     }

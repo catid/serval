@@ -1,44 +1,42 @@
-# Chapter 8: Empirical Calibration, Impossibility Bounds & Primary References
+# Chapter 5: Empirical Calibration, Algebraic Limits & Primary Literature
 
-[← Ch. 7b: Serval v1 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)
+[← Ch. 4: Lean 4 Formalization (`31` Theorems)](10-serval-v2-formal-proofs.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** The Threadripper 9980X (Zen 5) calibration experiments fixing Serval's streaming dispatch crossovers, the streaming optimization ledger, the algebraic bounds governing causal streaming and shifted-Cauchy burst decoding (formalized in **[Ch. 10](10-serval-v2-formal-proofs.md)**), and complete bibliographic references.
+> **What you'll learn in this chapter:** The Threadripper 9980X (Zen 5) calibration experiments and optimization ledger behind Serval's unified streaming kernels, the fundamental algebraic and information-theoretic limits governing causal sliding-window erasure coding (formalized in **[Ch. 4](10-serval-v2-formal-proofs.md)**), and complete bibliographic citations.
 
 ---
 
 ## 6. Empirical Calibration and Optimization Ledger
 
-The streaming dispatch thresholds were calibrated on an idle 64-core AMD Ryzen Threadripper 9980X (Zen 5; 8 CCDs of 8 cores; 32 MiB L3/CCD; 1 MiB L2 and 48 KiB L1d/core). Raw logs and threshold definitions live in [code_math.md §5](../../code_math.md#5-calibration-data-and-provenance).
+All unified streaming dispatch crossovers and cache layouts were calibrated on an idle 64-core AMD Ryzen Threadripper 9980X (Zen 5; 8 CCDs of 8 physical cores). Exact struct sizes, cache-line layouts, and kernel dispatch tables across all x86-64, ARM64 NEON, and Scalar backends are mapped in **[code_math.md](../../code_math.md)**.
 
-### 6.1 Streaming Calibration Experiments
+### 6.1 Unified Streaming Calibration Decisions
 
-| Exp | Question | Result and Adopted Rule |
+| Study | Engineering Question | Measured Outcome & Adopted Rule |
 | :---: | :--- | :--- |
-| 1 | Serval v1 parity field & anchor placement at $`B_p = 16`$ (`13.8 M` trials) | Keep two-plane $`\mathbb{F}_{2^{16}}`$ default with keyed period-unique anchors: `57 / 2.7 M` staggered stalls at $`+0`$, `0 / 2.7 M` with $`+1`$ covering repair (`16 / 900 k` continuous at $`+0`$, `0 / 900 k` at $`+1`$). $`\mathbb{F}_{2^{32}}`$ option had `0 / 2.7 M` staggered and `0 / 900 k` continuous at $`+0`$. |
-| 3 | Conjugate-orbit additive FFT vs. $`\Phi_{16}`$ / $`\Phi_{32}`$ | Disable orbit FFT: $`\Phi_{16}/\Phi_{32}`$ is `1.54–2.56x` (Tier 2) and `3.33–4.75x` (Tier 3) faster because orbit folding took `43.8–80.3%` of wall time. |
-| 5 | Serval v1 schedule: flat 256-chunk ring vs. dyadic ramp `16..1024` | Flat schedule default with effective chunk cap $`16`$ ($`W \le 128`$) and $`\max(16, \min(g_{\mathrm{cfg}}, \mathrm{clamp}(2^{\lfloor \log_2 \lfloor W/4 \rfloor \rfloor}, 64, 256)))`$ ($`W \ge 129`$): `+24%` to `+76%` throughput and `13–58x` lower source-add p99. |
-| 6 | Multi-core CCD partitioning & row-stride padding | Thread caps by footprint (`1 / 8 / 16 / 32 / 64`); barrier-free column slabs win at $`S = 64`$ KiB (`3.32–4.07x`), quarter-plane coset blocks win at MTU (`2.83–6.74x`). Adding `64 B` to 1 KiB-multiple strides eliminates set aliasing (`2.5–12x` at $`S = 65{,}536`$). |
+| **1** | Folded vs. unfolded `M2-DEC` known-source cache across $`W = 64 \dots 16{,}384`$ | Maintaining folded $`A \times d`$ classes pays $`d`$ writes per patch while saving $`L - A`$ multiplies per repair; keeping $`d = 3, A = 5`$ ($`W \in \{64, 128\}`$) unfolded while applying $`A`$-scaled EWMA hysteresis (`fold <= floor(72*A/17)`, `unfold >= floor(104*A/17)`) on $`d = 5`$ profiles ($`A = 17`$ at $`W = 1024`$ and $`A = 51`$ at $`W \in \{4096, 8192, 16384\}`$) sustains `8.30 GB/s` (`W = 128, 5%` loss) and `6.36 GB/s` (`W = 1024, 5%` loss) `1T` decode. |
+| **2** | 1-pass `r_delay = 0` vs. 4-slot delay FIFO in `r4_encoder_add_source` | When $`W \bmod L \ne 4`$ ($`W \in \{128, 4096, 8192, 16384\}`$), evicted packet $`s - W`$ and arriving packet $`s`$ never collide with a 4-step delay slot, enabling a single-pass `stream_r4_add_src_r0_fused` sweep (`223–267 ns` combined packet cost at $`W = 128`$, while the 4-slot delay path at $`W = 1024`$ [$`1024 \bmod 85 = 4`$, `stream_r4_add_src_fused`] runs in `206–282 ns`). |
+| **3** | Priority UEP field selection & frozen-endpoint overflow ($`W \in [16, 256]`$) | `15`-row (`0..14`) Row-0-XOR normalized $`\mathbb{F}_{2^8}`$ Cauchy (`0x11D`, $`W \le 240`$ and $`W + 2Q \le 240`$) delivers `12.65–13.52 GB/s` `1T` mean (`198.9 GB/s` `16`-stream warm on `16` cores) encode and `8.55 s/min` simulated reference-chain freeze (`9.91 s/min` display-tick freeze) on `1080p60` traces; pairing it with lossless $`\mathbb{F}_{2^8} \to \mathbb{F}_{2^{32}}`$ promotion removes the `15`-row `GF(2^8)` ceiling on `SERVAL_TAIL` bursts. |
+| **4** | Non-multiple-of-32 planar tails on `AVX2+GFNI` (`1,204 B` coded packets, `half = 602 B`) | Overlapping masked/blended 32-byte `YMM` vector tails at `off = len - 32` (`vpblendvb` overwrite / `vpand + vpxor` accumulate) eliminate 6,630 scalar tail multiplies per repair, lifting `AVX2+GFNI` `1,204 B` encode to `3.21 GB/s` (`1T`) and decode to `8.15 GB/s` (`W = 128, 1,408 B`). |
 
-### 6.2 Streaming Optimization Ledger
+### 6.2 Active Optimization Ledger
 
-| Optimization | Mechanism | Modeled or Measured Effect |
+| Mechanism | Chapter / Code Reference | Verified 9980X Impact |
 | :--- | :--- | :--- |
-| Two-sided coset-compressed Cauchy | Thm. 5.3 | *Modeled ops:* `8.0x / 12.8x / 15.1x` fewer payload MACs at $`E = 64 / 256 / 1024`$. |
-| Single-read weighted fold | Thm. 5.2 | *Modeled traffic:* `2.65x` (`720 -> 272` rows/chunk; `38.5 MiB` saved at $`W = 16{,}384`$). |
-| Folded odd-DFT + moving-origin Horner moments (`R4`) | Ch. 9 §9.3 | *Measured (`AVX-512+GFNI`, `1,408 B`):* `380 ns` (`W = 128`), `691 ns` (`W = 1,024`), `1.15 us` (`W = 4,096`) emit `p50` (`2.71x–11.19x` faster than Siamese). |
-| Factored shifted-Cauchy inverse + SIMD transpose (`T32`/`T64`) | Ch. 9 §9.4 | *Measured (`AVX-512+GFNI`, `64 B`):* `120–160 ns` emit `p50` and `170–461 ns` burst decode in `29.4–37.7 KiB` RAM. |
+| Folded odd-DFT + moving-origin Horner moments (`R4`) | [Ch. 2 §2.1](09-serval-v2-streaming.md#21-rolling-r4-folded-odd-dft--horner-shifted-moments) (`r4_stream.cpp`) | **`361–371 ns`** (`W = 128`), **`640–651 ns`** (`W = 1,024`), **`1.06–1.08 us`** (`W = 4,096`) repair emit `p50` (**`2.78x–12.13x` faster** than `Siamese`). |
+| Paired $`(s, s + W)`$ moment delta patching & in-order source fastpath (`M2-DEC`) | [Ch. 2 §2.3](09-serval-v2-streaming.md#23-m2-dec-rectangular-gf232-sliding-window-rref-decoder) (`m2_dec.cpp`) | **`30 ns`** median in-order `add_source`, **`8.30 GB/s`** (`W = 128, 5%` loss) & **`6.36 GB/s`** (`W = 1,024, 5%` loss) `1T` decode, **`45.52 GB/s`** `8T` decode (`W = 128, 10%` loss). |
+| Factored $`(T_{32} \oplus z)`$ zero-inversion solve & continuous label renewal (`T32`) | [Ch. 2 §2.4](09-serval-v2-streaming.md#24-automatic-67-byte-shifted-cauchy-tiny-framing-t32) (`t32_stream.cpp`) | **`110 ns`** emit `p50` and **`160–270 ns`** per-repair `1..3`-packet burst ingest `p50` at `W = 64` inside **`30.56 KiB`** caller workspace (`42.06 KiB` layout-calculated at `W = 128`). |
+| Row-0-XOR `15`-row $`\mathbb{F}_{2^8}`$ normalized Cauchy + 2-stage H-first Schur RREF | [Ch. 3 §3.2–§3.3](11-serval-v2-uep-streaming.md#32-finite-field-generator-families--lossless-gf28---gf232-promotion) (`uep_stream.cpp`) | **`198.9 GB/s`** mean (`199.4 GB/s` median) `16`-stream warm encode & **`34.6 GB/s`** `16`-stream warm SFU relay (`16` cores); **`8.55 s/min`** ref-chain (`9.91 s/min` display-tick) `1080p60` freeze. |
 
 ### 6.3 Fundamental Algebraic Limits
 
-Key mathematical bounds governing Serval's streaming architecture:
-
-| Limit | Proven Bound or Algebraic Barrier | Consequence |
+| Algebraic Barrier | Proven Bound or Equivalence | Architectural Consequence in Serval |
 | :--- | :--- | :--- |
-| **Shifted-Cauchy trace-mismatch nonsingularity** (Lean §10.3) | *Proven bound:* When $`[X^{D-1}]\mu_T`$ lies outside the additive label subgroup $`W`$, cleared-determinant degree $`\le D`$ staircases with $`P_M \ne 0`$ and either $`\deg P_M \lt D`$ or trace mismatch $`[P_M]_{D-1} \ne [P_M]_D [\mu_T]_{D-1}`$ are unconditionally nonsingular. | Certifies all 30 `T32` ($`e \le 3, D = 4`$) staircases and all 3 critical degree-8 `T64` ($`e = 4, D = 8`$) masks; binary flag rank remains a separate check. |
-| **Staggered Serval v1 permutation limit** | *Proven bound:* Nested 3-erasure supports in $`\mathbb{F}_{2^{16}}`$ admit 8,128–8,256 bad early-row pairs per later anchor by Weil's Kloosterman bound ([Weil, 1948](#ref-weil1948)). | Stage-3c rank detection remains necessary under arbitrary skipped repairs. |
-| **Online materialization & cryptographic integrity limits** | *Proven bound:* Materializing $`E`$ missing packets costs $`\Omega(E S)`$ writes; linear erasure codes cannot authenticate hostile payloads without a cryptographic MAC. | Unauthenticated relative framing fails closed unless wrapped in an explicit authenticated transport anchor; Byzantine integrity requires a cryptographic MAC. |
-| **Archived block-coding bounds** (Lean §10.1–§10.2) | *Proven bounds:* Constant-read MDS ceiling $`R \binom{K - 1}{d} \le (K + t - 1)\binom{M}{d}`$ and matrix-pencil rank equivalence for $`f \lt \deg(\mathrm{minpoly}_F(\theta))`$. | Retained verbatim inside the self-contained 27-theorem `proofs/serval_v2_bounds/` Lean 4 suite ([Ch. 10](10-serval-v2-formal-proofs.md)). |
+| **Mixed rolling + Cauchy Möbius pole** ([Lean Thms. 28–31](10-serval-v2-formal-proofs.md#44-pillar-4--hybrid-rolling--sticky-tail-cauchy-overflow-4-theorems)) | *Proven equivalence:* Mixing one rolling row $`(a, b)`$ with one Cauchy row $`((x + y_0)^{-1}, (x + y_1)^{-1})`$ vanishes iff $`(a + b)x = a y_0 + b y_1`$; for distinct missing-source coordinates $`y_0, \dots, y_{e - 1}`$, any fixed nonzero nullvector $`z \in L^e`$ is annihilated by at most $`e - 1`$ Cauchy labels satisfying $`\forall j, x + y_j \ne 0`$. | Callers request `SERVAL_TAIL` from the start of a stationary burst (`tail_mode = true` until `add_source`) so frozen-window repairs draw exclusively from the MDS top-bit Cauchy family ($`2^{31}`$ ordinal budget). |
+| **Shifted-Cauchy trace-mismatch nonsingularity** ([Lean Thms. 20–27](10-serval-v2-formal-proofs.md#43-pillar-3--masked-shifted-cauchy-trace-mismatch-nonsingularity-8-theorems)) | *Proven criterion:* Under separately injective labels in $`W`$ with $`[X^{D - 1}]\mathrm{minpoly}_K(T) \notin W`$, masked staircases with $`P_M \ne 0, \deg P_M \lt D`$ (or $`\deg P_M = D`$ trace mismatch) have $`\det G \ne 0`$. | Certifies $`\mathbb{F}_{2^{32}}`$ body nonsingularity across all `30` monotone Hall-feasible causal $`e \le 3`$ `T32` staircases; binary $`\mathbb{F}_2`$ flag-marker rank is checked jointly by preflight RREF. |
+| **Constant-read rateless MDS ceiling** ([Lean Thms. 1–8](10-serval-v2-formal-proofs.md#41-pillar-1--constant-read-low-ram-rateless-mds-impossibility-8-theorems)) | *Proven bound:* Reading $`\le d`$ fixed non-adaptive cells from $`M`$ stored cells ($`1 \le K, K - 1 \le M`$) limits exact $`(K + t)`$-any-subset MDS horizon to $`R \binom{K - 1}{d} \le (K + t - 1)\binom{M}{d}`$ (linear and nonlinear). | Motivates evaluating full active-window Cauchy equations over $`\mathbb{F}_{2^{32}}`$ ($`2^{31}`$ ordinal budget) on `SERVAL_TAIL` overflow rather than bounded-degree fixed cell reads. |
+| **Online materialization & cryptographic integrity** | *Information-theoretic bound:* Reconstructing $`E`$ lost $`S`$-byte packets requires $`\Omega(E S)`$ memory writes, and linear parity/`CRC-16` checks are not cryptographic MACs. | On untrusted networks, run Serval inside an authenticated encrypted transport (QUIC, DTLS, SRTP, or WireGuard) so forged datagrams are rejected before FEC ingestion. |
 
 ---
 
@@ -51,24 +49,27 @@ Key mathematical bounds governing Serval's streaming architecture:
 - <a id="ref-bs1980"></a>**Static-to-dynamic decomposable structures (1980).** Jon L. Bentley and James B. Saxe, "Decomposable Searching Problems I," *J. Algorithms*, 1(4):301–358, 1980. [DOI: 10.1016/0196-6774(80)90015-2](https://doi.org/10.1016/0196-6774(80)90015-2)
 - <a id="ref-montgomery1987"></a>**Simultaneous batch inversion (1987).** Peter L. Montgomery, "Speeding the Pollard and Elliptic Curve Methods of Factorization," *Math. Comp.*, 48(177):243–264, 1987. [DOI: 10.1090/S0025-5718-1987-0866113-7](https://doi.org/10.1090/S0025-5718-1987-0866113-7)
 - <a id="ref-cantor1989"></a>**Cantor bases and additive polynomial arithmetic (1989).** David G. Cantor, "On Arithmetical Algorithms over Finite Fields," *J. Comb. Theory Ser. A*, 50(2):285–300, 1989. [DOI: 10.1016/0097-3165(89)90020-4](https://doi.org/10.1016/0097-3165(89)90020-4)
+- <a id="ref-blomer1995"></a>**XOR-based Cauchy Reed–Solomon erasure codes (1995).** Johannes Blömer, Malik Kalfane, Richard Karp, Marek Karpinski, Michael Luby, and David Zuckerman, "An XOR-Based Erasure-Resilient Coding Scheme," Technical Report TR-95-048, International Computer Science Institute (ICSI), Berkeley, CA, August 1995.
 - <a id="ref-bls2003"></a>**Transposition principle and subproduct-tree evaluation (2003).** Alin Bostan, Grégoire Lecerf, and Éric Schost, "Tellegen's Principle into Practice," *Proc. ISSAC 2003*, pp. 37–44. [DOI: 10.1145/860854.860870](https://doi.org/10.1145/860854.860870)
 - <a id="ref-didier2009"></a>**Log-domain Walsh locator convolution (2009).** Frédéric Didier, "Efficient erasure decoding of Reed-Solomon codes," 2009. [arXiv:0901.1886](https://arxiv.org/abs/0901.1886)
 - <a id="ref-gm2010"></a>**Additive FFTs over binary fields (2010).** Shuhong Gao and Todd Mateer, "Additive Fast Fourier Transforms Over Finite Fields," *IEEE TIT*, 56(12):6265–6272, 2010. [DOI: 10.1109/TIT.2010.2079016](https://doi.org/10.1109/TIT.2010.2079016)
 - <a id="ref-rfc6330"></a>**RaptorQ (RFC 6330, 2011).** M. Luby, A. Shokrollahi, M. Watson, T. Stockhammer, and L. Minder, IETF RFC 6330, 2011. [RFC 6330](https://datatracker.ietf.org/doc/html/rfc6330)
+- <a id="ref-siphash2012"></a>**SipHash short-input PRF (INDOCRYPT 2012).** Jean-Philippe Aumasson and Daniel J. Bernstein, "SipHash: a fast short-input PRF," *Proc. INDOCRYPT 2012*, LNCS 7668, pp. 489–508, 2012. [DOI: 10.1007/978-3-642-34931-7_28](https://doi.org/10.1007/978-3-642-34931-7_28)
 - <a id="ref-lch2014"></a>**LCH novel polynomial basis (FOCS 2014).** S.-J. Lin, W.-H. Chung, and Y. S. Han, *Proc. FOCS 2014*, pp. 316–325. [arXiv:1404.3458](https://arxiv.org/abs/1404.3458)
 - <a id="ref-lch2016"></a>**LCH-FFT erasure codes (IEEE TIT 2016).** S.-J. Lin, T. Y. Al-Naffouri, Y. S. Han, and W.-H. Chung, *IEEE TIT*, 62(11):6284–6299, 2016. [DOI: 10.1109/TIT.2016.2608892](https://doi.org/10.1109/TIT.2016.2608892)
 - <a id="ref-rfc8681"></a>**Sliding-window RLC FEC (RFC 8681, 2020).** V. Roca and B. Teibi, IETF RFC 8681, 2020. [RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681)
 - <a id="ref-bhargava2022"></a>**Fast multivariate multipoint evaluation (FOCS 2022).** V. Bhargava, S. Ghosh, Z. Guo, M. Kumar, and C. Umans, *Proc. FOCS 2022*. [arXiv:2205.00342](https://arxiv.org/abs/2205.00342)
 - <a id="ref-it2026"></a>**Fast LCH erasure decoding (IEEE TIT 2026).** C. Chen, S.-J. Lin, N. Tang, Y. S. Han, et al., *IEEE TIT*, 72(6):3784–3798, 2026. [DOI: 10.1109/TIT.2026.3685291](https://doi.org/10.1109/TIT.2026.3685291)
 - <a id="ref-thc2026"></a>**Vanishing polynomials via FWHT (2026).** N. Tang, Y. S. Han, and C. Chen, 2026. [arXiv:2611.39008](https://arxiv.org/abs/2611.39008)
-- <a id="ref-cheetah"></a>**Cheetah-RS, Leopard-RS, Wirehair, Siamese.** Christopher A. Taylor: [Cheetah-RS](https://github.com/catid/cheetah), [Leopard-RS](https://github.com/catid/leopard), <a id="ref-wirehair"></a>[Wirehair](https://github.com/catid/wirehair), and [Siamese](https://github.com/catid/siamese).
+- <a id="ref-reid2026"></a>**Self-reciprocal Reed–Solomon polynomials & paired SIMD recurrences (2026).** Jeff Reid (`<jeffareid@jeffareid.net>`), correspondence on palindromic Reed–Solomon generator polynomials over `GF(2^8)` (`0x11D`) and paired-vector recurrence scheduling evaluated in Serval's priority streaming research.
+- <a id="ref-cheetah"></a>**Cheetah-RS, Leopard-RS, Wirehair, Siamese, CauchyCaterpillar.** Christopher A. Taylor (`<mrcatid@gmail.com>`): [Cheetah-RS](https://github.com/catid/cheetah), [Leopard-RS](https://github.com/catid/leopard), <a id="ref-wirehair"></a>[Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), and [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar).
 
 ---
 
 ## 8. Implementation Mapping
 
-The v1 streaming theorems and algorithms map to C++20/C99 sources in **[code_math.md](../../code_math.md)**; v2 streaming profiles (`M2-DEC`, `R4`/`R6`, `T32`, `T64`) are detailed in **[Ch. 9](09-serval-v2-streaming.md)** and backed by the machine-checked proofs in **[Ch. 10](10-serval-v2-formal-proofs.md)** (`proofs/serval_v2_bounds/`).
+Every active mathematical equation, wire packet layout, SIMD dispatch slot, and workspace sizing formula maps directly to C++20/C99 source files in **[code_math.md](../../code_math.md)**, with machine-checked formal proofs in **[proofs/serval_v2_bounds/](../../proofs/serval_v2_bounds/README.md)** ([Ch. 4](10-serval-v2-formal-proofs.md)).
 
 ---
 
-[← Ch. 7b: Serval v1 Burst & State Details](07b-mode2-burst-and-state-details.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 9: Serval v2 Streaming →](09-serval-v2-streaming.md)
+[← Ch. 4: Lean 4 Formalization (`31` Theorems)](10-serval-v2-formal-proofs.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md)

@@ -18,7 +18,7 @@
 //                          unique `libserval_verified_pkts` vs `sim_verified_pkts`, and dual playout scoring
 //                          (both `freeze_ms_per_min` ref-chain freeze and `dag_freeze_ms_per_min` display-tick freeze).
 
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 #include "serval_uep_channel.hpp"
 #include "serval_uep_scheduler.hpp"
 
@@ -60,6 +60,51 @@ using serval_uep_eval::CrnTimeChannel;
 using serval_uep_eval::SplitMix64;
 using serval_uep_eval::compute_causal_gap_detect_ms;
 
+namespace {
+
+inline const char* unified_active_isa_name() noexcept {
+    switch (serval_active_isa()) {
+        case SERVAL_SCALAR:      return "Scalar";
+        case SERVAL_NEON:        return "Neon";
+        case SERVAL_SSSE3:       return "Ssse3";
+        case SERVAL_AVX128:      return "Avx128";
+        case SERVAL_AVX2:        return "Avx2";
+        case SERVAL_AVX2_GFNI:   return "Avx2Gfni";
+        case SERVAL_AVX512:      return "Avx512";
+        case SERVAL_AVX512_GFNI: return "Avx512Gfni";
+        default:                 return "Unknown";
+    }
+}
+
+using UnifiedPriorityTier = serval_priority_t;
+inline constexpr UnifiedPriorityTier kTierHigh = SERVAL_HIGH;
+inline constexpr UnifiedPriorityTier kTierLow  = SERVAL_LOW;
+
+inline serval_request_t decode_packed_uep_request(uint64_t packed_ord, bool is_gf8_mode) noexcept {
+    serval_request_t req{};
+    const uint32_t dir = static_cast<uint32_t>((packed_ord >> 56u) & 0x7u);
+    const uint32_t cspan = static_cast<uint32_t>((packed_ord >> 48u) & 0xFFu);
+    const uint32_t qcap = static_cast<uint32_t>((packed_ord >> 32u) & 0xFFFFu);
+    if (dir == 1u || dir == 4u || dir == 5u) {
+        req.scope = SERVAL_HIGH_ONLY;
+    } else if (dir == 2u || dir == 6u) {
+        req.scope = SERVAL_HIGH_MED;
+    } else if (dir == 3u || dir == 7u) {
+        req.scope = SERVAL_ALL;
+    } else {
+        req.scope = SERVAL_NORMAL;
+    }
+    req.span = cspan;
+    if (qcap > 0u) {
+        const uint32_t logical_tot = is_gf8_mode ? qcap : (qcap * 4u);
+        req.max_source_bytes = (logical_tot > 3u) ? (logical_tot - 3u) : 1u;
+    }
+    return req;
+}
+
+}  // namespace
+
+
 constexpr size_t kSlotBytes = 1204u;
 
 static bool is_valid_git_sha_stamp(const char* s) noexcept {
@@ -90,9 +135,9 @@ std::string compute_self_binary_sha256() {
     }
 #if defined(__linux__)
     Dl_info dli{};
-    if (dladdr(reinterpret_cast<const void*>(&serval_abi_version), &dli) == 0 ||
+    if (dladdr(reinterpret_cast<const void*>(&serval_version), &dli) == 0 ||
         dli.dli_fname == nullptr) {
-        std::fprintf(stderr, "[FATAL] dladdr(&serval_abi_version) failed for shared provenance hashing\n");
+        std::fprintf(stderr, "[FATAL] dladdr(&serval_version) failed for shared provenance hashing\n");
         std::abort();
     }
     std::ifstream sf(dli.dli_fname, std::ios::binary);
@@ -699,405 +744,7 @@ void score_video_playout(
 }
 
 // ============================================================================
-// 1. Serval v1 Arms: B0 (Isolated-EP), B1 (Rolling-EP), B2 (Mid-Frame), B5 (NACK+FEC)
-// ============================================================================
-TrialOutcome run_trial_serval_v1(
-    const TraceSpec& tr,
-    const ChannelConfig& ch_cfg,
-    const ArmParams& arm,
-    uint64_t seed) {
-    TrialOutcome out{};
-    const FlattenedTrace ft = flatten_trace(tr, arm);
-    const CrnTimeChannel ch(ch_cfg, seed, ft.max_tx_ms, ft.mean_gap_ms);
-
-    std::vector<std::array<uint8_t, kSlotBytes>> src_slots(ft.total_src);
-    std::vector<bool> sys_dropped(ft.total_src, false);
-    std::vector<double> sys_arr_ms(ft.total_src, 1e12);
-    for (uint32_t s = 0; s < ft.total_src; ++s) {
-        fill_deterministic_slot(src_slots[s].data(), seed ^ 0xA5A55A5AULL, s, ft.pkt_actual_len[s]);
-        sys_dropped[s] = ch.drop_source(s, ft.pkt_tx_ms[s]);
-        if (!sys_dropped[s]) {
-            sys_arr_ms[s] = ft.pkt_tx_ms[s] + ch.jitter_source_ms(s);
-        }
-    }
-    const std::vector<double> gap_detect_ms =
-        compute_causal_gap_detect_ms(sys_arr_ms, 1.0);
-
-    serval_stream_config_t cfg{};
-    serval_stream_config_default(&cfg);
-    cfg.packet_bytes = kSlotBytes;
-    cfg.window_size = ft.causal_win_w;
-    cfg.parity_field = SERVAL_STREAM_PARITY_GF32;
-    cfg.key_seed = static_cast<uint32_t>(seed & 0xFFFFFFFFu);
-    cfg.decoder_history_windows = 4u;
-
-    serval_stream_encoder_t* enc = nullptr;
-    serval_stream_decoder_t* dec = nullptr;
-    if (serval_stream_encoder_create(&cfg, &enc) != SERVAL_STATUS_OK ||
-        serval_stream_decoder_create(&cfg, nullptr, nullptr, &dec) != SERVAL_STATUS_OK) {
-        std::fprintf(stderr, "[FATAL] serval_stream_{encoder,decoder}_create failed\n");
-        std::exit(2);
-    }
-
-    const size_t rep_payload_bytes = serval_stream_encoder_repair_wire_bytes(enc);
-    std::vector<uint8_t> rep_buf(rep_payload_bytes);
-    uint8_t hdr_wire[32]{};
-
-    CausalWireBudget budget{};
-    budget.init(arm.fec_overhead_ratio);
-    const uint64_t pli_headroom_b =
-        (arm.closed_loop_pli ? (24ULL * (16ULL + arm.udp_ip_overhead_b)) : 0ULL) +
-        (arm.udp_ip_overhead_b > 0u ? (16ULL * arm.udp_ip_overhead_b) : 0ULL);
-
-    struct WireEvent {
-        double arr_ms = 0.0;
-        uint64_t push_ord = 0u;
-        bool is_repair = false;
-        uint32_t src_seq = 0u;
-        uint32_t isolated_epoch = 1u;
-        serval_stream_repair_header_t rep_hdr{};
-        std::vector<uint8_t> payload;
-    };
-    struct WireEventCmp {
-        bool operator()(const WireEvent& a, const WireEvent& b) const noexcept {
-            if (a.arr_ms != b.arr_ms) return a.arr_ms > b.arr_ms;
-            return a.push_ord > b.push_ord;
-        }
-    };
-    std::priority_queue<WireEvent, std::vector<WireEvent>, WireEventCmp> rx_heap;
-    uint64_t rx_push_ord = 0u;
-
-    uint64_t rep_seq_id = 0u;
-    uint32_t isolated_epoch = 0u;
-    uint64_t local_seq_offset = 0u;
-    std::vector<uint32_t> pkt_epoch(ft.total_src, 1u);
-    std::vector<size_t> pkt_src_wire_b(ft.total_src, 0u);
-
-    // P0-4: Pre-populate exact per-packet wire sizes BEFORE any causal NACK service so retx_cost > 0 always!
-    {
-        uint32_t pre_ep = 0u;
-        uint64_t pre_off = 0u;
-        for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
-            const uint32_t p0 = ft.frame_first_pkt[fi];
-            const uint32_t np = static_cast<uint32_t>(tr.frames[fi].pkt_sizes.size());
-            if (fi % 4u == 0u && arm.engine == "B0_Isolated_EP") {
-                pre_ep += 1u;
-                pre_off = p0;
-            }
-            for (uint32_t k = 0; k < np; ++k) {
-                const uint32_t sq = p0 + k;
-                const uint64_t esq = (arm.engine == "B0_Isolated_EP") ? (sq - pre_off) : sq;
-                pkt_epoch[sq] = (arm.engine == "B0_Isolated_EP") ? pre_ep : 1u;
-                size_t shw = 0u;
-                if (serval_stream_short_frame_serialize_source(esq, hdr_wire, sizeof(hdr_wire), &shw) !=
-                    SERVAL_STATUS_OK) {
-                    shw = 5u;
-                }
-                pkt_src_wire_b[sq] =
-                    static_cast<size_t>(ft.pkt_actual_len[sq]) + 2u + 4u + shw + arm.udp_ip_overhead_b;
-            }
-        }
-    }
-
-    const uint64_t v1_tail_hdr_guard_const = 96ULL + 8ULL * (11ULL + arm.udp_ip_overhead_b);
-    auto v1_guard_at = [&](double t_ms) noexcept -> uint64_t {
-        return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? v1_tail_hdr_guard_const : 0ULL);
-    };
-
-    const bool is_b2_family =
-        (arm.engine == "B2_ZeroABI_v1_MidFrame" || arm.engine == "B2_ZeroABI_v1_NACK");
-    const bool use_v1_nack =
-        (arm.engine == "B5_NACK_FEC_Hybrid" || arm.engine == "B2_ZeroABI_v1_NACK") &&
-        arm.closed_loop_pli && (arm.rtt_ms + 5.5 <= arm.tau_ms);
-
-    std::vector<double> pkt_rec_ms(ft.total_src, 1e12);
-    std::vector<uint8_t> unique_verified(ft.total_src, 0u);
-    uint32_t cur_dec_epoch = 1u;
-    std::array<uint8_t, kSlotBytes> rec_buf{};
-    double last_drained_rx_ms = -1e18;
-
-    auto drain_rx_up_to = [&](double up_to_ms) {
-        while (!rx_heap.empty() && rx_heap.top().arr_ms <= up_to_ms) {
-            WireEvent ev = std::move(const_cast<WireEvent&>(rx_heap.top()));
-            rx_heap.pop();
-            if (ev.arr_ms + 1e-9 < last_drained_rx_ms) {
-                std::abort();
-            }
-            if (ev.arr_ms > last_drained_rx_ms) last_drained_rx_ms = ev.arr_ms;
-
-            if (arm.engine == "B0_Isolated_EP") {
-                if (ev.isolated_epoch < cur_dec_epoch) continue;
-                while (cur_dec_epoch < ev.isolated_epoch) {
-                    if (serval_stream_decoder_reset(dec, nullptr, nullptr, nullptr) != SERVAL_STATUS_OK) {
-                        out.decoder_errors += 1u;
-                    }
-                    cur_dec_epoch += 1u;
-                }
-            }
-            const uint32_t epoch_seq_off =
-                (arm.engine == "B0_Isolated_EP")
-                    ? ft.frame_first_pkt[(ev.isolated_epoch - 1u) * 4u]
-                    : 0u;
-            if (!ev.is_repair) {
-                if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
-                const uint64_t dec_seq =
-                    (arm.engine == "B0_Isolated_EP") ? (ev.src_seq - epoch_seq_off) : ev.src_seq;
-                const serval_status_t st =
-                    serval_stream_decoder_add_source_packet(dec, dec_seq, src_slots[ev.src_seq].data(), kSlotBytes);
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
-                    st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
-                    out.decoder_errors += 1u;
-                }
-            } else {
-                const serval_status_t st =
-                    serval_stream_decoder_add_repair_packet(dec, &ev.rep_hdr, ev.payload.data(), ev.payload.size());
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_NEED_MORE_PACKETS &&
-                    st != SERVAL_STATUS_DEPENDENT_REPAIR && st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE &&
-                    st != SERVAL_STATUS_DUPLICATE_PACKET) {
-                    out.decoder_errors += 1u;
-                }
-            }
-            uint64_t popped_seq = 0u;
-            size_t written = 0u;
-            while (serval_stream_decoder_pop_recovered(
-                       dec, &popped_seq, rec_buf.data(), rec_buf.size(), &written) == SERVAL_STATUS_OK) {
-                const uint32_t global_seq =
-                    (arm.engine == "B0_Isolated_EP")
-                        ? static_cast<uint32_t>(popped_seq + epoch_seq_off)
-                        : static_cast<uint32_t>(popped_seq);
-                if (global_seq < ft.total_src) {
-                    if (written != kSlotBytes ||
-                        std::memcmp(rec_buf.data(), src_slots[global_seq].data(), kSlotBytes) != 0) {
-                        out.verified_ok = false;
-                        out.decoder_errors += 1u;
-                    } else if (unique_verified[global_seq] == 0u) {
-                        unique_verified[global_seq] = 1u;
-                        out.libserval_verified_pkts += 1u;
-                    }
-                    if (ev.arr_ms < pkt_rec_ms[global_seq]) pkt_rec_ms[global_seq] = ev.arr_ms;
-                }
-            }
-        }
-    };
-
-    CausalNackScheduler nack_sched(
-        use_v1_nack, ft.pkt_tx_ms, ft.pkt_tier, ft.pkt_deadline_ms, gap_detect_ms,
-        arm.rtt_ms, 16u + arm.udp_ip_overhead_b, /*max_nack_tier=*/0u);
-    CausalPliAndNackController ctrl(tr, ft, arm, ch, budget, nack_sched, pkt_rec_ms, out);
-
-    auto on_v1_retx = [&](uint32_t s, double sender_rx_ms) {
-        if (!ch.drop_retransmit(s, sender_rx_ms)) {
-            WireEvent rev{};
-            rev.arr_ms = sender_rx_ms + 0.5 * arm.rtt_ms + ch.jitter_retransmit_ms(s);
-            rev.push_ord = rx_push_ord++;
-            rev.is_repair = false;
-            rev.src_seq = s;
-            rev.isolated_epoch = pkt_epoch[s];
-            rx_heap.push(std::move(rev));
-        }
-    };
-    auto advance_before_src = [&](double src_tx_ms) {
-        ctrl.advance_before_source(
-            src_tx_ms, drain_rx_up_to, v1_guard_at,
-            [&](uint32_t s) { return pkt_src_wire_b[s]; }, on_v1_retx);
-    };
-    auto advance_to = [&](double now_ms) {
-        ctrl.advance_up_to(
-            now_ms, drain_rx_up_to, v1_guard_at,
-            [&](uint32_t s) { return pkt_src_wire_b[s]; }, on_v1_retx);
-    };
-
-    auto emit_one_v1_repair = [&](double tx_ms, uint32_t epoch_id, uint64_t seq_off) -> size_t {
-        advance_to(tx_ms);
-        const double eff_tx = std::max(tx_ms, budget.last_event_time_ms());
-        const uint64_t guard_b = v1_guard_at(eff_tx);
-        // Preflight exact worst-case v1 repair wire cost (rep_payload_bytes + 4B session + 13B short_frame + udp_ip)
-        const size_t max_cost = rep_payload_bytes + 4u + 13u + arm.udp_ip_overhead_b;
-        if (!budget.can_spend_extra_at(eff_tx, max_cost, guard_b)) return 0u;
-
-        serval_stream_repair_header_t rh{};
-        if (serval_stream_encoder_emit_repair(enc, rep_buf.data(), rep_buf.size(), &rh) != SERVAL_STATUS_OK) {
-            return 0u;
-        }
-        size_t hw = 0u;
-        if (serval_stream_short_frame_serialize_repair(&rh, hdr_wire, sizeof(hdr_wire), &hw) != SERVAL_STATUS_OK) {
-            hw = 13u;
-        }
-        serval_stream_compact_frame_t parsed{};
-        size_t consumed = 0u;
-        if (serval_stream_short_frame_deserialize(hdr_wire, hw, &parsed, &consumed) != SERVAL_STATUS_OK) {
-            out.decoder_errors += 1u;
-        }
-
-        const size_t wire_cost = rep_payload_bytes + 4u + hw + arm.udp_ip_overhead_b;
-        if (!budget.try_spend_extra_at(eff_tx, wire_cost, guard_b)) return 0u;
-
-        const uint64_t rid = rep_seq_id++;
-        if (!ch.drop_repair(rid, eff_tx)) {
-            WireEvent ev{};
-            ev.arr_ms = eff_tx + ch.jitter_repair_ms(rid);
-            ev.push_ord = rx_push_ord++;
-            ev.is_repair = true;
-            ev.src_seq = static_cast<uint32_t>(seq_off);
-            ev.isolated_epoch = epoch_id;
-            ev.rep_hdr = rh;
-            ev.payload = rep_buf;
-            rx_heap.push(std::move(ev));
-        }
-        return wire_cost;
-    };
-
-    for (size_t fi = 0; fi < tr.frames.size(); ++fi) {
-        const auto& fr = tr.frames[fi];
-        const uint32_t p0 = ft.frame_first_pkt[fi];
-        const uint32_t n_pkts = static_cast<uint32_t>(fr.pkt_sizes.size());
-
-        if (fi % 4u == 0u) {
-            if (arm.engine == "B0_Isolated_EP") {
-                if (serval_stream_encoder_reset(enc, nullptr) != SERVAL_STATUS_OK) out.decoder_errors += 1u;
-                isolated_epoch += 1u;
-                local_seq_offset = p0;
-            }
-        }
-
-        uint32_t h_in_frame = 0u;
-        for (uint32_t k = 0; k < n_pkts; ++k) {
-            if (ft.pkt_tier[p0 + k] == 0u) ++h_in_frame;
-        }
-
-        bool emitted_mid_for_frame = false;
-        for (uint32_t k = 0; k < n_pkts; ++k) {
-            const uint32_t seq = p0 + k;
-            const uint64_t enc_seq = (arm.engine == "B0_Isolated_EP") ? (seq - local_seq_offset) : seq;
-            pkt_epoch[seq] = (arm.engine == "B0_Isolated_EP") ? isolated_epoch : 1u;
-
-            advance_before_src(ft.pkt_tx_ms[seq]);
-
-            if (arm.engine != "B0_Isolated_EP" && enc_seq >= ft.causal_win_w) {
-                if (serval_stream_encoder_advance_window(enc, enc_seq + 1u - ft.causal_win_w) != SERVAL_STATUS_OK) {
-                    out.decoder_errors += 1u;
-                }
-            }
-            if (serval_stream_encoder_add_source_packet(enc, enc_seq, src_slots[seq].data(), kSlotBytes) != SERVAL_STATUS_OK) {
-                out.decoder_errors += 1u;
-            }
-
-            size_t shw = 0u;
-            if (serval_stream_short_frame_serialize_source(enc_seq, hdr_wire, sizeof(hdr_wire), &shw) != SERVAL_STATUS_OK) {
-                shw = 5u;
-            }
-            // Matched transport framing: actual_len + 2B len16 + 4B session + short_frame_source (1..5B => 7..11B)
-            const size_t src_wire_b =
-                static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 4u + shw + arm.udp_ip_overhead_b;
-            pkt_src_wire_b[seq] = src_wire_b;
-
-            budget.release_source_at(ft.pkt_tx_ms[seq], ft.pkt_orig_media_len[seq], src_wire_b);
-
-            if (!sys_dropped[seq]) {
-                WireEvent ev{};
-                ev.arr_ms = sys_arr_ms[seq];
-                ev.push_ord = rx_push_ord++;
-                ev.is_repair = false;
-                ev.src_seq = seq;
-                ev.isolated_epoch = pkt_epoch[seq];
-                rx_heap.push(std::move(ev));
-            }
-
-            // B2_ZeroABI_v1_MidFrame / B2_ZeroABI_v1_NACK: strictly causal mid-frame emit using ONLY budget accrued up to `seq`!
-            const bool next_is_non_h = (k + 1u == n_pkts) || (ft.pkt_tier[p0 + k + 1u] != 0u);
-            if (is_b2_family && !emitted_mid_for_frame &&
-                h_in_frame > 0u && ft.pkt_tier[seq] == 0u && next_is_non_h) {
-                emitted_mid_for_frame = true;
-                const double next_src_tx =
-                    (seq + 1u < ft.total_src) ? ft.pkt_tx_ms[seq + 1u] : (ft.max_tx_ms + ft.dt_ms);
-                const double t_mid0 = std::clamp(
-                    ft.pkt_tx_ms[seq] + 0.05,
-                    budget.last_event_time_ms(),
-                    max_optional_tx_before(budget.last_event_time_ms(), next_src_tx));
-                advance_to(t_mid0);
-                const double eff_mid0 = std::max(t_mid0, budget.last_event_time_ms());
-                const uint64_t g_mid = v1_guard_at(eff_mid0);
-                const uint64_t avail_now = (budget.available_extra_at(eff_mid0) > g_mid)
-                                               ? (budget.available_extra_at(eff_mid0) - g_mid)
-                                               : 0u;
-                const uint64_t nack_res_mid = use_v1_nack
-                                                  ? static_cast<uint64_t>(0.30 * static_cast<double>(avail_now))
-                                                  : 0u;
-                const uint64_t spendable_mid = (avail_now > nack_res_mid) ? (avail_now - nack_res_mid) : 0u;
-                const uint64_t mid_target = static_cast<uint64_t>(std::llround(arm.alpha_mid * static_cast<double>(spendable_mid)));
-                uint64_t mid_spent = 0u;
-                uint32_t step = 0u;
-                while (mid_spent < mid_target) {
-                    const double t_em = std::clamp(
-                        t_mid0 + 0.05 * step,
-                        budget.last_event_time_ms(),
-                        max_optional_tx_before(budget.last_event_time_ms(), next_src_tx));
-                    const size_t c = emit_one_v1_repair(
-                        t_em, isolated_epoch, local_seq_offset);
-                    if (c == 0u) break;
-                    mid_spent += c;
-                    ++step;
-                }
-            }
-        }
-
-        const double next_frame_tx =
-            (fi + 1u < tr.frames.size()) ? ft.pkt_tx_ms[ft.frame_first_pkt[fi + 1u]] : (ft.max_tx_ms + ft.dt_ms);
-        const double frame_end_tx = std::clamp(
-            ft.pkt_tx_ms[p0 + n_pkts - 1u] + 0.10,
-            budget.last_event_time_ms(),
-            max_optional_tx_before(budget.last_event_time_ms(), next_frame_tx));
-        advance_to(frame_end_tx);
-
-        const bool is_mixed_frame = (h_in_frame > 0u && h_in_frame < n_pkts);
-        const bool emit_now =
-            (arm.engine == "B1_Rolling_EP") ||
-            (arm.engine == "B5_NACK_FEC_Hybrid") ||
-            (is_b2_family &&
-             (is_mixed_frame || ((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size()))) ||
-            (arm.engine == "B0_Isolated_EP" && (((fi + 1u) % 4u == 0u) || (fi + 1u == tr.frames.size())));
-
-        if (emit_now) {
-            const double eff_end = std::max(frame_end_tx, budget.last_event_time_ms());
-            const uint64_t g_end = v1_guard_at(eff_end);
-            const uint64_t avail_now = (budget.available_extra_at(eff_end) > g_end)
-                                           ? (budget.available_extra_at(eff_end) - g_end)
-                                           : 0u;
-            const uint64_t nack_reserve = use_v1_nack
-                                              ? static_cast<uint64_t>(0.35 * static_cast<double>(avail_now))
-                                              : 0u;
-            uint32_t step = 0u;
-            while (true) {
-                const double t_em = std::clamp(
-                    frame_end_tx + 0.05 * step,
-                    budget.last_event_time_ms(),
-                    max_optional_tx_before(budget.last_event_time_ms(), next_frame_tx));
-                advance_to(t_em);
-                const double eff_em = std::max(t_em, budget.last_event_time_ms());
-                const uint64_t g_em = v1_guard_at(eff_em);
-                const size_t est_cost = rep_payload_bytes + 4u + 13u + arm.udp_ip_overhead_b;
-                if (budget.available_extra_at(eff_em) < g_em + nack_reserve + est_cost) break;
-                const size_t c = emit_one_v1_repair(
-                    eff_em, isolated_epoch, local_seq_offset);
-                if (c == 0u) break;
-                ++step;
-            }
-        }
-    }
-
-    // Drain all remaining causal NACKs & PLI deadlines after final source frame, then flush late arrivals
-    advance_to(ft.max_tx_ms + arm.tau_ms + 4.0 * ft.dt_ms);
-    drain_rx_up_to(1e15);
-
-    serval_stream_encoder_destroy(enc);
-    serval_stream_decoder_destroy(dec);
-
-    score_video_playout(tr, ft, pkt_rec_ms, ctrl, budget, arm, out);
-    return out;
-}
-
-// ============================================================================
-// 2. Unmodified Serval v2 STREAM_R4 (`B3_Serval_v2_R4`)
+// 2. Unified Serval General Streaming (`B3_Serval_v2_R4`)
 // ============================================================================
 TrialOutcome run_trial_serval_v2_r4(
     const TraceSpec& tr,
@@ -1118,26 +765,26 @@ TrialOutcome run_trial_serval_v2_r4(
     }
 
     const uint32_t r4_w = snap_r4_window(ft.causal_win_w);
-    serval_v2_options_t enc_opts{}, dec_opts{};
-    (void)serval_stream_v2_config_default(&enc_opts, SERVAL_WIRE_V2_STREAM_R4);
-    (void)serval_stream_v2_config_default(&dec_opts, SERVAL_WIRE_V2_STREAM_R4);
-    enc_opts.role = SERVAL_V2_ROLE_ENCODER;
-    dec_opts.role = SERVAL_V2_ROLE_DECODER;
-    enc_opts.w = dec_opts.w = r4_w;
-    enc_opts.packet_bytes = dec_opts.packet_bytes = static_cast<uint32_t>(kSlotBytes);
-    enc_opts.session_epoch = dec_opts.session_epoch = seed;
+    serval_options_t enc_opts{}, dec_opts{};
+    serval_options_default(&enc_opts);
+    enc_opts.epoch = seed;
+    enc_opts.window_packets = r4_w;
+    enc_opts.max_packet_bytes = static_cast<uint32_t>(kSlotBytes);
+    enc_opts.fixed_size = 1u;
+    enc_opts.enable_priority = 0u;
+    dec_opts = enc_opts;
 
     size_t enc_ws_b = 0u, dec_ws_b = 0u;
-    (void)serval_stream_v2_encoder_workspace_bytes(&enc_opts, &enc_ws_b);
-    (void)serval_stream_v2_decoder_workspace_bytes(&dec_opts, &dec_ws_b);
+    (void)serval_encoder_workspace_bytes(&enc_opts, &enc_ws_b);
+    (void)serval_decoder_workspace_bytes(&dec_opts, &dec_ws_b);
     void* enc_ws = std::aligned_alloc(64u, ((enc_ws_b + 63u) / 64u) * 64u);
     void* dec_ws = std::aligned_alloc(64u, ((dec_ws_b + 63u) / 64u) * 64u);
 
-    serval_stream_v2_encoder_t* enc = nullptr;
-    serval_stream_v2_decoder_t* dec = nullptr;
-    if (serval_stream_v2_encoder_create(&enc_opts, enc_ws, enc_ws_b, &enc) != SERVAL_STATUS_OK ||
-        serval_stream_v2_decoder_create(&dec_opts, dec_ws, dec_ws_b, &dec) != SERVAL_STATUS_OK) {
-        std::fprintf(stderr, "[FATAL] serval_stream_v2_{encoder,decoder}_create failed\n");
+    serval_encoder_t* enc = nullptr;
+    serval_decoder_t* dec = nullptr;
+    if (serval_encoder_create(&enc_opts, enc_ws, enc_ws_b, &enc) != SERVAL_OK ||
+        serval_decoder_create(&dec_opts, dec_ws, dec_ws_b, &dec) != SERVAL_OK) {
+        std::fprintf(stderr, "[FATAL] serval_{encoder,decoder}_create failed\n");
         std::exit(2);
     }
 
@@ -1152,9 +799,9 @@ TrialOutcome run_trial_serval_v2_r4(
         uint64_t push_ord = 0u;
         bool is_repair = false;
         uint32_t src_seq = 0u;
-        uint64_t rep_ord = 0u;
-        uint64_t newest_seq = 0u;
-        std::array<uint8_t, kSlotBytes> payload{};
+        uint64_t newest_end = 0u;
+        std::array<uint8_t, kSlotBytes + 8u> wire{};
+        size_t wire_len = 0u;
     };
     struct V2EventCmp {
         bool operator()(const V2Event& a, const V2Event& b) const noexcept {
@@ -1178,20 +825,18 @@ TrialOutcome run_trial_serval_v2_r4(
     double last_drained_rx_ms = -1e18;
 
     auto drain_r4 = [&](double now_ms) {
-        uint64_t popped_seq = 0u;
-        size_t out_b = 0u;
-        while (serval_stream_v2_decoder_pop_recovered(
-                   dec, &popped_seq, nullptr, rec_buf.data(), rec_buf.size(), &out_b) == SERVAL_STATUS_OK) {
-            if (popped_seq < ft.total_src) {
-                if (out_b != kSlotBytes ||
-                    std::memcmp(rec_buf.data(), src_slots[popped_seq].data(), kSlotBytes) != 0) {
+        serval_packet_t pkt{};
+        while (serval_decoder_pop_recovered(dec, rec_buf.data(), rec_buf.size(), &pkt) == SERVAL_OK) {
+            if (pkt.seq < ft.total_src) {
+                if (pkt.bytes != kSlotBytes ||
+                    std::memcmp(rec_buf.data(), src_slots[pkt.seq].data(), kSlotBytes) != 0) {
                     out.verified_ok = false;
                     out.decoder_errors += 1u;
-                } else if (unique_verified[popped_seq] == 0u) {
-                    unique_verified[popped_seq] = 1u;
+                } else if (unique_verified[pkt.seq] == 0u) {
+                    unique_verified[pkt.seq] = 1u;
                     out.libserval_verified_pkts += 1u;
                 }
-                if (now_ms < pkt_rec_ms[popped_seq]) pkt_rec_ms[popped_seq] = now_ms;
+                if (now_ms < pkt_rec_ms[pkt.seq]) pkt_rec_ms[pkt.seq] = now_ms;
             }
         }
     };
@@ -1207,27 +852,23 @@ TrialOutcome run_trial_serval_v2_r4(
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
                 serval_status_t st =
-                    serval_stream_v2_decoder_add_source(dec, ev.src_seq, SERVAL_UEP_TIER_HIGH, src_slots[ev.src_seq].data(), kSlotBytes);
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                    serval_decoder_add_source(dec, ev.src_seq, SERVAL_HIGH, src_slots[ev.src_seq].data(), kSlotBytes);
+                if (st == SERVAL_DRAIN) {
                     drain_r4(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_source(dec, ev.src_seq, SERVAL_UEP_TIER_HIGH, src_slots[ev.src_seq].data(), kSlotBytes);
+                    st = serval_decoder_add_source(dec, ev.src_seq, SERVAL_HIGH, src_slots[ev.src_seq].data(), kSlotBytes);
                 }
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
-                    st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                if (st != SERVAL_OK && st != SERVAL_DUPLICATE && st != SERVAL_EXPIRED) {
                     out.decoder_errors += 1u;
                 }
             } else {
-                serval_status_t st = serval_stream_v2_decoder_add_repair(
-                    dec, ev.rep_ord, ev.newest_seq, ev.payload.data(), kSlotBytes);
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                serval_status_t st =
+                    serval_decoder_add_repair(dec, ev.newest_end, ev.wire.data(), ev.wire_len);
+                if (st == SERVAL_DRAIN) {
                     drain_r4(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_repair(
-                        dec, ev.rep_ord, ev.newest_seq, ev.payload.data(), kSlotBytes);
+                    st = serval_decoder_add_repair(dec, ev.newest_end, ev.wire.data(), ev.wire_len);
                 }
-                if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_NEED_MORE_PACKETS &&
-                    st != SERVAL_STATUS_DEPENDENT_REPAIR && st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE &&
-                    st != SERVAL_STATUS_DUPLICATE_PACKET && st != SERVAL_STATUS_CAPACITY_EXCEEDED) {
+                if (st == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
+                if (st < 0 && st != SERVAL_CAPACITY) {
                     out.decoder_errors += 1u;
                 }
             }
@@ -1257,7 +898,7 @@ TrialOutcome run_trial_serval_v2_r4(
         for (uint32_t k = 0; k < n_pkts; ++k) {
             const uint32_t seq = p0 + k;
             advance_before_src(ft.pkt_tx_ms[seq]);
-            if (serval_stream_v2_encoder_add_source(enc, seq, SERVAL_UEP_TIER_HIGH, src_slots[seq].data(), kSlotBytes) != SERVAL_STATUS_OK) {
+            if (serval_encoder_add_source(enc, seq, SERVAL_HIGH, src_slots[seq].data(), kSlotBytes) != SERVAL_OK) {
                 out.decoder_errors += 1u;
             }
             const size_t src_wire_b = static_cast<size_t>(ft.pkt_actual_len[seq]) + 2u + 8u + arm.udp_ip_overhead_b;
@@ -1287,10 +928,10 @@ TrialOutcome run_trial_serval_v2_r4(
             const double eff_tx = std::max(tx_ms, budget.last_event_time_ms());
             const uint64_t g_b = r4_guard_at(eff_tx);
             if (!budget.can_spend_extra_at(eff_tx, one_rep_wire, g_b)) break;
-            std::array<uint8_t, kSlotBytes> rbuf{};
-            size_t written = 0u;
-            if (serval_stream_v2_encoder_emit_repair(enc, repair_ord, rbuf.data(), rbuf.size(), &written) !=
-                SERVAL_STATUS_OK) {
+            std::array<uint8_t, kSlotBytes + 8u> rbuf{};
+            serval_request_t req{};
+            serval_frame_t rfr{};
+            if (serval_encoder_emit_repair(enc, req, rbuf.data(), rbuf.size(), &rfr) != SERVAL_OK) {
                 break;
             }
             if (!budget.try_spend_extra_at(eff_tx, one_rep_wire, g_b)) break;
@@ -1299,9 +940,9 @@ TrialOutcome run_trial_serval_v2_r4(
                 ev.arr_ms = eff_tx + ch.jitter_repair_ms(repair_ord);
                 ev.push_ord = rx_push_ord++;
                 ev.is_repair = true;
-                ev.rep_ord = repair_ord;
-                ev.newest_seq = newest_seq;
-                ev.payload = rbuf;
+                ev.newest_end = rfr.end;
+                ev.wire = rbuf;
+                ev.wire_len = rfr.bytes;
                 rx_heap.push(ev);
             }
             repair_ord += 1u;
@@ -1312,8 +953,8 @@ TrialOutcome run_trial_serval_v2_r4(
     advance_to(ft.max_tx_ms + arm.tau_ms + 4.0 * ft.dt_ms);
     drain_rx_up_to(1e15);
 
-    serval_stream_v2_encoder_destroy(enc);
-    serval_stream_v2_decoder_destroy(dec);
+    serval_encoder_destroy(enc);
+    serval_decoder_destroy(dec);
     std::free(enc_ws);
     std::free(dec_ws);
 
@@ -2100,8 +1741,8 @@ TrialOutcome run_trial_ew_rs(
     return out;
 }
 
-static bool verify_uep_recovered_pkt(serval_uep_tier_t got_tier,
-                                     serval_uep_tier_t exp_tier,
+static bool verify_uep_recovered_pkt(UnifiedPriorityTier got_tier,
+                                     UnifiedPriorityTier exp_tier,
                                      const uint8_t* got_data,
                                      size_t got_bytes,
                                      const std::vector<uint8_t>& exp_data) noexcept {
@@ -2110,48 +1751,82 @@ static bool verify_uep_recovered_pkt(serval_uep_tier_t got_tier,
 }
 
 struct V2UepPair {
-    serval_v2_options_t eopts{};
-    serval_v2_options_t dopts{};
+    serval_options_t eopts{};
+    serval_options_t dopts{};
     void* ews = nullptr;
     void* dws = nullptr;
-    serval_stream_v2_encoder_t* enc = nullptr;
-    serval_stream_v2_decoder_t* dec = nullptr;
+    serval_encoder_t* enc = nullptr;
+    serval_decoder_t* dec = nullptr;
+    bool is_gf8_mode = true;
 
-    void init(uint32_t w, uint32_t max_pkt_b, uint32_t law, uint32_t flags, uint64_t epoch) {
-        if (serval_stream_v2_config_default(&eopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK ||
-            serval_stream_v2_config_default(&dopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) {
-            std::fprintf(stderr, "[FATAL] SERVAL_WIRE_V2_STREAM_UEP config_default failed\n");
-            std::exit(2);
-        }
-        eopts.role = SERVAL_V2_ROLE_ENCODER;
-        dopts.role = SERVAL_V2_ROLE_DECODER;
-        eopts.w = dopts.w = w;
-        eopts.packet_bytes = dopts.packet_bytes = max_pkt_b;
-        eopts.u_cap = dopts.u_cap = 128u;
-        eopts.v_max = dopts.v_max = 256u;
-        eopts.reorder_capacity = dopts.reorder_capacity = 32u;
-        dopts.block_id = 1024u;  // Explicit SRTP/QUIC blackout jump allowance (`C2`: 150ms blackout can drop ~593 slices!)
-        eopts.coding_law = dopts.coding_law = law;
-        eopts.flags = dopts.flags = flags;
-        eopts.session_epoch = dopts.session_epoch = epoch;
+    void init(uint32_t w, uint32_t max_pkt_b, bool prefer_gf8, uint32_t u_cap_override, uint64_t epoch) {
+        serval_options_default(&eopts);
+        const uint32_t eff_w = prefer_gf8 ? std::clamp(w, 16u, 240u) : std::max(241u, std::min(w, 256u));
+        is_gf8_mode = (eff_w <= 240u);
+        eopts.epoch = epoch;
+        eopts.window_packets = eff_w;
+        eopts.max_packet_bytes = max_pkt_b;
+        eopts.max_active_erasures = std::min(u_cap_override, eff_w);
+        eopts.reorder_packets = 32u;
+        eopts.pending_repairs = 32u;
+        eopts.enable_priority = 1u;
+        eopts.fixed_size = 0u;
+        dopts = eopts;
 
         size_t ews_b = 0u, dws_b = 0u;
-        (void)serval_stream_v2_encoder_workspace_bytes(&eopts, &ews_b);
-        (void)serval_stream_v2_decoder_workspace_bytes(&dopts, &dws_b);
+        if (serval_encoder_workspace_bytes(&eopts, &ews_b) != SERVAL_OK ||
+            serval_decoder_workspace_bytes(&dopts, &dws_b) != SERVAL_OK) {
+            std::fprintf(stderr, "[FATAL] Priority UEP workspace_bytes failed\n");
+            std::exit(2);
+        }
         ews = std::aligned_alloc(64u, ((ews_b + 63u) / 64u) * 64u);
         dws = std::aligned_alloc(64u, ((dws_b + 63u) / 64u) * 64u);
-        if (serval_stream_v2_encoder_create(&eopts, ews, ews_b, &enc) != SERVAL_STATUS_OK ||
-            serval_stream_v2_decoder_create(&dopts, dws, dws_b, &dec) != SERVAL_STATUS_OK) {
-            std::fprintf(stderr, "[FATAL] SERVAL_WIRE_V2_STREAM_UEP create failed\n");
+        if (serval_encoder_create(&eopts, ews, ews_b, &enc) != SERVAL_OK ||
+            serval_decoder_create(&dopts, dws, dws_b, &dec) != SERVAL_OK) {
+            std::fprintf(stderr, "[FATAL] Priority UEP create failed\n");
             std::exit(2);
         }
     }
 
     ~V2UepPair() {
-        if (enc) serval_stream_v2_encoder_destroy(enc);
-        if (dec) serval_stream_v2_decoder_destroy(dec);
+        if (enc) serval_encoder_destroy(enc);
+        if (dec) serval_decoder_destroy(dec);
         std::free(ews);
         std::free(dws);
+    }
+
+    serval_status_t add_source(uint64_t seq, UnifiedPriorityTier tier, const uint8_t* data, size_t len) noexcept {
+        return serval_encoder_add_source(enc, seq, tier, data, len);
+    }
+
+    serval_status_t dec_add_source(uint64_t seq, UnifiedPriorityTier tier, const uint8_t* data, size_t len) noexcept {
+        return serval_decoder_add_source(dec, seq, tier, data, len);
+    }
+
+    serval_status_t emit_packed(uint64_t packed_ord, uint8_t* dst, size_t cap, size_t* out_written) noexcept {
+        serval_frame_t fr{};
+        const serval_request_t req = decode_packed_uep_request(packed_ord, is_gf8_mode);
+        const serval_status_t st = serval_encoder_emit_repair(enc, req, dst, cap, &fr);
+        if (out_written != nullptr) {
+            *out_written = fr.bytes;
+        }
+        return st;
+    }
+
+    serval_status_t dec_add_repair(uint64_t newest_seq, const uint8_t* wire, size_t wire_len) noexcept {
+        return serval_decoder_add_repair(dec, newest_seq + 1u, wire, wire_len);
+    }
+
+    serval_status_t pop_recovered(uint64_t* out_seq, UnifiedPriorityTier* out_tier,
+                                  uint8_t* dst, size_t cap, size_t* out_bytes) noexcept {
+        serval_packet_t pkt{};
+        const serval_status_t st = serval_decoder_pop_recovered(dec, dst, cap, &pkt);
+        if (st == SERVAL_OK) {
+            if (out_seq) *out_seq = pkt.seq;
+            if (out_tier) *out_tier = pkt.priority;
+            if (out_bytes) *out_bytes = pkt.bytes;
+        }
+        return st;
     }
 };
 
@@ -2207,10 +1882,7 @@ TrialOutcome run_trial_v2_uep_single(
     }
 
     const bool is_ep_varlen = (arm.engine == "E1_S1B_v2_VarLen_EP");
-    const uint32_t law =
-        (arm.engine == "E3_V2_UEP_3Tier_EGS") ? SERVAL_V2_LAW_UEP_3TIER_EGS
-                                             : SERVAL_V2_LAW_UEP_2TIER_EGS;
-    const uint32_t flags = 0u;
+    const bool prefer_gf8 = false;
     const uint32_t max_src_b = 1200u;
 
     std::vector<std::vector<uint8_t>> src_pkts(ft.total_src);
@@ -2231,7 +1903,7 @@ TrialOutcome run_trial_v2_uep_single(
         compute_causal_gap_detect_ms(sys_arr_ms, 1.0);
 
     V2UepPair pair;
-    pair.init(ft.causal_win_w, max_src_b, law, flags, seed);
+    pair.init(ft.causal_win_w, max_src_b, prefer_gf8, 128u, seed);
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
@@ -2261,7 +1933,7 @@ TrialOutcome run_trial_v2_uep_single(
 
     uint32_t leg_wi = 0u;
     uint32_t rep_counter = 0u;
-    std::vector<uint8_t> rep_tmp(1600u);
+    std::vector<uint8_t> rep_tmp(5120u);
     const uint64_t uep1_tail_guard_const = 96ULL + 8ULL * per_src_hdr;
     auto uep1_guard_at = [&](double t_ms) noexcept -> uint64_t {
         return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? uep1_tail_guard_const : 0ULL);
@@ -2282,12 +1954,11 @@ TrialOutcome run_trial_v2_uep_single(
     auto drain_uep = [&](double now_ms) {
         uint64_t pseq = 0u;
         size_t pbytes = 0u;
-        serval_uep_tier_t ptier = 0u;
-        while (serval_stream_v2_decoder_pop_recovered(
-                   pair.dec, &pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
+        UnifiedPriorityTier ptier = 0u;
+        while (pair.pop_recovered(&pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_OK) {
             if (pseq < ft.total_src) {
-                const serval_uep_tier_t exp_tier =
-                    is_ep_varlen ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[pseq];
+                const UnifiedPriorityTier exp_tier =
+                    is_ep_varlen ? static_cast<UnifiedPriorityTier>(kTierHigh) : ft.pkt_tier[pseq];
                 if (!verify_uep_recovered_pkt(ptier, exp_tier, rec_buf.data(), pbytes, src_pkts[pseq])) {
                     out.verified_ok = false;
                     out.decoder_errors += 1u;
@@ -2311,30 +1982,26 @@ TrialOutcome run_trial_v2_uep_single(
 
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
-                const serval_uep_tier_t tr = is_ep_varlen ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[ev.src_seq];
-                serval_status_t st = serval_stream_v2_decoder_add_source(
-                    pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                const UnifiedPriorityTier tr = is_ep_varlen ? static_cast<UnifiedPriorityTier>(kTierHigh) : ft.pkt_tier[ev.src_seq];
+                serval_status_t st = pair.dec_add_source(ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                if (st == SERVAL_DRAIN) {
                     drain_uep(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_source(
-                        pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                    st = pair.dec_add_source(ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
                 }
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
-                    st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                if (st != SERVAL_OK && st != SERVAL_DUPLICATE &&
+                    st != SERVAL_EXPIRED) {
                     out.decoder_errors += 1u;
                 }
             } else {
-                serval_status_t st = serval_stream_v2_decoder_add_repair(
-                    pair.dec, ev.rep_ord31, ev.newest_seq, ev.wire.data(), ev.wire.size());
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                serval_status_t st = pair.dec_add_repair(ev.newest_seq, ev.wire.data(), ev.wire.size());
+                if (st == SERVAL_DRAIN) {
                     drain_uep(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_repair(
-                        pair.dec, ev.rep_ord31, ev.newest_seq, ev.wire.data(), ev.wire.size());
+                    st = pair.dec_add_repair(ev.newest_seq, ev.wire.data(), ev.wire.size());
                 }
-                if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_NEED_MORE_PACKETS &&
-                    st != SERVAL_STATUS_DEPENDENT_REPAIR && st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE &&
-                    st != SERVAL_STATUS_DUPLICATE_PACKET && st != SERVAL_STATUS_CAPACITY_EXCEEDED) {
+                if (st == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
+                if (st != SERVAL_OK && st != SERVAL_EMPTY &&
+                    st != SERVAL_DEPENDENT && st != SERVAL_EXPIRED &&
+                    st != SERVAL_DUPLICATE && st != SERVAL_CAPACITY) {
                     out.decoder_errors += 1u;
                 }
             }
@@ -2380,12 +2047,12 @@ TrialOutcome run_trial_v2_uep_single(
         // E11: Non-mutating size query BEFORE emit so insufficient budget never burns row labels!
         size_t need_rw = 0u;
         const serval_status_t qst =
-            serval_stream_v2_encoder_emit_repair(pair.enc, ord, nullptr, 0u, &need_rw);
-        if (qst == SERVAL_STATUS_CAPACITY_EXCEEDED) {
+            pair.emit_packed(ord, nullptr, 0u, &need_rw);
+        if (qst == SERVAL_CAPACITY) {
             out.capacity_exceeded_events += 1u;
             return 0u;
         }
-        if (qst != SERVAL_STATUS_INVALID_SIZE || need_rw == 0u) {
+        if (qst != SERVAL_SIZE || need_rw == 0u) {
             return 0u;
         }
         const size_t est_cost = need_rw + 8u + arm.udp_ip_overhead_b;
@@ -2394,9 +2061,9 @@ TrialOutcome run_trial_v2_uep_single(
         }
         size_t rw = 0u;
         const serval_status_t est =
-            serval_stream_v2_encoder_emit_repair(pair.enc, ord, rep_tmp.data(), rep_tmp.size(), &rw);
-        if (est != SERVAL_STATUS_OK) {
-            if (est == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
+            pair.emit_packed(ord, rep_tmp.data(), rep_tmp.size(), &rw);
+        if (est != SERVAL_OK) {
+            if (est == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
             return 0u;
         }
         const size_t wire_cost = rw + 8u + arm.udp_ip_overhead_b;
@@ -2441,9 +2108,8 @@ TrialOutcome run_trial_v2_uep_single(
             advance_before_src(ft.pkt_tx_ms[seq]);
             if (ft.pkt_tier[seq] == 0u) ++h_in_frame;
 
-            const serval_uep_tier_t tr = is_ep_varlen ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[seq];
-            if (serval_stream_v2_encoder_add_source(
-                    pair.enc, seq, tr, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+            const UnifiedPriorityTier tr = is_ep_varlen ? static_cast<UnifiedPriorityTier>(kTierHigh) : ft.pkt_tier[seq];
+            if (pair.add_source(seq, tr, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_OK) {
                 out.decoder_errors += 1u;
             }
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
@@ -2683,11 +2349,11 @@ TrialOutcome run_trial_t10_framing(
 
     V2UepPair p0_stream, p1_stream;
     if (is_twin) {
-        p0_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x1111ULL);
-        p1_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x2222ULL);
+        p0_stream.init(ft.causal_win_w, 1200u, false, 128u, seed ^ 0x1111ULL);
+        p1_stream.init(ft.causal_win_w, 1200u, false, 128u, seed ^ 0x2222ULL);
     } else {
-        p0_stream.init(ft.causal_win_w, 1200u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x1111ULL);
-        p1_stream.init(ft.causal_win_w, 1000u, SERVAL_V2_LAW_UEP_2TIER_EGS, 0u, seed ^ 0x2222ULL);
+        p0_stream.init(ft.causal_win_w, 1200u, false, 128u, seed ^ 0x1111ULL);
+        p1_stream.init(ft.causal_win_w, 1000u, false, 128u, seed ^ 0x2222ULL);
     }
 
     CausalWireBudget budget{};
@@ -2720,7 +2386,7 @@ TrialOutcome run_trial_t10_framing(
     uint32_t rord0 = 0u, rord1 = 0u;
     uint64_t global_rep_id = 0u;
     int64_t last_lseq0 = -1, last_lseq1 = -1;
-    std::vector<uint8_t> rtmp(1600u);
+    std::vector<uint8_t> rtmp(5120u);
     const uint64_t dual_tail_guard_const = 96ULL + 8ULL * per_src_hdr;
     auto dual_guard_at = [&](double t_ms) noexcept -> uint64_t {
         return pli_headroom_b + ((t_ms < ft.max_tx_ms) ? dual_tail_guard_const : 0ULL);
@@ -2744,13 +2410,12 @@ TrialOutcome run_trial_t10_framing(
             auto drain_dual = [&](double now_ms) {
                 uint64_t plseq = 0u;
                 size_t pbytes = 0u;
-                serval_uep_tier_t ptier = 0u;
-                while (serval_stream_v2_decoder_pop_recovered(
-                           pr.dec, &plseq, &ptier, rbuf.data(), rbuf.size(), &pbytes) == SERVAL_STATUS_OK) {
+                UnifiedPriorityTier ptier = 0u;
+                while (pr.pop_recovered(&plseq, &ptier, rbuf.data(), rbuf.size(), &pbytes) == SERVAL_OK) {
                     if (plseq < l2g.size()) {
                         const uint32_t gseq = l2g[plseq];
-                        const serval_uep_tier_t exp_tier =
-                            is_twin ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[gseq];
+                        const UnifiedPriorityTier exp_tier =
+                            is_twin ? static_cast<UnifiedPriorityTier>(kTierHigh) : ft.pkt_tier[gseq];
                         if (!verify_uep_recovered_pkt(ptier, exp_tier, rbuf.data(), pbytes, src_pkts[gseq])) {
                             out.verified_ok = false;
                             out.decoder_errors += 1u;
@@ -2765,30 +2430,26 @@ TrialOutcome run_trial_t10_framing(
 
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.g_seq]) pkt_rec_ms[ev.g_seq] = ev.arr_ms;
-                const serval_uep_tier_t tr = is_twin ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[ev.g_seq];
-                serval_status_t st = serval_stream_v2_decoder_add_source(
-                    pr.dec, local_seq[ev.g_seq], tr, src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                const UnifiedPriorityTier tr = is_twin ? static_cast<UnifiedPriorityTier>(kTierHigh) : ft.pkt_tier[ev.g_seq];
+                serval_status_t st = pr.dec_add_source(local_seq[ev.g_seq], tr, src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
+                if (st == SERVAL_DRAIN) {
                     drain_dual(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_source(
-                        pr.dec, local_seq[ev.g_seq], tr, src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
+                    st = pr.dec_add_source(local_seq[ev.g_seq], tr, src_pkts[ev.g_seq].data(), src_pkts[ev.g_seq].size());
                 }
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
-                    st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                if (st != SERVAL_OK && st != SERVAL_DUPLICATE &&
+                    st != SERVAL_EXPIRED) {
                     out.decoder_errors += 1u;
                 }
             } else {
-                serval_status_t st = serval_stream_v2_decoder_add_repair(
-                    pr.dec, ev.rep_ord31, ev.newest_lseq, ev.wire.data(), ev.wire.size());
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                serval_status_t st = pr.dec_add_repair(ev.newest_lseq, ev.wire.data(), ev.wire.size());
+                if (st == SERVAL_DRAIN) {
                     drain_dual(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_repair(
-                        pr.dec, ev.rep_ord31, ev.newest_lseq, ev.wire.data(), ev.wire.size());
+                    st = pr.dec_add_repair(ev.newest_lseq, ev.wire.data(), ev.wire.size());
                 }
-                if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_NEED_MORE_PACKETS &&
-                    st != SERVAL_STATUS_DEPENDENT_REPAIR && st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE &&
-                    st != SERVAL_STATUS_DUPLICATE_PACKET && st != SERVAL_STATUS_CAPACITY_EXCEEDED) {
+                if (st == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
+                if (st != SERVAL_OK && st != SERVAL_EMPTY &&
+                    st != SERVAL_DEPENDENT && st != SERVAL_EXPIRED &&
+                    st != SERVAL_DUPLICATE && st != SERVAL_CAPACITY) {
                     out.decoder_errors += 1u;
                 }
             }
@@ -2822,18 +2483,18 @@ TrialOutcome run_trial_t10_framing(
         const uint64_t ord = (static_cast<uint64_t>(dir & 0x7u) << 56u) | static_cast<uint64_t>(ord31);
         size_t need_rw = 0u;
         const serval_status_t qst =
-            serval_stream_v2_encoder_emit_repair(pr.enc, ord, nullptr, 0u, &need_rw);
-        if (qst == SERVAL_STATUS_CAPACITY_EXCEEDED) {
+            pr.emit_packed(ord, nullptr, 0u, &need_rw);
+        if (qst == SERVAL_CAPACITY) {
             out.capacity_exceeded_events += 1u;
             return 0u;
         }
-        if (qst != SERVAL_STATUS_INVALID_SIZE || need_rw == 0u) return 0u;
+        if (qst != SERVAL_SIZE || need_rw == 0u) return 0u;
         if (!budget.can_spend_extra_at(eff_tx, need_rw + 9u + arm.udp_ip_overhead_b, g_b)) return 0u;
         size_t rw = 0u;
         const serval_status_t est =
-            serval_stream_v2_encoder_emit_repair(pr.enc, ord, rtmp.data(), rtmp.size(), &rw);
-        if (est != SERVAL_STATUS_OK) {
-            if (est == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
+            pr.emit_packed(ord, rtmp.data(), rtmp.size(), &rw);
+        if (est != SERVAL_OK) {
+            if (est == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
             return 0u;
         }
         const size_t wcost = rw + 9u + arm.udp_ip_overhead_b;
@@ -2867,9 +2528,8 @@ TrialOutcome run_trial_t10_framing(
             advance_before_src(ft.pkt_tx_ms[seq]);
             const uint8_t sid = stream_id[seq];
             V2UepPair& pr = (sid == 0u) ? p0_stream : p1_stream;
-            const serval_uep_tier_t tr = is_twin ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ft.pkt_tier[seq];
-            if (serval_stream_v2_encoder_add_source(
-                    pr.enc, local_seq[seq], tr, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+            const UnifiedPriorityTier tr = is_twin ? static_cast<UnifiedPriorityTier>(kTierHigh) : ft.pkt_tier[seq];
+            if (pr.add_source(local_seq[seq], tr, src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_OK) {
                 out.decoder_errors += 1u;
             }
             if (sid == 0u) { last_lseq0 = static_cast<int64_t>(local_seq[seq]); ++s0_in_f; }
@@ -2980,11 +2640,6 @@ TrialOutcome run_trial_r4_breakthrough(
     const CrnTimeChannel ch(ch_cfg, seed, ft.max_tx_ms, ft.mean_gap_ms);
     const R4SchedulerFeatures feat = features_for_r4_engine(arm.engine);
 
-    const uint32_t law =
-        feat.use_gf8_m1_schur
-            ? SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY
-            : (feat.ref_layer_3tier ? SERVAL_V2_LAW_UEP_3TIER_EGS : SERVAL_V2_LAW_UEP_2TIER_EGS);
-    const uint32_t flags = 0u;
     const uint32_t max_src_b = 1200u;
     const uint32_t max_w_cap = feat.use_gf8_m1_schur ? 240u : 256u;
     const uint32_t win_w = std::clamp<uint32_t>(std::max<uint32_t>(128u, ft.causal_win_w), 64u, max_w_cap);
@@ -3004,34 +2659,8 @@ TrialOutcome run_trial_r4_breakthrough(
     const std::vector<double> gap_detect_ms =
         compute_causal_gap_detect_ms(sys_arr_ms, 1.0);
 
-    // Increase u_cap/v_max to 192/384 so deep intra-IDR sliding parity windows never hit premature pivot eviction!
     V2UepPair pair;
-    if (serval_stream_v2_config_default(&pair.eopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK ||
-        serval_stream_v2_config_default(&pair.dopts, SERVAL_WIRE_V2_STREAM_UEP) != SERVAL_STATUS_OK) {
-        std::exit(2);
-    }
-    pair.eopts.role = SERVAL_V2_ROLE_ENCODER;
-    pair.dopts.role = SERVAL_V2_ROLE_DECODER;
-    pair.eopts.w = pair.dopts.w = win_w;
-    pair.eopts.packet_bytes = pair.dopts.packet_bytes = max_src_b;
-    pair.eopts.u_cap = pair.dopts.u_cap = 192u;
-    pair.eopts.v_max = pair.dopts.v_max = 384u;
-    pair.eopts.reorder_capacity = pair.dopts.reorder_capacity = 32u;
-    pair.dopts.block_id = 1024u;  // Explicit SRTP/QUIC blackout jump allowance (`C2`)
-    pair.eopts.coding_law = pair.dopts.coding_law = law;
-    pair.eopts.flags = pair.dopts.flags = flags;
-    pair.eopts.session_epoch = pair.dopts.session_epoch = seed;
-    {
-        size_t ews_b = 0u, dws_b = 0u;
-        (void)serval_stream_v2_encoder_workspace_bytes(&pair.eopts, &ews_b);
-        (void)serval_stream_v2_decoder_workspace_bytes(&pair.dopts, &dws_b);
-        pair.ews = std::aligned_alloc(64u, ((ews_b + 63u) / 64u) * 64u);
-        pair.dws = std::aligned_alloc(64u, ((dws_b + 63u) / 64u) * 64u);
-        if (serval_stream_v2_encoder_create(&pair.eopts, pair.ews, ews_b, &pair.enc) != SERVAL_STATUS_OK ||
-            serval_stream_v2_decoder_create(&pair.dopts, pair.dws, dws_b, &pair.dec) != SERVAL_STATUS_OK) {
-            std::exit(2);
-        }
-    }
+    pair.init(win_w, max_src_b, feat.use_gf8_m1_schur, 192u, seed);
 
     CausalWireBudget budget{};
     budget.init(arm.fec_overhead_ratio);
@@ -3060,7 +2689,7 @@ TrialOutcome run_trial_r4_breakthrough(
     double last_drained_rx_ms = -1e18;
 
     uint32_t rep_counter = 0u;
-    std::vector<uint8_t> rep_tmp(1600u);
+    std::vector<uint8_t> rep_tmp(5120u);
 
     // R4-A2 & E10: Exact ARQ slack gate s_arq = tau - RTT - 5.5 ms with causal running EWMA frame-size pool
     // (ZERO clip bitrate_mbps lookahead and ZERO ft.max_tx_ms end-of-trace lookahead!)
@@ -3091,9 +2720,8 @@ TrialOutcome run_trial_r4_breakthrough(
     auto drain_uep = [&](double now_ms) {
         uint64_t pseq = 0u;
         size_t pbytes = 0u;
-        serval_uep_tier_t ptier = 0u;
-        while (serval_stream_v2_decoder_pop_recovered(
-                   pair.dec, &pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_STATUS_OK) {
+        UnifiedPriorityTier ptier = 0u;
+        while (pair.pop_recovered(&pseq, &ptier, rec_buf.data(), rec_buf.size(), &pbytes) == SERVAL_OK) {
             if (pseq < ft.total_src) {
                 if (!verify_uep_recovered_pkt(ptier, ft.pkt_tier[pseq], rec_buf.data(), pbytes, src_pkts[pseq])) {
                     out.verified_ok = false;
@@ -3118,30 +2746,26 @@ TrialOutcome run_trial_r4_breakthrough(
 
             if (!ev.is_repair) {
                 if (ev.arr_ms < pkt_rec_ms[ev.src_seq]) pkt_rec_ms[ev.src_seq] = ev.arr_ms;
-                const serval_uep_tier_t tr = ft.pkt_tier[ev.src_seq];
-                serval_status_t st = serval_stream_v2_decoder_add_source(
-                    pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                const UnifiedPriorityTier tr = ft.pkt_tier[ev.src_seq];
+                serval_status_t st = pair.dec_add_source(ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                if (st == SERVAL_DRAIN) {
                     drain_uep(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_source(
-                        pair.dec, ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
+                    st = pair.dec_add_source(ev.src_seq, tr, src_pkts[ev.src_seq].data(), src_pkts[ev.src_seq].size());
                 }
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DUPLICATE_PACKET &&
-                    st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE) {
+                if (st != SERVAL_OK && st != SERVAL_DUPLICATE &&
+                    st != SERVAL_EXPIRED) {
                     out.decoder_errors += 1u;
                 }
             } else {
-                serval_status_t st = serval_stream_v2_decoder_add_repair(
-                    pair.dec, ev.rep_ord31, ev.newest_seq, ev.wire.data(), ev.wire.size());
-                if (st == SERVAL_STATUS_NEED_DRAIN) {
+                serval_status_t st = pair.dec_add_repair(ev.newest_seq, ev.wire.data(), ev.wire.size());
+                if (st == SERVAL_DRAIN) {
                     drain_uep(ev.arr_ms);
-                    st = serval_stream_v2_decoder_add_repair(
-                        pair.dec, ev.rep_ord31, ev.newest_seq, ev.wire.data(), ev.wire.size());
+                    st = pair.dec_add_repair(ev.newest_seq, ev.wire.data(), ev.wire.size());
                 }
-                if (st == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
-                if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_NEED_MORE_PACKETS &&
-                    st != SERVAL_STATUS_DEPENDENT_REPAIR && st != SERVAL_STATUS_EXPIRED_UNRECOVERABLE &&
-                    st != SERVAL_STATUS_DUPLICATE_PACKET && st != SERVAL_STATUS_CAPACITY_EXCEEDED) {
+                if (st == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
+                if (st != SERVAL_OK && st != SERVAL_EMPTY &&
+                    st != SERVAL_DEPENDENT && st != SERVAL_EXPIRED &&
+                    st != SERVAL_DUPLICATE && st != SERVAL_CAPACITY) {
                     out.decoder_errors += 1u;
                 }
             }
@@ -3209,12 +2833,12 @@ TrialOutcome run_trial_r4_breakthrough(
             static_cast<uint64_t>(ord31);
         size_t need_rw = 0u;
         const serval_status_t qst =
-            serval_stream_v2_encoder_emit_repair(pair.enc, ord, nullptr, 0u, &need_rw);
-        if (qst == SERVAL_STATUS_CAPACITY_EXCEEDED) {
+            pair.emit_packed(ord, nullptr, 0u, &need_rw);
+        if (qst == SERVAL_CAPACITY) {
             out.capacity_exceeded_events += 1u;
             return 0u;
         }
-        if (qst != SERVAL_STATUS_INVALID_SIZE || need_rw == 0u) {
+        if (qst != SERVAL_SIZE || need_rw == 0u) {
             return 0u;
         }
         const size_t est_cost = need_rw + 8u + arm.udp_ip_overhead_b;
@@ -3223,9 +2847,9 @@ TrialOutcome run_trial_r4_breakthrough(
         }
         size_t rw = 0u;
         const serval_status_t est =
-            serval_stream_v2_encoder_emit_repair(pair.enc, ord, rep_tmp.data(), rep_tmp.size(), &rw);
-        if (est != SERVAL_STATUS_OK) {
-            if (est == SERVAL_STATUS_CAPACITY_EXCEEDED) out.capacity_exceeded_events += 1u;
+            pair.emit_packed(ord, rep_tmp.data(), rep_tmp.size(), &rw);
+        if (est != SERVAL_OK) {
+            if (est == SERVAL_CAPACITY) out.capacity_exceeded_events += 1u;
             return 0u;
         }
         const size_t wire_cost = rw + 8u + arm.udp_ip_overhead_b;
@@ -3320,8 +2944,7 @@ TrialOutcome run_trial_r4_breakthrough(
             const uint32_t seq = p0 + k;
             advance_before_src(ft.pkt_tx_ms[seq]);
 
-            if (serval_stream_v2_encoder_add_source(
-                    pair.enc, seq, ft.pkt_tier[seq], src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_STATUS_OK) {
+            if (pair.add_source(seq, ft.pkt_tier[seq], src_pkts[seq].data(), src_pkts[seq].size()) != SERVAL_OK) {
                 out.decoder_errors += 1u;
             }
             const size_t src_w = static_cast<size_t>(ft.pkt_actual_len[seq]) + per_src_hdr;
@@ -3708,8 +3331,8 @@ int main(int argc, char** argv) {
     {
         // Self-check (S2-P1-2): tier mismatch alone must fail verification even when payload bytes match.
         const std::vector<uint8_t> probe = {0x11u, 0x22u, 0x33u};
-        if (!verify_uep_recovered_pkt(SERVAL_UEP_TIER_HIGH, SERVAL_UEP_TIER_HIGH, probe.data(), probe.size(), probe) ||
-            verify_uep_recovered_pkt(SERVAL_UEP_TIER_LOW, SERVAL_UEP_TIER_HIGH, probe.data(), probe.size(), probe)) {
+        if (!verify_uep_recovered_pkt(kTierHigh, kTierHigh, probe.data(), probe.size(), probe) ||
+            verify_uep_recovered_pkt(kTierLow, kTierHigh, probe.data(), probe.size(), probe)) {
             std::fprintf(stderr, "[FATAL] verify_uep_recovered_pkt tier self-check failed!\n");
             return 2;
         }
@@ -3836,7 +3459,7 @@ int main(int argc, char** argv) {
                            j.arm.engine.rfind("E11_R4_", 0) == 0) {
                     cur = run_trial_r4_breakthrough(tr, ch_cfg, j.arm, trial_seed);
                 } else {
-                    cur = run_trial_serval_v1(tr, ch_cfg, j.arm, trial_seed);
+                    cur = run_trial_serval_v2_r4(tr, ch_cfg, j.arm, trial_seed);
                 }
 
                 if (!cur.verified_ok) any_verify_fail.store(true, std::memory_order_relaxed);
@@ -3996,6 +3619,6 @@ int main(int argc, char** argv) {
            "libserval_verified_pkts,sim_verified_pkts,bit_exact_checks,capacity_exceeded,decoder_errors,seed_receipts,verified,git_sha,bin_sha256\n";
     for (const auto& r : row_outputs) out << r;
     std::printf("[OK] Evaluated %zu jobs across %u threads (%s) — 0 final/chronological/backdated overshoots, 0 decoder errors, 100%% memcmp verified (isa=%s, sha=%s, bin=%s)\n",
-                jobs.size(), num_threads, out_csv.c_str(), serval_active_isa_name(), SERVAL_GIT_SHA, bin_sha.c_str());
+                jobs.size(), num_threads, out_csv.c_str(), unified_active_isa_name(), SERVAL_GIT_SHA, bin_sha.c_str());
     return 0;
 }

@@ -12,18 +12,91 @@
 //   - Exact R4/R6 frequency & coefficient evaluators
 //   - Exact T32/T64 shifted-Cauchy & 1-byte marker tables (constexpr, 0 .init_array)
 //   - Planar SIMD-dispatched packet arithmetic (KernelTable across all 7 ISA tiers)
-//   - Unified 160-byte serval_v2_options_t validation & defaults
+//   - Unified 160-byte InternalStreamOptions validation & defaults
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
-#include "cheetah_rateless/dispatch.hpp"
-#include "cheetah_rateless/tower.hpp"
-#include "internal/cheetah_compiler.hpp"
+#include "internal/serval_cpuid.hpp"
+#include "internal/core/tower.hpp"
+#include "internal/serval_compiler.hpp"
 #include "internal/kernels/kernels.hpp"
-#include "serval/serval_c.h"
+#include "serval/serval.h"
+
+
+// Internal compatibility constants & types mapping cleanly to public serval/serval.h.
+using serval_uep_tier_t = serval_priority_t;
+inline constexpr serval_uep_tier_t SERVAL_UEP_TIER_HIGH = SERVAL_HIGH;
+inline constexpr serval_uep_tier_t SERVAL_UEP_TIER_MID  = SERVAL_MED;
+inline constexpr serval_uep_tier_t SERVAL_UEP_TIER_LOW  = SERVAL_LOW;
+
+inline constexpr serval_status_t SERVAL_STATUS_OK                    = SERVAL_OK;
+inline constexpr serval_status_t SERVAL_STATUS_NEED_MORE_PACKETS     = SERVAL_EMPTY;
+inline constexpr serval_status_t SERVAL_STATUS_NEED_DRAIN            = SERVAL_DRAIN;
+inline constexpr serval_status_t SERVAL_STATUS_DEFERRED              = SERVAL_DEFERRED;
+inline constexpr serval_status_t SERVAL_STATUS_DUPLICATE_PACKET      = SERVAL_DUPLICATE;
+inline constexpr serval_status_t SERVAL_STATUS_DEPENDENT_REPAIR      = SERVAL_DEPENDENT;
+inline constexpr serval_status_t SERVAL_STATUS_EXPIRED_UNRECOVERABLE = SERVAL_EXPIRED;
+inline constexpr serval_status_t SERVAL_STATUS_INVALID_ARGUMENT      = SERVAL_INVALID;
+inline constexpr serval_status_t SERVAL_STATUS_INVALID_SIZE          = SERVAL_SIZE;
+inline constexpr serval_status_t SERVAL_STATUS_BAD_ALIGNMENT         = SERVAL_ALIGNMENT;
+inline constexpr serval_status_t SERVAL_STATUS_WORKSPACE_TOO_SMALL   = SERVAL_SIZE;
+inline constexpr serval_status_t SERVAL_STATUS_CAPACITY_EXCEEDED     = SERVAL_CAPACITY;
+inline constexpr serval_status_t SERVAL_STATUS_INCONSISTENT_EQUATION = SERVAL_INCONSISTENT;
+inline constexpr serval_status_t SERVAL_STATUS_UNSUPPORTED           = SERVAL_UNSUPPORTED;
+inline constexpr serval_status_t SERVAL_STATUS_EXHAUSTED             = SERVAL_EXHAUSTED;
+
+inline constexpr uint32_t SERVAL_V2_ISA_AUTO      = SERVAL_AUTO;
+inline constexpr uint32_t SERVAL_ISA_AVX512_GFNI  = SERVAL_AVX512_GFNI;
+
+using serval_wire_profile_t = uint32_t;
+inline constexpr serval_wire_profile_t SERVAL_WIRE_V2_STREAM_R4  = 2u;
+inline constexpr serval_wire_profile_t SERVAL_WIRE_V2_STREAM_T32 = 3u;
+inline constexpr serval_wire_profile_t SERVAL_WIRE_V2_STREAM_UEP = 101u;
+
+inline constexpr uint32_t SERVAL_V2_ROLE_UNSPECIFIED = 0u;
+inline constexpr uint32_t SERVAL_V2_ROLE_ENCODER     = 1u;
+inline constexpr uint32_t SERVAL_V2_ROLE_DECODER     = 2u;
+
+inline constexpr uint32_t SERVAL_V2_LAW_DEFAULT             = 0u;
+inline constexpr uint32_t SERVAL_V2_LAW_R4_D5               = 1u;
+inline constexpr uint32_t SERVAL_V2_LAW_R6_ORTHO            = 2u;
+inline constexpr uint32_t SERVAL_V2_LAW_UEP_2TIER_EGS       = 10u;
+inline constexpr uint32_t SERVAL_V2_LAW_UEP_3TIER_EGS       = 11u;
+inline constexpr uint32_t SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY = 12u;
+inline constexpr uint32_t SERVAL_V2_LAW_UEP_GF16_CAUCHY     = 13u;
+inline constexpr uint32_t SERVAL_V2_LAW_UEP_GF32_CAUCHY     = 15u;
+
+inline constexpr uint32_t SERVAL_V2_FLAG_LAZY_FULL_SCAN         = 1u << 0u;
+inline constexpr uint32_t SERVAL_V2_FLAG_REF_SHAKE128           = 1u << 1u;
+inline constexpr uint32_t SERVAL_V2_FLAG_M2_LAZY_HORIZON        = 1u << 2u;
+inline constexpr uint32_t SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK = 1u << 3u;
+inline constexpr uint32_t SERVAL_V2_FLAG_FRAMED_VARLEN          = 1u << 4u;
+inline constexpr uint32_t SERVAL_V2_FLAG_FIXED_PADDED           = 1u << 5u;
+
+struct InternalStreamOptions {
+    serval_wire_profile_t profile = SERVAL_WIRE_V2_STREAM_R4;
+    uint32_t role = SERVAL_V2_ROLE_UNSPECIFIED;
+    uint32_t flags = 0u;
+    uint32_t isa = SERVAL_AUTO;
+    uint32_t w = 128u;
+    uint32_t packet_bytes = 1408u;       // coded bytes (or max_packet_bytes on T32/UEP)
+    uint32_t max_source_bytes = 1408u;   // user max_packet_bytes
+    uint32_t fixed_size = 0u;
+    uint32_t coding_law = SERVAL_V2_LAW_DEFAULT;
+    uint32_t attempt = 0u;
+    uint32_t u_cap = 256u;
+    uint32_t v_max = 512u;
+    uint32_t reorder_capacity = 64u;
+    uint32_t pending_capacity = 64u;
+    uint64_t session_epoch = 0u;
+    uint64_t source_id = 0u;
+    uint64_t block_id = 0u;
+    uint8_t  code_seed[32]{};
+};
 
 namespace serval::v2 {
 
@@ -129,6 +202,40 @@ inline void store_be16(uint8_t* p, uint16_t v) noexcept {
     p[1] = static_cast<uint8_t>(v & 0xFFu);
 }
 
+[[nodiscard]] inline uint64_t load_be64(const uint8_t* p) noexcept {
+    return (static_cast<uint64_t>(p[0]) << 56u) |
+           (static_cast<uint64_t>(p[1]) << 48u) |
+           (static_cast<uint64_t>(p[2]) << 40u) |
+           (static_cast<uint64_t>(p[3]) << 32u) |
+           (static_cast<uint64_t>(p[4]) << 24u) |
+           (static_cast<uint64_t>(p[5]) << 16u) |
+           (static_cast<uint64_t>(p[6]) << 8u) |
+           static_cast<uint64_t>(p[7]);
+}
+
+inline void store_be64(uint8_t* p, uint64_t v) noexcept {
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        p[i] = static_cast<uint8_t>((v >> (56u - 8u * i)) & 0xFFu);
+    }
+}
+
+[[nodiscard]] inline uint32_t cauchy_coeff_gf32(const serval::Gf16LogExpTables& tbl,
+                                                uint32_t k,
+                                                uint64_t source_seq) noexcept {
+    const uint32_t x_k = 0x80000000u | (k & 0x7FFFFFFFu);
+    const uint32_t y_s = static_cast<uint32_t>(source_seq) & 0x7FFFFFFFu;
+    return serval::gf32_inv_log_with_tables(x_k ^ y_s, tbl);
+}
+
+[[nodiscard]] constexpr uint32_t cauchy_coeff_gf32(uint32_t k, uint64_t source_seq) noexcept {
+    const uint32_t x_k = 0x80000000u | (k & 0x7FFFFFFFu);
+    const uint32_t y_s = static_cast<uint32_t>(source_seq) & 0x7FFFFFFFu;
+    if (std::is_constant_evaluated()) {
+        return serval::gf32_inv(x_k ^ y_s);
+    }
+    return serval::gf32_inv_log(x_k ^ y_s);
+}
+
 // ============================================================================
 // 2. Non-AES Cryptographic PRFs: SipHash-2-4, SHAKE128, SHA-256 & HKDF-SHA256
 // ============================================================================
@@ -148,42 +255,11 @@ void hkdf_sha256(const uint8_t* salt,
                  size_t okm_len) noexcept;
 
 // ============================================================================
-// 3. Artin-Schreier Tower GF(2^8) -> GF(2^16) -> GF(2^32) -> GF(2^64)
-//    Base GF(2^8) = 0x11D, GF(2^16) = u^2+u+0x20, GF(2^32) = v^2+v+0x2000,
-//    GF(2^64) = w^2 + w + 0x20000000 (gamma = 0x20000000).
+// 3. Artin-Schreier Tower GF(2^8) -> GF(2^16) -> GF(2^32)
+//    Base GF(2^8) = 0x11D, GF(2^16) = u^2+u+0x20, GF(2^32) = v^2+v+0x2000.
 // ============================================================================
 
-inline constexpr uint32_t kTower64Gamma = 0x20000000u;
 inline constexpr uint32_t kT32ShiftT = 0x80000000u;
-inline constexpr uint64_t kT64ShiftT = uint64_t{1u} << 63u;
-
-[[nodiscard]] constexpr uint64_t gf64_mul(uint64_t a, uint64_t b) noexcept {
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32u);
-    const uint32_t b0 = static_cast<uint32_t>(b);
-    const uint32_t b1 = static_cast<uint32_t>(b >> 32u);
-    const uint32_t p0 = serval::gf32_mul(a0, b0);
-    const uint32_t p1 = serval::gf32_mul(kTower64Gamma, serval::gf32_mul(a1, b1));
-    const uint32_t p2 = serval::gf32_mul(a0 ^ a1, b0 ^ b1);
-    const uint32_t lo = p0 ^ p1;
-    const uint32_t hi = p0 ^ p2;
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
-}
-
-[[nodiscard]] constexpr uint64_t gf64_inv(uint64_t a) noexcept {
-    if (a == 0u) {
-        return 0u;
-    }
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32u);
-    // Artin-Schreier norm N(a0 + w*a1) = a0*(a0^a1) ^ gamma * a1^2 in GF(2^32).
-    const uint32_t norm = serval::gf32_mul(a0, a0 ^ a1) ^
-                          serval::gf32_mul(kTower64Gamma, serval::gf32_square(a1));
-    const uint32_t inv_norm = serval::gf32_inv(norm);
-    const uint32_t lo = serval::gf32_mul(a0 ^ a1, inv_norm);
-    const uint32_t hi = serval::gf32_mul(a1, inv_norm);
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
-}
 
 // Fast runtime GF(2^16) & GF(2^32) helpers using canonical g = 0x0104 exp/log table.
 [[nodiscard]] inline uint16_t gf16_pow_fast(uint16_t base, uint32_t exp) noexcept {
@@ -200,16 +276,21 @@ inline constexpr uint64_t kT64ShiftT = uint64_t{1u} << 63u;
 }
 
 // Multiply GF(2^32) scalar by GF(2^16) scalar (subfield action on lo16 & hi16).
-[[nodiscard]] inline uint32_t gf32_mul_gf16(uint32_t a32, uint16_t b16) noexcept {
-    const uint16_t lo = serval::gf16_mul_log(static_cast<uint16_t>(a32), b16);
-    const uint16_t hi = serval::gf16_mul_log(static_cast<uint16_t>(a32 >> 16u), b16);
+[[nodiscard]] inline uint32_t gf32_mul_gf16(const serval::Gf16LogExpTables& tbl,
+                                            uint32_t a32,
+                                            uint16_t b16) noexcept {
+    const uint16_t lo = serval::gf16_mul_log(tbl, static_cast<uint16_t>(a32), b16);
+    const uint16_t hi = serval::gf16_mul_log(tbl, static_cast<uint16_t>(a32 >> 16u), b16);
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
 }
 
-// Exact constexpr lookup tables for T32, T64, and 1-byte variable-length marker (0 .init_array).
+[[nodiscard]] inline uint32_t gf32_mul_gf16(uint32_t a32, uint16_t b16) noexcept {
+    return gf32_mul_gf16(serval::gf16_log_exp_tables(), a32, b16);
+}
+
+// Exact constexpr lookup tables for T32 and 1-byte variable-length marker (0 .init_array).
 struct TinyTables {
     uint32_t c32[128]{};
-    uint64_t c64[128]{};
     uint8_t marker_inv_aes[128]{};
 };
 
@@ -217,7 +298,6 @@ constexpr TinyTables make_tiny_tables() noexcept {
     TinyTables t{};
     for (uint32_t z = 0u; z < 128u; ++z) {
         t.c32[z] = serval::gf32_inv(kT32ShiftT ^ z);
-        t.c64[z] = gf64_inv(kT64ShiftT ^ static_cast<uint64_t>(z));
         t.marker_inv_aes[z] = serval::gf8_inv(static_cast<uint8_t>(0x80u ^ z));
     }
     return t;
@@ -225,8 +305,12 @@ constexpr TinyTables make_tiny_tables() noexcept {
 
 inline constexpr TinyTables kTinyTables = make_tiny_tables();
 static_assert(serval::gf32_mul(kT32ShiftT ^ 0u, kTinyTables.c32[0]) == 1u);
-static_assert(gf64_mul(kT64ShiftT ^ 127u, kTinyTables.c64[127]) == 1u);
 static_assert(serval::gf8_mul(0x80u ^ 42u, kTinyTables.marker_inv_aes[42]) == 1u);
+
+static_assert(cauchy_coeff_gf32(60u, 4121u) == 0xc398e5b6u);
+static_assert(cauchy_coeff_gf32(60u, 12791u) == 0x9af17028u);
+static_assert(cauchy_coeff_gf32(61u, 4121u) == 0x97354cc2u);
+static_assert(cauchy_coeff_gf32(61u, 12791u) == 0x8c06fa19u);
 
 // ============================================================================
 // 4. R4 / R6 Profile Parameters & Exact Coefficient Evaluators
@@ -315,26 +399,16 @@ SERVAL_NOINLINE void packet_mul_add_gf32(const serval::KernelTable& kt,
                                          size_t coded_bytes) noexcept;
 
 // ============================================================================
-// 6. Unified Options Defaults & Stream Validation
+// 6. Internal Stream Options Validation
 // ============================================================================
 
-inline constexpr serval_wire_profile_t kWireV2StreamUep = SERVAL_WIRE_V2_STREAM_UEP;
-static_assert(kWireV2StreamUep == 101u, "UEP profile ID mismatch");
-
-namespace detail {
-[[nodiscard]] const char* wire_profile_name_impl(serval_wire_profile_t profile) noexcept;
-}  // namespace detail
 [[nodiscard]] inline constexpr uint32_t effective_uep_law(uint32_t coding_law) noexcept {
     return (coding_law == SERVAL_V2_LAW_DEFAULT)
                ? static_cast<uint32_t>(SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY)
                : coding_law;
 }
 
-[[nodiscard]] serval_status_t stream_config_default(serval_v2_options_t* out_opts,
-                                                    serval_wire_profile_t profile,
-                                                    bool experimental_enabled) noexcept;
-[[nodiscard]] serval_status_t validate_stream_options(const serval_v2_options_t* opts,
-                                                      uint32_t expected_role,
-                                                      bool experimental_enabled) noexcept;
+[[nodiscard]] serval_status_t validate_stream_options(const InternalStreamOptions* opts,
+                                                      uint32_t expected_role = SERVAL_V2_ROLE_UNSPECIFIED) noexcept;
 
 }  // namespace serval::v2

@@ -1,91 +1,85 @@
 # How Serval Works — A 5-Minute Mathematical Tour
 
-Serval is a versioned dual-generation **causal sliding-window streaming erasure-coding** library spanning **Serval v1 (`SERVAL_WIRE_V1 = 0`, frozen wire format)** and opt-in **Serval v2** streaming profiles:
+Serval is a unified **causal sliding-window streaming erasure-coding** library behind `#include <serval/serval.h>` and `#include <serval/serval.hpp>`. Given a live packet stream $`D_0, D_1, \dots`$ with window width $`1 \le W \le 16{,}384`$, configured maximum payload $`1 \le S_{\max} \le 65{,}536`$ B, and individual packet payloads $`0 \le \ell_s \le S_{\max}`$, `serval_options_t` routes transparently across three algebraic streaming regimes (in strict precedence order: **Priority** $`\to`$ **Tiny `T32`** $`\to`$ **General**) sharing one 32-bit binary finite-field tower:
 
-- **Serval v1 — Causal Subspace-Cauchy Sliding-Window Streaming:** Protects a live stream across a rolling window $`16 \le W \le 16{,}384`$ with **zero block-buffering delay** via origin-translated subspace-Cauchy chunk transforms and a three-stage causal decoder (`GF(2^16)` default or `GF(2^32)`).
-- **v2 Streaming (`R4`/`R6` + `M2-DEC`, `T32`, `T64`, `STREAM_UEP`):** Adds linear-window steady-state odd-DFT + polynomial-moment streaming (`R4`/`R6` decoded by rectangular RREF `M2-DEC`), 67-byte variable-length tiny-packet burst codecs (`T32` / opt-in experimental exact-MDS `GF(2^64)` `T64`) backed by machine-checked Lean 4 trace-mismatch nonsingularity proofs within the **27-theorem Lean 4 formalization** ([proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)), and first-class variable-length multi-tier Unequal Error Protection (`STREAM_UEP`) with two-stage H-first Schur decoding and Jeff Reid self-reciprocal Reed–Solomon cohorts.
+| Streaming Regime | Selection Rule (`serval_options_t`) | Active Field(s) | Algebraic Law & Recovery Guarantee |
+| :--- | :--- | :---: | :--- |
+| **3-Tier Variable-Length Priority Media** | `enable_priority == 1` ($`16 \le W \le 256`$, $`1 \le S_{\max} \le 16{,}383`$ B) | $`\mathbb{F}_{2^8}`$ (`0x11D`), $`\mathbb{F}_{2^{16}}`$, or promoted $`\mathbb{F}_{2^{32}}`$ | Unpadded planar slots + `20 B` `CRC-16/CCITT`-protected headers + nested `SERVAL_HIGH`/`SERVAL_MED`/`SERVAL_LOW` Expanding-Generator-Submatrix (EGS) equations, two-stage H-first Schur RREF decoding, and automatic lossless $`\mathbb{F}_{2^8} \to \mathbb{F}_{2^{32}}`$ tail/overflow promotion. |
+| **Automatic 67-Byte Tiny Framing (`T32`)** | `enable_priority == 0`, $`1 \le S_{\max} \le 64`$ B, and $`1 \le W \le 128`$ | $`\mathbb{F}_{2^{32}}`$ body + $`\mathbb{F}_{2^8}`$ flag | 67-byte shifted-Cauchy repairs ($`T_{32} = \mathtt{0x80000000}`$) + 1-byte `0x11D` $`\mathbb{F}_{2^8}`$-inverse length-flag marker (`0..64 B` unpadded), continuous label renewal, and Lean-certified $`\mathbb{F}_{2^{32}}`$ body-matrix trace-mismatch nonsingularity across all 30 monotone Hall-feasible causal $`e \le 3`$ staircases under separately injective selected row and source labels. |
+| **General Hybrid Rolling + Cauchy Overflow** | `enable_priority == 0` and ($`S_{\max} \gt 64`$ or $`W \gt 128`$) | $`\mathbb{F}_{2^8} \subset \mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{32}}`$ | Up to $`\min(4, E_r, W)`$ odd-DFT + 4-moment rolling `R4` repairs per endpoint on the six rolling profile windows (`361–651 ns` at $`W \in \{128, 1024\}`$, `1.06–2.94 us` at $`W \in \{4096..16384\}`$), top-bit $`\mathbb{F}_{2^{32}}`$ Cauchy overflow & sticky `SERVAL_TAIL` ($`2^{31}`$ ordinal budget), decoded by rectangular $`U \times V`$ Gauss–Jordan RREF (`M2-DEC`, configurable `max_active_erasures` $`\le 16{,}384`$). |
 
-> **Where to go deeper.** Full theorem statements, proofs, hexadecimal examples, and v2 derivations live in **[math_details.md](math_details.md)** (`docs/math/`). Exact C++20/C99 symbols, wire headers, SIMD kernels, and memory formulas live in **[code_math.md](code_math.md)**.
-
----
-
-## 1. Streaming Paradigms & Finite-Field Engines (v1 vs. v2)
-
-All Serval streaming profiles work over binary finite fields of characteristic $`2`$ (where $`a + b = a - b = a \oplus b`$):
-
-| Profile Family | Generation | Active Field(s) | Core Recovery Guarantee |
-| :--- | :---: | :--- | :--- |
-| **Serval v1 Causal Cauchy** | v1 (`0`) | Tower $`\mathbb{F}_{2^{16}}`$ (default) or $`\mathbb{F}_{2^{32}}`$ | Unique recovery whenever covering Cauchy rows have full column rank; supports arbitrary burst lengths $`E \le W`$. |
-| **`STREAM_R4`/`R6` + `M2-DEC`** | v2 (`1`) | Tower $`\mathbb{F}_{2^{16}}`$ freq + $`\mathbb{F}_{2^{32}}`$ moments | Full Gauss–Jordan RREF over $`\mathbb{F}_{2^{32}}`$ ($`U \times V`$ tableau) on steady-state rolling windows ($`W \in \{64..16{,}384\}`$). |
-| **`STREAM_T32` / `T64`** | v2 (`2`, `100`) | Tower $`\mathbb{F}_{2^{32}}`$ / $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$ ($`\gamma = \mathtt{0x20000000}`$) | Shifted-Cauchy trace-mismatch nonsingularity + 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker (`67 B`, `0..64 B` variable payloads). |
-| **`STREAM_UEP`** | v2 (`101`) | $`\mathbb{F}_{2^8}`$ (`0x11D`), $`\mathbb{F}_{2^{16}}`$ or $`\mathbb{F}_{2^{32}}`$ | Unpadded variable-length planar slots + nested `HIGH`/`MID`/`LOW` priority EGS equations, Jeff Reid self-reciprocal `SR4`/`SR6` RS cohorts, and 2-stage H-first Schur RREF. |
+> **Where to go deeper.** Complete derivations and proofs live in **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-paradigms-and-tower.md)). Exact C99/C++20 structs, wire headers, 9-slot `KernelTable` + 17-leaf dispatch tables, and workspace formulas live in **[code_math.md](code_math.md)**. Machine-checked proofs of **`31` Lean 4 theorems** live in **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)**.
 
 ---
 
-## 2. The Iterated Artin–Schreier Tower & Subfield-Collapsed Additive FFT
+## 1. The 32-Bit Iterated Artin–Schreier Tower & Planar SIMD Arithmetic
 
-Serval stacks quadratic Artin–Schreier extensions over the primitive Reed–Solomon byte field $`\mathbb{F}_{2^8}`$ (`0x11D`), adding a fourth rung for v2 `T64`:
+All arithmetic operates in characteristic $`2`$ ($`a + b = a - b = a \oplus b`$) over a three-rung quadratic Artin–Schreier tower stacked above the primitive Reed–Solomon byte field $`\mathbb{F}_{2^8}`$ (`0x11D`):
 
 ```math
-\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(\mathtt{0x11D}), \quad
+\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(x^8 + x^4 + x^3 + x^2 + 1), \quad
 \mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20}), \quad
-\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \mathtt{0x2000}), \quad
-\mathbb{F}_{2^{64}}^{\mathrm{tower}} = \mathbb{F}_{2^{32}}[w]/(w^2 + w + \mathtt{0x20000000}).
+\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \mathtt{0x2000}).
 ```
 
-Because $`\lvert \mathbb{F}_{2^b}^* \rvert = 2^b - 1`$ is odd, multiplicative FFTs cannot use nontrivial **power-of-two-order** roots of unity in characteristic $`2`$ (odd-order multiplicative DFTs still exist and power v2 `R4`/`R6`). For power-of-two chunk transforms in Serval v1, Serval evaluates polynomials on $`\mathbb{F}_2`$-linear subspaces $`V_g`$ in the **Lin–Chung–Han (LCH) novel basis**:
+Because $`\mathrm{Tr}_{\mathbb{F}_{2^8}/\mathbb{F}_2}(\mathtt{0x20}) = 1`$ and $`\mathrm{Tr}_{\mathbb{F}_{2^{16}}/\mathbb{F}_2}(\mathtt{0x2000}) = 1`$, both quadratic polynomials are irreducible ([Ch. 1 §2](docs/math/01-paradigms-and-tower.md#2-the-32-bit-iterated-artinschreier-tower)):
 
-```math
-P(x) = \sum_{k=0}^{G-1} c_k\, \bar{X}_k(x), \qquad \bar{X}_k(x) = \prod_{j : k_j = 1} s_j(x), \qquad s_0(x) = x,\;\; s_{j+1}(x) = s_j(x)^2 \oplus s_j(x).
-```
-
-Extending Cantor's 8-bit basis across all 32 dimensions ([Ch. 1 §2](docs/math/01-paradigms-and-tower.md#2-the-32-dimensional-iterated-artinschreier-tower), [Ch. 2 §3](docs/math/02-additive-fft-calculus.md#3-subfield-collapsed-additive-ffts-and-zero-multiply-calculus)) yields **triple subfield collapse** (top 8 stages pure $`\mathbb{F}_{2^8}`$, middle 8 stages pure $`\mathbb{F}_{2^{16}}`$, bottom $`\max(0, t - 16)`$ stages $`\mathbb{F}_{2^{32}}`$), **zero-multiply formal derivatives** ($`s'_j \equiv 1`$), and $`O(G \log G)`$ chunk transforms whose internal butterflies run entirely in $`\mathbb{F}_{2^8}`$ for $`G \le 256`$.
+1. **Nested Planar Packet Layout:** A coded packet of $`S = 4P`$ bytes is stored in four contiguous $`P`$-byte planes $`[p_0, p_2, p_1, p_3]`$, where $`A = (b_0 + b_1 u) + (b_2 + b_3 u)v`$ places $`b_0 \in p_0`$, $`b_2 \in p_2`$, $`b_1 \in p_1`$, and $`b_3 \in p_3`$. Consequently, a bytewise $`\mathbb{F}_{2^8}`$ scale touches $`4P`$ contiguous bytes in 1 call, an $`\mathbb{F}_{2^{16}}`$ scale treats $`(p_0 \Vert p_2)`$ and $`(p_1 \Vert p_3)`$ as one $`2P`$-byte pair (`3` Karatsuba byte products instead of `4`), and an $`\mathbb{F}_{2^{32}}`$ scale executes two-level Karatsuba across all four planes (`9` byte products instead of `16`).
+2. **Hardware GFNI Column-Basis Descriptors & NEON Carry-Less + Split-Nibble Reduction:** In `gf8_affine_matrix(c)`, Serval generates each column $`k \in \{0 \dots 7\}`$ directly as $`\mathrm{gf8\_mul}(c, 2^k)`$ and packs output row $`i`$ into descriptor byte $`7 - i`$ so x86 `VGF2P8AFFINEQB(x, M, 0)` keeps input bits in standard polynomial-basis order and evaluates exact `0x11D` byte multiplication in **one instruction per vector** (`0` runtime bit-reversals). On `ARMv8.0-A` NEON, `PMULL.P8` (`vmull_p8`) carry-less accumulation reduces high product bytes via split-nibble lookup tables (`vtbl`) and XOR (upgrading 3-way XORs to `EOR3` / `veor3q_u8` on `ARMv8.2-A+SHA3`), while non-GFNI x86 backends (`AVX-512`, `AVX2`, `AVX-128`, `SSSE3`) use split-nibble `PSHUFB` lookup tables.
 
 ---
 
-## 3. Serval v1: Zero-Delay Causal Sliding-Window Streaming
+## 2. Hybrid Rolling `R4`, Top-Bit `GF(2^32)` Cauchy Overflow & `M2-DEC`
 
-Serval v1 ([Ch. 7](docs/math/07-mode2-causal-streaming.md) & [Ch. 7b](docs/math/07b-mode2-burst-and-state-details.md)) maps packet sequence numbers into the lower half-space $`V_{15} \subset \mathbb{F}_{2^{16}}`$ ($`y(\mathrm{seq}) = \omega_{\mathrm{seq} \bmod 32768}`$) and emits Cauchy sums from keyed upper-half parity cosets of size $`B_p = 16`$:
+Scanning an entire $`W`$-packet window from scratch costs $`O(W \cdot S)`$ memory reads per repair. On the six rolling profile windows $`W \in \{64, 128, 1024, 4096, 8192, 16384\}`$, Serval's **Rolling `R4`** sender maintains an odd-order multiplicative DFT ($`L = A \cdot d \in \{15, 85, 255\}`$ dividing $`255 = \lvert\mathbb{F}_{2^8}^\times\rvert`$) plus $`m = 4`$ SipHash-2-4-keyed polynomial moments over $`\mathbb{F}_{2^{32}}`$ ([Ch. 2 §2.1](docs/math/09-serval-v2-streaming.md#21-rolling-r4-folded-odd-dft--horner-shifted-moments)):
 
 ```math
-P_r = \bigoplus_{j = L_r}^{U_r - 1} \frac{D_j}{x_r \oplus y(j)}, \qquad x_r \in \mathbb{F}_{2^{16}} \setminus V_{15}\;\; (\text{or } \mathbb{F}_{2^{32}} \setminus V_{15}).
+c_{r, s}^{\mathrm{roll}} = g^{\,f_r s \bmod 65535} \;\oplus\; \sum_{i=0}^{3} a_{r, i}\, y_s^i \;\in\; \mathbb{F}_{2^{32}}, \qquad y_s = s \bmod W,
 ```
 
-- **Origin-Translated Subspace-Cauchy Chunks ([Theorems 5.1–5.2](docs/math/07-mode2-causal-streaming.md#52-theorem-51-origin-translated-subspace-cauchy-chunk-factorization)):** Each aligned chunk of $`G = 2^g \in [16, 256]`$ source packets precomputes an unshifted $`\mathbb{F}_{2^8}`$-twiddle transform $`\tilde{D}`$ once. Folding all active chunks into a 16-repair micro-coset uses a single-read weighted fold ($`2.65\times`$ less upper-fold row traffic, $`O(W / 16)`$ operations per emitted repair) followed by one 16-point LCH evaluation.
-- **Three-Stage Causal Decoder ([Theorem 5.3](docs/math/07-mode2-causal-streaming.md#55-the-three-stage-causal-decoder)):**
-  1. **Stage 1 & 2 (Intact & Damaged Chunk Cancellation):** Batch-cancels intact or high-survival aligned chunks across all active parities in a coset via one $`\mathbb{F}_{2^8}`$ transform, falling back to direct SIMD Cauchy when survival is sparse.
-  2. **Stage 3a (Degree-1 Peeling):** Resolves single-unknown equations in $`O(S)`$ and cascades immediately.
-  3. **Stage 3b (Coset-Compressed Dense Burst Solver):** Compresses closed unmasked Cauchy bursts ($`E`$ erasures) into a $`16\times`$ smaller payload MAC via two-sided coset factorization, scaling cleanly past $`E = 1{,}024`$.
-  4. **Stage 3c (Hot/Cold Pivoted Gauss–Jordan Staircase):** Preserves exact structural zeros on staggered or rank-deficient staircases, emits early-decodable prefixes mid-burst, and keeps resident memory strictly bounded via demand-paged hot/cold workspace slabs.
+where $`g = \mathtt{0x0104}`$ generates $`\mathbb{F}_{2^{16}}^\times`$ (order $`65{,}535`$). Folding $`L`$ residue bins into $`A`$ classes evaluates the folded-bin DFT sum in $`A`$ pure-$`\mathbb{F}_{2^8}`$ multiplies (`5` at $`W \in \{64, 128\}`$, `17` at $`W = 1024`$, `51` at $`W \in \{4096, 8192, 16384\}`$, alongside pending delay/FIFO terms, a batched $`\mathbb{F}_{2^{16}}`$ dot, 4 shifted moments, and bounded background next-bank scan/fold steps), while tracking moving origin $`h = y_s \mathbin{\&} \mathtt{0xFF00}`$ keeps $`y_s \oplus h \in \mathbb{F}_{2^8}`$ and shifts all 4 moments across 256-packet boundaries in four Horner multiplies via Lucas's theorem.
+
+**Why Sticky Top-Bit Cauchy Overflow Matters (`HybridRollingCauchy.lean`):** Within a frozen endpoint $`E_r`$, emitting more than $`\min(4, E_r, W)`$ repairs (or requesting `SERVAL_TAIL`, or configuring any non-profile window width $`W \notin \{64, 128, 1024, 4096, 8192, 16384\}`$) emits deterministic top-bit-separated $`\mathbb{F}_{2^{32}}`$ Cauchy equations:
+
+```math
+c_{k, s}^{\mathrm{cauchy}} = \big((\mathtt{0x80000000} \mid k) \;\oplus\; (s \mathbin{\&} \mathtt{0x7FFFFFFF})\big)^{-1} \;\in\; \mathbb{F}_{2^{32}}, \qquad 0 \le k \lt 2^{31},
+```
+
+tagged in bit 63 of the 8-byte big-endian repair header. As proved in Lean 4 ([Ch. 4 §4.4](docs/math/10-serval-v2-formal-proofs.md#44-pillar-4--hybrid-rolling--sticky-tail-cauchy-overflow-4-theorems)), top-bit separation guarantees nonzero Cauchy denominators and unconditional invertibility of every pure Cauchy square submatrix up to the active window dimension under distinct coordinates ($`k \lt 2^{31}`$), whereas naively mixing rolling and Cauchy rows across $`e = 2`$ erasures $`y_0 \ne y_1`$ hits $`2 \times 2`$ rank collapse whenever the Möbius pole relation $`(a \oplus b)x = a y_0 \oplus b y_1`$ holds (concrete `0x11D`/`0x20`/`0x2000` witness at $`s_0 = 4121, s_1 = 12791, x_{60} = \mathtt{0x8000003c}`$). Callers flushing a stream tail or frozen-window burst should request `SERVAL_TAIL` from the first repair of that burst: explicit `SERVAL_TAIL` latches `tail_mode = true` until the next `add_source` (and on `fast_general_fixed`, the first overflow Cauchy emission also latches `tail_mode = true`, while `endpoint_rolling_emits >= \min(4, E_r, W)` keeps further frozen-endpoint emissions in Cauchy on all paths).
+
+On the receiver, **`M2-DEC`** cancels known window packets via an incrementally patched known-source DFT/moment cache (fusing evicted/arriving $`(s, s+W)`$ moment updates because $`s \equiv s + W \pmod W`$, with $`A`$-scaled EWMA folding hysteresis on $`d = 5`$ profiles $`W \ge 1024`$) and inserts residual equations into a rectangular $`U \times V`$ Gauss–Jordan RREF tableau over $`\mathbb{F}_{2^{32}}`$, projecting expired variables out algebraically so older losses never stall younger solvable packets ([Ch. 2 §2.3](docs/math/09-serval-v2-streaming.md#23-m2-dec-rectangular-gf232-sliding-window-rref-decoder)).
 
 ---
 
-## 4. Serval v2: `R4`/`M2-DEC`, Tiny `T32`/`T64`, Multi-Tier `STREAM_UEP` & Lean 4 Proofs
+## 3. Automatic 67-Byte Shifted-Cauchy Tiny Framing (`T32`)
 
-Serval v2 ([Ch. 9](docs/math/09-serval-v2-streaming.md), [Ch. 10](docs/math/10-serval-v2-formal-proofs.md) & [Ch. 11](docs/math/11-serval-v2-uep-streaming.md)) adds three purpose-built streaming engines, with `T32` and experimental `T64` shifted-Cauchy trace-mismatch nonsingularity verified by 8 Lean 4 theorems inside the 27-theorem [proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md) suite:
-
-1. **`R4`/`R6` Linear-Window Streaming & `M2-DEC` Rectangular RREF:** Replaces Cauchy chunking with odd-order multiplicative DFTs ($`L = A d \in \{15, 85, 255\}`$, $`\omega, \rho \in \mathbb{F}_{2^8}`$) plus $`m \in \{4, 6\}`$ PRF-keyed $`\mathbb{F}_{2^{32}}`$ polynomial moments:
+For low-latency VoIP, gaming, and control streams (`enable_priority == 0`, $`1 \le S_{\max} \le 64`$ B, $`1 \le W \le 128`$), every variable-length payload $`0 \le \ell_s \le S_{\max}`$ maps bijectively into a 64-byte body $`B_s`$ plus a 1-bit flag $`f_s \in \{0, 1\}`$ ($`\ell_s = 64 \implies f_s = 1`$; $`\ell_s \lt 64 \implies D_s \Vert \mathtt{0x01} \Vert \mathtt{0x00}^{63 - \ell_s}, f_s = 0`$). With physical ring modulus $`P_{\mathrm{phys}} = 64`$ ($`W \le 64`$) or $`128`$ ($`65 \le W \le 128`$), repair $`r`$ ($`x_r = r \bmod 128`$, $`y_s = s \bmod P_{\mathrm{phys}}`$) emits an exact **67-byte** frame (`2 B` header + `64 B` body + `1 B` marker):
 
 ```math
-c_{r, s} = g^{f_r s \bmod 65535} \oplus \sum_{i=0}^{m-1} a_{r, i}\, y_s^i \qquad (y_s = s \bmod W,\;\; g = \mathtt{0x0104}),
+B_r = \bigoplus_{s \in I_r} (T_{32} \oplus x_r \oplus y_s)^{-1}_{\mathbb{F}_{2^{32}}} B_s, \qquad
+m_r = \bigoplus_{s \in I_r} f_s\, (\mathtt{0x80} \oplus x_r \oplus y_s)^{-1}_{\mathbb{F}_{2^8}}, \qquad
+T_{32} = \mathtt{0x80000000}.
 ```
 
-   paired with moving-origin Horner moment shifts, 2-bank physical cursors covering $`W \in \{64, 128, 1024, 4096, 8192, 16384\}`$ (1-pass fused `r_delay = 0` `add_source` and hoisted-LUT `__mmask64` non-GFNI `AVX-512` kernels with zero vector spills under GCC 13.3 `-O3`), and **`M2-DEC`**: a rectangular $`U \times V`$ full Gauss–Jordan RREF decoder over $`\mathbb{F}_{2^{32}}`$ with multi-ISA paired cache patching $`\Delta M_i = (y_s \oplus h)^i(D_s \oplus D_{s+W})`$, $`A`$-scaled folding hysteresis, `+0 B` lazy replay horizon with an amortized $`O(1)`$ contiguous-known frontier, existential variable expiration projection, and transactional preflight.
-
-2. **`T32` (67 B) & `T64` Tiny Burst Codecs:** Encode variable-length $`0\dots 64`$ B packets using shifted Cauchy weights $`(T \oplus x_r \oplus y_s)^{-1}`$ over $`\mathbb{F}_{2^{32}}`$ ($`T_{32} = \mathtt{0x80000000}`$, degree $`D = 4`$ over $`\mathbb{F}_{2^8}`$) or tower $`\mathbb{F}_{2^{64}}^{\mathrm{tower}}`$ ($`T_{64} = 2^{63}`$, $`D = 8`$) plus a 1-byte $`\mathbb{F}_{2^8}`$-inv flag marker $`m_r = \bigoplus_{s \in I} f_s (\mathtt{0x80} \oplus x_r \oplus y_s)^{-1}`$. Single-erasure windows invert directly via the factored identity $`(T \oplus z) X = z X \oplus T X`$ (zero field inversion) alongside pure-SIMD $`4 \times 4`$ / $`8 \times 4`$ twiddle transposes and zero-roundtrip burst commits. Because both shifts have relative trace $`\mathtt{0x80}`$ outside the additive label subgroup $`\mathtt{0x00}\dots\mathtt{0x7F}`$, Lean 4 (`ShiftedCauchy.lean`, 8 theorems within the 27-theorem `proofs/serval_v2_bounds/` suite) certifies trace-mismatch nonsingularity across all 30 `T32` causal staircase masks ($`e \le 3`$) and all 3 critical degree-8 `T64` 4-hole masks.
-
-3. **`STREAM_UEP` Variable-Length & Multi-Tier Priority Streaming ([Ch. 11](docs/math/11-serval-v2-uep-streaming.md)):** Packs arbitrary variable-length packets ($`0 \dots 16{,}383`$ B with 1-byte priority tier $`\tau_s \in \{0, 1, 2\}`$) in one zero-copy pass into unpadded planar watermarks $`q_{\mathrm{wire}}`$ prefixed by a 16-byte `CRC-16/CCITT` header. Supports dyadic-paired shifted Cauchy over $`\mathbb{F}_{2^{32}}`$ and $`\mathbb{F}_{2^{16}}`$, Row-0-XOR normalized Cauchy over $`\mathbb{F}_{2^8}`$, and palindromic self-reciprocal cyclic Reed–Solomon cohort polynomials ($`g_4(x) = x^4 \oplus \mathtt{0x38}x^3 \oplus \mathtt{0xCF}x^2 \oplus \mathtt{0x38}x \oplus 1`$, $`g_6(x) = x^6 \oplus \mathtt{0x25}x^5 \oplus \mathtt{0x6C}x^4 \oplus \mathtt{0x8E}x^3 \oplus \mathtt{0x6C}x^2 \oplus \mathtt{0x25}x \oplus 1`$, **Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`**), paired with a two-stage incremental H-first Schur decoder that eliminates lower-priority `MID`/`LOW` unknowns from `HIGH` equations so base-layer video frames recover early under heavy bursts.
+1. **Zero-Inversion Factored Single-Hole Solve:** Because $`z = x_r \oplus y_s \in \mathbb{F}_{2^8}`$, the inverse of $`C_{r, s} = (T_{32} \oplus z)^{-1}`$ is simply $`T_{32} \oplus z`$, decomposing $`(T_{32} \oplus z) X = z X \oplus T_{32} X`$ into one broadcast $`\mathbb{F}_{2^8}`$ scale plus a fixed sparse linear map (`3` `VGF2P8AFFINEQB` instructions on `AVX-512+GFNI` or `5` on `AVX2+GFNI` for the inverse scale, `0` field inversions, `160 ns` median per-repair 1-hole ingestion latency at $`W = 64`$).
+2. **Trace-Mismatch Nonsingularity:** For separately injective row and source labels in the trace-avoiding subgroup $`\{\mathtt{0x00} \dots \mathtt{0x7F}\}`$, clearing denominators in any monotone Hall-feasible $`e \times e`$ causal staircase mask $`M`$ ($`1 \le e \le 3`$) yields $`P_M(X) \in \mathbb{F}_{2^8}[X]`$ of degree $`\le 4`$. Because $`T_{32}`$ has degree $`D = 4`$ over $`\mathbb{F}_{2^8}`$ and relative cubic trace $`[X^3]\mathrm{minpoly}_{\mathbb{F}_{2^8}}(T_{32}) = \mathtt{0x80} \notin \{\mathtt{0x00} \dots \mathtt{0x7F}\}`$, all 30 causal `T32` staircase masks have nonsingular $`\mathbb{F}_{2^{32}}`$ body matrices ([Ch. 4 §4.3](docs/math/10-serval-v2-formal-proofs.md#43-pillar-3--masked-shifted-cauchy-trace-mismatch-nonsingularity-8-theorems); binary $`\mathbb{F}_2`$ length-flag rank and sentinel consistency are verified jointly at runtime).
 
 ---
 
-## 5. Deep-Dive Reference Map
+## 4. Built-In 3-Tier Variable-Length Priority Media & H-First Schur Decoding
 
-| Topic | Full Proofs & Derivations (`math_details.md`) | Code / Proof Artifact |
-| :--- | :--- | :--- |
-| Paradigms & 32-dim / 64-dim Artin–Schreier tower | [Ch. 1 (§1–§2)](docs/math/01-paradigms-and-tower.md) | [code_math.md §1–§2](code_math.md#1-causal-streaming-erasure-coding) |
-| Subfield-collapsed LCH-FFT, XOR derivative & basis conversion | [Ch. 2 (§3)](docs/math/02-additive-fft-calculus.md) | [code_math.md §3](code_math.md#3-additive-ffts) |
-| Serval v1 subspace-Cauchy chunks, burst solver & hot/cold state | [Ch. 7](docs/math/07-mode2-causal-streaming.md) · [Ch. 7b](docs/math/07b-mode2-burst-and-state-details.md) | [code_math.md §4](code_math.md#4-v1-causal-sliding-window) |
-| **v2 `M2-DEC`, `R4`/`R6` & `T32`/`T64` Streaming** | **[Ch. 9 (§9)](docs/math/09-serval-v2-streaming.md)** | [code_math.md §10](code_math.md#10-serval-v2-streaming-engines-and-kernel-map) |
-| **Lean 4 Formalization (27 Theorems incl. 8 `ShiftedCauchy` Streaming Proofs)** | **[Ch. 10 (§10)](docs/math/10-serval-v2-formal-proofs.md)** | [proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md) |
-| **v2 `STREAM_UEP` Multi-Tier Priority & Self-Reciprocal RS Streaming** | **[Ch. 11 (§11)](docs/math/11-serval-v2-uep-streaming.md)** | [code_math.md §10](code_math.md#10-serval-v2-streaming-engines-and-kernel-map) |
-| Zen 5 calibration, algebraic bounds & primary references | [Ch. 8 (§6–§8)](docs/math/08-calibration-references-and-map.md) | [code_math.md §5](code_math.md#5-calibration-data-and-provenance) |
+When `enable_priority == 1` ($`16 \le W \le 256`$, $`1 \le S_{\max} \le 16{,}383`$), each packet $`s`$ carries a priority tier $`\tau_s \in \{0, 1, 2\}`$ (`SERVAL_HIGH`, `SERVAL_MED`, `SERVAL_LOW`) and unaligned length $`0 \le \ell_s \le S_{\max}`$ ([Ch. 3](docs/math/11-serval-v2-uep-streaming.md)):
+
+1. **Unpadded Planar Watermarks & `20 B` Support Header:** Each slot packs $`B_s = [L_{s,\mathrm{lo}}, L_{s,\mathrm{hi}}, \tau_s, D_s]`$ ($`L_s = 1 + \ell_s`$) across $`u \in \{1, 2, 4\}`$ field planes, and each repair transmits a **`20`-byte `CRC-16/CCITT`-protected support header** plus $`u \cdot q_{\mathrm{wire}}(S_r)`$ payload bytes covering the encoded support's maximum length (`0` trailing MTU padding on short audio/P/B frames).
+2. **Nested Expanding-Generator-Submatrix (EGS) Equations & H-First Schur RREF:** During ordinary non-tail operation, successful `SERVAL_NORMAL` emissions cycle across nested tier scopes `HIGH` $`\to`$ `HIGH+MED` $`\to`$ `ALL` with empty-tier fallback (overriding to `ALL` under latched `SERVAL_TAIL` or `GF(2^8)` 15-row endpoint exhaustion, whereas explicit empty `SERVAL_HIGH_ONLY` / `SERVAL_HIGH_MED` requests return `SERVAL_EMPTY`). In `UepDecoder`, unknowns are classified by `var_is_h`: pure-`HIGH` rows enter Stage 1 (`piv_stage == 1`) and trigger immediate singleton harvest whenever `piv_nnz == 1`, recovering missing `SERVAL_HIGH` keyframes as soon as independent `HIGH`-only constraints (after eliminating non-`HIGH` unknowns via Stage-2 Schur complements) span the missing `SERVAL_HIGH` set.
+3. **Row-0-XOR `GF(2^8)` Normalized Cauchy & Lossless `GF(2^32)` Tail Promotion:** When $`W \le 240`$ and $`W + 2Q \le 240`$ ($`Q = \text{effective\_pending\_repairs}`$, default `0`), steady-state priority repairs use the `15`-row (`0..14`) $`\mathbb{F}_{2^8}`$ normalized Cauchy table (`0x11D`, row `0` pure XOR preferentially chosen for multi-tier requests when unused; `12.65–13.52 GB/s` `1T` mean, `198.9 GB/s` `16`-stream warm on `16` cores). Requesting `SERVAL_TAIL` (which latches until the next `add_source`) or exhausting all `15` $`\mathbb{F}_{2^8}`$ row labels at the current endpoint promotes the $`\mathbb{F}_{2^8}`$ path seamlessly to $`\mathbb{F}_{2^{32}}`$ Cauchy equations ($`2^{31}`$ ordinal budget), repacking retained 1-plane source and pivot RHS buffers losslessly into 4-plane $`\mathbb{F}_{2^{32}}`$ space (`promoted_to_gf32`). Configurations with $`W \gt 240`$ or $`W + 2Q \gt 240`$ ($`W \le 256`$) run directly over $`\mathbb{F}_{2^{16}}`$ Cauchy (`32,768` emissions per endpoint).
+
+---
+
+## 5. Machine-Checked Lean 4 Formalization (`31` Proved Theorems)
+
+The self-contained Lean 4 + Mathlib package in **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** ([Ch. 4](docs/math/10-serval-v2-formal-proofs.md), audited at compile time by `AxiomAudit.lean` with `0` `sorry` in the `Solution` proof closure, `31` statement-only stubs in `Challenge.lean` per Palomar convention, `0` custom axioms, and `0` `native_decide`) proves **`31` theorems** across four pillars:
+- **Pillar 1 (`RatelessMdsBound.lean`, `8` theorems):** Linear and information-theoretic nonlinear constant-read rateless MDS ceilings $`R \binom{K - 1}{d} \le (K + t - 1)\binom{M}{d}`$ for fixed non-adaptive cell supports ($`1 \le K, K - 1 \le M, d \le K - 1`$, motivating Serval's dense $`\mathbb{F}_{2^{32}}`$ Cauchy overflow design), exact ceilings on four historical `PC6`/`PC5` tuples, and a non-identity $`\mathbb{F}_2`$ shear tight witness.
+- **Pillar 2 (`MatrixPencil.lean`, `11` theorems):** Degree-$`D`$ matrix-pencil determinant equivalence $`\det(A + \theta B) = 0 \iff \det(A + X B) = 0`$ ($`m \lt D`$), rectangular rank lifting ($`f \lt D`$), Krylov companion cores $`\det(\theta I_f + T) \ne 0`$ ($`f \lt D`$), and historical `PC6`/`PC5` 3-bucket constructions.
+- **Pillar 3 (`ShiftedCauchy.lean`, `8` theorems):** Masked shifted-Cauchy denominator clearing and trace-mismatch $`\mathbb{F}_{2^{32}}`$ body-matrix nonsingularity (under separately injective selected row and source labels in the trace-avoiding subgroup) across all `30` monotone Hall-feasible causal staircase masks of shipped `T32` ($`1 \le e \le 3, D = 4`$) and all `3` critical degree-8 four-hole masks of the historical `T64` ($`e = 4, D = 8`$) model, backed by normal-basis $`\mathbb{F}_{2^8}`$ witnesses.
+- **Pillar 4 (`HybridRollingCauchy.lean`, `4` theorems):** Unified Serval's mixed rolling+Cauchy 2-erasure Möbius pole theorem & concrete `0x11D`/`0x20`/`0x2000` $`\mathbb{F}_{2^{32}}`$ counterexample (`rfl`), the degree-$`(e - 1)`$ nullvector bad-label bound (over Cauchy labels satisfying $`\forall j, x + y_j \ne 0`$), sticky-tail transition invariants (preserving Cauchy emission on the next non-explicit step after a nonempty explicit-tail burst) & conditional window uniqueness under injective $`H`$-coordinates, and a non-vacuous $`\lvert L \rvert = 2^{32}, W = 16{,}384`$ witness.

@@ -325,8 +325,8 @@ over `GF(2)`, and are `GF(2)`-linearly independent. -/
   (∀ u : Fin f → ZMod 2, G_free.mulVec u = 0 → u = 0)
 
 /-- Sufficient `GF(2)` block-upper-triangular recursive singular-`B'` + Krylov-core
-reduction certificate (matching the output shape of `compile_pencil_schedule` in
-`Serval v2`): `L_sel ∈ GF(2)^{f × h}` and invertible `R_col ∈ GL_f(GF(2))` reduce
+reduction certificate (matching the output shape of the historical `PC6`/`PC5` block-pencil
+`compile_pencil_schedule` design model): `L_sel ∈ GF(2)^{f × h}` and invertible `R_col ∈ GL_f(GF(2))` reduce
 `(A', B')` to `(A_red, B_red) = (L_sel A' R_col, L_sel B' R_col)` with
 `num_rec ≤ f` degree-0 `A`-pivots in the active `B`-kernel above an invertible
 `(f - num_rec) × (f - num_rec)` `B_core` block (allowing arbitrary

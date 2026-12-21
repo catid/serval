@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 2 publication-grade, high-DPI streaming benchmark charts for Serval (v1 & v2).
+"""Generate 2 publication-grade, high-DPI streaming benchmark charts for Serval.
 
 Reads exclusively from verified CSV files under `results/` and `results/competitors/`
 (zero hardcoded numbers) and writes crisp 200-DPI PNGs to `docs/charts/`:
@@ -39,14 +39,15 @@ COMP_DIR = DEFAULT_COMP_DIR
 OUT_DIR = DEFAULT_OUT_DIR
 
 # High-contrast, colorblind-safe palette for the 6 x86-64 CPU ISAs
-ISA_ORDER = ["avx512_gfni", "avx512", "avx2_gfni", "avx2", "avx128", "ssse3"]
+ISA_ORDER = ["avx512_gfni", "avx512", "avx2_gfni", "avx2", "avx128", "ssse3", "scalar"]
 ISA_STYLE = {
-    "avx512_gfni": dict(label="AVX-512+GFNI", color="#004488", ls="-",  marker="o", lw=2.5, ms=6.2, zorder=6),
-    "avx512":      dict(label="AVX-512",      color="#00A8E8", ls="-",  marker="^", lw=2.1, ms=5.8, zorder=5),
-    "avx2_gfni":   dict(label="AVX2+GFNI",    color="#117733", ls="--", marker="s", lw=2.2, ms=5.6, zorder=4),
-    "avx2":        dict(label="AVX2",         color="#E67E00", ls="--", marker="D", lw=2.1, ms=5.4, zorder=3),
-    "avx128":      dict(label="AVX-128",      color="#AA3377", ls="-.", marker="p", lw=2.0, ms=6.0, zorder=2),
-    "ssse3":       dict(label="SSSE3",        color="#CC3311", ls=":",  marker="X", lw=2.0, ms=5.8, zorder=1),
+    "avx512_gfni": dict(label="AVX-512+GFNI", color="#004488", ls="-",  marker="o", lw=2.5, ms=6.2, zorder=7),
+    "avx512":      dict(label="AVX-512",      color="#00A8E8", ls="-",  marker="^", lw=2.1, ms=5.8, zorder=6),
+    "avx2_gfni":   dict(label="AVX2+GFNI",    color="#117733", ls="--", marker="s", lw=2.2, ms=5.6, zorder=5),
+    "avx2":        dict(label="AVX2",         color="#E67E00", ls="--", marker="D", lw=2.1, ms=5.4, zorder=4),
+    "avx128":      dict(label="AVX-128",      color="#AA3377", ls="-.", marker="p", lw=2.0, ms=6.0, zorder=3),
+    "ssse3":       dict(label="SSSE3",        color="#CC3311", ls=":",  marker="X", lw=2.0, ms=5.8, zorder=2),
+    "scalar":      dict(label="Scalar",       color="#444444", ls=":",  marker="v", lw=1.9, ms=5.4, zorder=1),
 }
 
 # Distinct high-contrast palette for streaming competitor codecs (ISA labels populated dynamically from CSVs)
@@ -339,17 +340,30 @@ def save_fig(fig, filename):
 
 
 # ============================================================================
-# Chart 5: Serval v1 Causal Sliding-Window Streaming (Left: 6 ISAs, Right: vs Competitors)
+# Chart 1: Unified Causal Sliding-Window Streaming (7 ISAs & vs Competitors)
 # ============================================================================
+def _parse_sched_meta(row, ctx=""):
+    t_val = as_int(row, "threads", ctx)
+    if t_val <= 0:
+        raise ValueError(f"{ctx}: non-positive threads={t_val}")
+    reg_val = as_str(row, "cache_regime", ctx)
+    if not reg_val:
+        raise ValueError(f"{ctx}: blank cache_regime")
+    return t_val, reg_val
+
+
+def _is_1t_warm(row, ctx=""):
+    t_val, reg_val = _parse_sched_meta(row, ctx)
+    return t_val == 1 and reg_val == "L1_L2_warm"
+
+
 def plot_mode2_isa_and_competitors():
-    s_rows = load_csv(
-        os.path.join(RESULTS_DIR, "serval_mode2_vs_cauchy.csv"),
+    v2_rows = load_csv(
+        os.path.join(RESULTS_DIR, "serval_v2_benchmarks.csv"),
         required_cols=[
-            "isa", "threads", "W", "S", "repair_rate_pct", "loss_pattern", "loss_param",
-            "status", "encode_gbps", "decode_gbps", "cauchy_enc_gbps",
-            "enc_speedup_vs_cauchy", "verified", "notes",
+            "suite", "isa", "W", "S", "loss", "reorder", "cadence",
+            "threads", "cache_regime", "dec_gbs", "combined_ns", "verified",
         ],
-        require_m2_c4_group=True,
     )
     c_rows = load_csv(
         os.path.join(COMP_DIR, "mode2_streaming.csv"),
@@ -360,72 +374,68 @@ def plot_mode2_isa_and_competitors():
         require_m2_c4_group=True,
     )
 
-    isa_enc = defaultdict(list)
-    isa_dec = defaultdict(list)
-    cauchy_enc_full = []
-    cauchy_enc_slice = []
+    r4_enc_by_isa = {}
+    r4_enc_win = defaultdict(list)
+    m2_dec_isa = defaultdict(list)
+    m2_dec_15 = defaultdict(list)
     codec_isas = defaultdict(set)
 
-    for i, r in enumerate(s_rows, 2):
-        ctx = f"serval_mode2_vs_cauchy.csv:{i}"
+    for i, r in enumerate(v2_rows, 2):
+        ctx = f"serval_v2_benchmarks.csv:{i}"
         if not is_verified_ok(r, ctx):
             continue
-        if not is_compact_staged(r, ctx):
+        suite = as_str(r, "suite", ctx)
+        if suite not in ("m2", "r4", "t32"):
+            raise ValueError(f"{ctx}: unexpected retired/unknown suite={suite!r}")
+        if not _is_1t_warm(r, ctx):
             continue
-        if as_int(r, "threads", ctx) != 1 or as_int(r, "S", ctx) != 1408:
-            continue
-        # B10: Explicit typed repair_rate_pct=25.0, loss_pattern="uniform", loss_param=15 filters
-        if not float_eq(r, "repair_rate_pct", 25.0, ctx=ctx):
-            continue
-        if as_str(r, "loss_pattern", ctx) != "uniform" or as_int(r, "loss_param", ctx) != 15:
-            continue
+        isa = as_str(r, "isa", ctx).lower()
         W = as_int(r, "W", ctx)
-        isa = as_str(r, "isa", ctx)
-        if isa not in ISA_STYLE:
+        S = as_int(r, "S", ctx)
+        if S != 1408:
             continue
-        isa_enc[isa].append((W, as_float(r, "encode_gbps", ctx)))
-        isa_dec[isa].append((W, as_float(r, "decode_gbps", ctx)))
-        if isa == "avx512_gfni":
-            codec_isas["serval_512"].add(isa)
-            c_gbps = as_float(r, "cauchy_enc_gbps", ctx)
-            if c_gbps < 0.0:
-                raise ValueError(f"{ctx}: negative cauchy_enc_gbps={c_gbps}")
-            if c_gbps > 0.0:
-                notes = r.get("notes") or ""
-                if "cauchy_steady_slice" in notes:
-                    m_sl = re.search(r"\bcauchy_steady_slice=(\d+)", notes)
-                    if not m_sl or int(m_sl.group(1)) <= 0:
-                        raise ValueError(f"{ctx}: invalid cauchy_steady_slice note {notes!r}")
-                    slice_n = int(m_sl.group(1))
-                    spd = as_float(r, "enc_speedup_vs_cauchy", ctx)
-                    if spd <= 0.0:
-                        raise ValueError(f"{ctx}: non-positive enc_speedup_vs_cauchy={spd}")
-                    cauchy_enc_slice.append((W, c_gbps, spd, slice_n))
-                else:
-                    cauchy_enc_full.append((W, c_gbps))
-        elif isa == "avx2":
-            codec_isas["serval_256"].add(isa)
 
-    # P1-14: Validate unique W across all cauchy_enc_slice points & disjoint from full points
-    cauchy_enc_slice.sort(key=lambda t: t[0])
-    seen_slice_w = set()
-    full_w_set = {w for w, _ in cauchy_enc_full}
-    for sw, sc_gbps, spd, slice_n in cauchy_enc_slice:
-        if sw in seen_slice_w:
-            raise ValueError(f"Chart 5 duplicate cauchy_enc_slice window W={sw}")
-        if sw in full_w_set:
-            raise ValueError(f"Chart 5 cauchy_enc_slice W={sw} overlaps full cauchy_enc series")
-        seen_slice_w.add(sw)
-        if sc_gbps <= 0.0 or spd <= 0.0 or slice_n <= 0:
-            raise ValueError(f"Chart 5 invalid cauchy_enc_slice entry: {(sw, sc_gbps, spd, slice_n)}")
+        if suite == "r4":
+            cad = as_int(r, "cadence", ctx)
+            comb_ns = as_float(r, "combined_ns", ctx)
+            if comb_ns <= 0.0:
+                raise ValueError(f"{ctx}: non-positive combined_ns={comb_ns}")
+            enc_gbps = float(S) / comb_ns
+            if cad == 4:
+                r4_enc_win[isa].append((W, enc_gbps))
+                if W == 1024 and isa in ISA_STYLE:
+                    if isa in r4_enc_by_isa:
+                        raise ValueError(f"{ctx}: duplicate R4 W=1024 cad=4 row for {isa}")
+                    r4_enc_by_isa[isa] = enc_gbps
+                if isa == "avx512_gfni":
+                    codec_isas["serval_512"].add(isa)
+                elif isa == "avx2":
+                    codec_isas["serval_256"].add(isa)
+        elif suite == "m2":
+            loss = as_int(r, "loss", ctx)
+            reord = as_int(r, "reorder", ctx)
+            dec_gbps = as_float(r, "dec_gbs", ctx)
+            if dec_gbps <= 0.0:
+                raise ValueError(f"{ctx}: non-positive dec_gbs={dec_gbps}")
+            if loss == 5 and reord == 0 and isa in ISA_STYLE:
+                m2_dec_isa[isa].append((W, dec_gbps))
+            if loss == 15 and reord == 0:
+                m2_dec_15[isa].append((W, dec_gbps))
+                if isa == "avx512_gfni":
+                    codec_isas["serval_512"].add(isa)
+
+    missing_r4_isas = [isa for isa in ISA_ORDER if isa not in r4_enc_by_isa]
+    if missing_r4_isas:
+        raise ValueError(f"Chart 1 missing R4 W=1024 7-ISA encode rows: {missing_r4_isas}")
+    missing_m2_isas = [isa for isa in ISA_ORDER if not m2_dec_isa.get(isa)]
+    if missing_m2_isas:
+        raise ValueError(f"Chart 1 missing M2-DEC 7-ISA decode rows: {missing_m2_isas}")
 
     comp_enc = defaultdict(list)
     comp_dec = defaultdict(list)
-    comp_enc["serval_512"] = list(isa_enc["avx512_gfni"])
-    comp_dec["serval_512"] = list(isa_dec["avx512_gfni"])
-    comp_enc["serval_256"] = list(isa_enc["avx2"])
-    comp_dec["serval_256"] = list(isa_dec["avx2"])
-    comp_enc["cauchy_ref"] = list(cauchy_enc_full)
+    comp_enc["serval_512"] = list(r4_enc_win["avx512_gfni"])
+    comp_enc["serval_256"] = list(r4_enc_win["avx2"])
+    comp_dec["serval_512"] = list(m2_dec_15["avx512_gfni"])
 
     swif_16k_probe = None
     for i, r in enumerate(c_rows, 2):
@@ -464,88 +474,90 @@ def plot_mode2_isa_and_competitors():
             codec_isas[ck].add(as_str(r, "isa", ctx))
 
     fig, axes = plt.subplots(2, 2, figsize=(14.0, 9.4))
-    xticks = [128, 256, 1024, 4096, 16384]
+    xticks = [128, 256, 1024, 4096, 8192, 16384]
 
-    # Left column: All 6 CPU ISAs (require all 6 ISAs to be present)
-    isa_handles, isa_labels = [], []
-    for row_idx, (ax, dct, metric) in enumerate([
-        (axes[0, 0], isa_enc, "Serval v1 Encode — All 6 CPU ISAs (25% Repair, 15% Loss)"),
-        (axes[1, 0], isa_dec, "Serval v1 Decode — All 6 CPU ISAs (25% Repair, 15% Loss)"),
-    ]):
-        missing_isas = [isa for isa in ISA_ORDER if not dct.get(isa)]
-        if missing_isas:
-            raise ValueError(f"Chart 5 left panel {row_idx} missing required ISA(s): {missing_isas}")
-        for isa in ISA_ORDER:
-            pts = validate_series(f"chart5:isa:{row_idx}:{isa}", dct[isa])
-            st = ISA_STYLE[isa]
-            lbl = st["label"] + (f" (W={','.join(fmt_count(p[0]) for p in pts)})" if len(pts) < 5 else "")
-            line, = ax.plot([p[0] for p in pts], [p[1] for p in pts],
-                            label=lbl, color=st["color"], ls=st["ls"],
-                            marker=st["marker"], lw=st["lw"], ms=st["ms"], zorder=st["zorder"],
-                            markeredgecolor="#FFFFFF", markeredgewidth=0.6)
-            if row_idx == 0:
-                isa_handles.append(line)
-                isa_labels.append(lbl)
-        ax.set_title(metric, pad=8)
-        ax.set_xlabel("Sliding Window Width W (log scale)")
-        ax.set_ylabel("Effective Payload Throughput (GB/s)")
-        style_log_axes(ax, xticks=xticks, yticks=[0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10])
-        ax.set_xlim(96, 22000)
-        ax.set_ylim(0.06, 9.5)
+    # Top-left: R4 Encode Goodput across all 7 CPU ISAs (W=1024, 25% repair rate)
+    ax_e_isa = axes[0, 0]
+    x_isa = np.arange(len(ISA_ORDER), dtype=float)
+    e_vals = [r4_enc_by_isa[isa] for isa in ISA_ORDER]
+    e_colors = [ISA_STYLE[isa]["color"] for isa in ISA_ORDER]
+    bars = ax_e_isa.bar(x_isa, e_vals, width=0.58, color=e_colors, edgecolor="#FFFFFF", linewidth=0.6, zorder=3)
+    for b, v in zip(bars, e_vals):
+        ax_e_isa.text(
+            b.get_x() + b.get_width() / 2.0, v * 1.07,
+            f"{v:.2f}" if v >= 0.2 else f"{v:.3f}",
+            ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#111111",
+        )
+    style_log_axes(ax_e_isa, xticks=None, yticks=[0.05, 0.1, 0.2, 0.5, 1, 2, 5], xlog=False, ylog=True)
+    ax_e_isa.set_xticks(x_isa)
+    ax_e_isa.set_xticklabels([V2_ISA_TICK[i] for i in ISA_ORDER], fontsize=8.4)
+    ax_e_isa.set_title("Serval R4 Encode — All 7 CPU Backends (W = 1,024, 25% Repair)", pad=8)
+    ax_e_isa.set_ylabel("Offered Media Throughput (GB/s)")
+    ax_e_isa.set_ylim(min(0.04, min(e_vals) * 0.60), max(8.0, max(e_vals) * 1.75))
 
-    axes[0, 0].legend(isa_handles, isa_labels, loc="lower left", ncol=2, fontsize=8.3, frameon=True)
+    # Bottom-left: M2-DEC Decode Goodput across all 7 CPU ISAs (W = 128..4096, 5% loss)
+    ax_d_isa = axes[1, 0]
+    d_handles, d_labels = [], []
+    d_all_y = []
+    for isa in ISA_ORDER:
+        pts = validate_series(f"chart1:m2_isa:{isa}", m2_dec_isa[isa])
+        d_all_y.extend(p[1] for p in pts)
+        st = ISA_STYLE[isa]
+        line, = ax_d_isa.plot(
+            [p[0] for p in pts], [p[1] for p in pts],
+            label=st["label"], color=st["color"], ls=st["ls"],
+            marker=st["marker"], lw=st["lw"], ms=st["ms"], zorder=st["zorder"],
+            markeredgecolor="#FFFFFF", markeredgewidth=0.6,
+        )
+        d_handles.append(line)
+        d_labels.append(st["label"])
+    style_log_axes(ax_d_isa, xticks=[128, 1024, 4096, 8192], yticks=[0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10])
+    ax_d_isa.set_title("Serval M2-DEC Decode — All 7 CPU Backends (5% Loss, In-Order)", pad=8)
+    ax_d_isa.set_xlabel("Sliding Window Width W (log scale)")
+    ax_d_isa.set_ylabel("Decode Goodput (GB/s)")
+    ax_d_isa.set_xlim(96, 11000)
+    ax_d_isa.set_ylim(min(0.04, min(d_all_y) * 0.62), max(14.0, max(d_all_y) * 1.45))
+    ax_d_isa.legend(d_handles, d_labels, loc="lower left", ncol=2, fontsize=8.0, frameon=True)
 
-    # Right column: vs Competitors (require all expected series)
-    comp_order_enc = ["serval_512", "serval_256", "siamese", "ccat", "swif", "cauchy_ref"]
-    comp_order_dec = ["serval_512", "serval_256", "siamese", "ccat", "swif"]
+    # Right column: vs External Competitors
+    comp_order_enc = ["serval_512", "serval_256", "siamese", "ccat", "swif"]
+    comp_order_dec = ["serval_512", "siamese", "ccat", "swif"]
     for row_idx, (ax, dct, order, metric) in enumerate([
-        (axes[0, 1], comp_enc, comp_order_enc, "Serval v1 Encode vs. Competitors (25% Repair, 15% Loss)"),
-        (axes[1, 1], comp_dec, comp_order_dec, "Serval v1 Decode vs. Competitors (25% Repair, 15% Loss)"),
+        (axes[0, 1], comp_enc, comp_order_enc, "Serval R4 Encode vs. Competitors (25% Repair, S = 1,408 B)"),
+        (axes[1, 1], comp_dec, comp_order_dec, "Serval M2-DEC Decode vs. Competitors (15% Loss, S = 1,408 B)"),
     ]):
-        missing_comp = [
-            ck for ck in order
-            if not dct.get(ck) and not (row_idx == 0 and ck == "cauchy_ref" and cauchy_enc_slice)
-        ]
+        missing_comp = [ck for ck in order if not dct.get(ck)]
         if missing_comp:
-            raise ValueError(f"Chart 5 right panel {row_idx} missing required series: {missing_comp}")
+            raise ValueError(f"Chart 1 right panel {row_idx} missing required series: {missing_comp}")
         c_handles, c_labels = [], []
         all_xs, all_ys = [], []
         for ck in order:
-            if not dct.get(ck):
-                continue
-            pts = validate_series(f"chart5:comp:{row_idx}:{ck}", dct[ck])
+            pts = validate_series(f"chart1:comp:{row_idx}:{ck}", dct[ck])
             all_xs.extend(p[0] for p in pts)
             all_ys.extend(p[1] for p in pts)
             st = CODEC_STYLE[ck]
-            lbl = resolve_codec_label(ck, codec_isas, ctx=f"chart5:comp:{row_idx}")
+            lbl = resolve_codec_label(ck, codec_isas, ctx=f"chart1:comp:{row_idx}")
             if ck == "ccat":
-                line, = ax.plot([p[0] for p in pts], [p[1] for p in pts],
-                                label=lbl, color=st["color"], ls=st["ls"],
-                                marker=st["marker"], lw=st["lw"], ms=9.0, zorder=st["zorder"],
-                                markerfacecolor="none", markeredgecolor=st["color"], markeredgewidth=2.0)
+                line, = ax.plot(
+                    [p[0] for p in pts], [p[1] for p in pts],
+                    label=lbl, color=st["color"], ls=st["ls"],
+                    marker=st["marker"], lw=st["lw"], ms=9.0, zorder=st["zorder"],
+                    markerfacecolor="none", markeredgecolor=st["color"], markeredgewidth=2.0,
+                )
             else:
-                line, = ax.plot([p[0] for p in pts], [p[1] for p in pts],
-                                label=lbl, color=st["color"], ls=st["ls"],
-                                marker=st["marker"], lw=st["lw"], ms=st["ms"], zorder=st["zorder"],
-                                markeredgecolor="#FFFFFF", markeredgewidth=0.6)
+                line, = ax.plot(
+                    [p[0] for p in pts], [p[1] for p in pts],
+                    label=lbl, color=st["color"], ls=st["ls"],
+                    marker=st["marker"], lw=st["lw"], ms=st["ms"], zorder=st["zorder"],
+                    markeredgecolor="#FFFFFF", markeredgewidth=0.6,
+                )
             c_handles.append(line)
             c_labels.append(lbl)
-        if row_idx == 0 and cauchy_enc_slice:
-            for sl_idx, (sw, sc_gbps, spd, slice_n) in enumerate(cauchy_enc_slice):
-                all_xs.append(sw)
-                all_ys.append(sc_gbps)
-                ax.plot([sw], [sc_gbps], color="#555555", ls="none", marker="o", ms=7.2,
-                        markerfacecolor="none", markeredgecolor="#555555", markeredgewidth=1.6, zorder=5)
-                y_mult = 1.15 if (sl_idx % 2 == 0) else 0.72
-                ax.annotate(f"{slice_n}-src slice\n({spd:.1f}× matched)",
-                            xy=(sw, sc_gbps), xytext=(sw * 0.56, sc_gbps * y_mult),
-                            fontsize=7.3, color="#444444", ha="right", va="center",
-                            arrowprops=dict(arrowstyle="->", color="#666666", lw=0.8))
         ax.set_title(metric, pad=8)
         ax.set_xlabel("Sliding Window Width W (log scale)")
         ax.set_ylabel("Effective Payload Throughput (GB/s)")
         ymin = min(0.0008, min(all_ys) * 0.65)
-        ymax = max(20.0, max(all_ys) * 1.4)
+        ymax = max(20.0, max(all_ys) * 1.45)
         xmin = min(96.0, min(all_xs) * 0.75)
         xmax = max(22000.0, max(all_xs) * 1.35)
         yticks_r = [0.0002, 0.0005, 0.001, 0.005, 0.02, 0.1, 0.5, 1, 2, 5, 10, 20]
@@ -557,56 +569,28 @@ def plot_mode2_isa_and_competitors():
         ax.axvline(16000, color="#D62728", ls="--", lw=1.0, alpha=0.7)
         ax.text(210, ymax * 0.825, "CCat\nmax 192", fontsize=7.5, color="#F37021", ha="left", va="top")
         ax.text(14500, ymax * 0.825, "Siamese\nmax 16,000", fontsize=7.5, color="#D62728", ha="right", va="top")
-        ax.legend(c_handles, c_labels,
-                  loc="lower left" if row_idx == 0 else "center left",
-                  bbox_to_anchor=None if row_idx == 0 else (0.012, 0.49),
-                  ncol=2, fontsize=8.1, frameon=True)
+        ax.legend(c_handles, c_labels, loc="lower left", ncol=2, fontsize=8.0, frameon=True)
 
-    fig.suptitle("Serval v1 Causal Sliding-Window Streaming (S = 1,408 B, 1 Core): Multi-ISA Scaling & Competitors",
-                 fontsize=13.5, fontweight="bold", y=0.99)
-    # B10 / P1-14 / P2-6: Dynamic annotations strictly from CSV rows
-    if cauchy_enc_slice:
-        sl_desc = "; ".join(
-            f"W={fmt_count(sw)} uses {slice_n}-src steady slice ({spd:.1f}× matched)"
-            for sw, _, spd, slice_n in cauchy_enc_slice
-        )
-        cauchy_note = f"Direct Cauchy open circle(s): {sl_desc}."
-    else:
-        cauchy_note = "Direct Cauchy steady slice: N/A (all plotted windows use full traces)."
-    swif_16k_verified = (
-        any(w == 16384 for w, _ in comp_enc["swif"])
-        and any(w == 16384 for w, _ in comp_dec["swif"])
+    fig.suptitle(
+        "Serval Causal Sliding-Window Streaming (S = 1,408 B, 1 Core): Multi-ISA Portability & External Competitors",
+        fontsize=13.5, fontweight="bold", y=0.99,
     )
-    if swif_16k_verified:
-        swif_note = "SWiF W=16K verified (plotted)."
-    elif swif_16k_probe is not None:
+    if swif_16k_probe is not None:
         swif_note = f"SWiF W=16K = {swif_16k_probe[0]}-src enc-only probe ({swif_16k_probe[1]:.4f} GB/s, decode skipped, ver=0)."
     else:
         swif_note = "SWiF W=16K: decode skipped (not plotted)."
-    s2_has_c4 = bool(s_rows) and ("output_copy_mode" in s_rows[0])
-    c2_has_c4 = bool(c_rows) and ("output_copy_mode" in c_rows[0])
-    if s2_has_c4 and c2_has_c4:
-        mode_note = "Only verified (verified=1) compact copy_staged configurations are plotted."
-    elif s2_has_c4 or c2_has_c4:
-        mode_note = (
-            "Only verified (verified=1) rows are plotted "
-            "(Wave C-4 CSVs filtered to compact copy_staged; legacy pre-C4 CSVs lack placement/output_copy_mode)."
-        )
-    else:
-        mode_note = (
-            "Only verified (verified=1) rows are plotted "
-            "(legacy pre-C4 CSVs lack placement/output_copy_mode columns)."
-        )
-    fig.text(0.5, 0.004,
-             f"Notes: {cauchy_note} {swif_note}\n"
-             f"{mode_note}",
-             ha="center", fontsize=7.8, color="#555555", style="italic")
+    fig.text(
+        0.5, 0.006,
+        f"Notes: Serval R4 encode goodput = S / combined_ns at 25% repair cadence (c = 4). {swif_note}\n"
+        f"Only verified (verified=1) rows are plotted across results/serval_v2_benchmarks.csv and results/competitors/mode2_streaming.csv.",
+        ha="center", fontsize=7.8, color="#555555", style="italic",
+    )
     fig.tight_layout(rect=[0, 0.040, 1, 0.96])
     save_fig(fig, "mode2_isa_and_competitors.png")
 
 
 # ============================================================================
-# Colorblind-Safe Okabe-Ito Palette & Helpers for Serval v2 Charts (Charts 7 & 8)
+# Colorblind-Safe Okabe-Ito Palette & Helpers for Low-Latency Streaming Charts
 # ============================================================================
 OKABE_ITO = {
     "blue":    "#0072B2",
@@ -662,7 +646,7 @@ def _fmt_ns(y, _pos=None):
     return f"{y:g} ns"
 
 
-# Chart 8: Serval v2 Low-Latency Streaming (M2-DEC, R4 vs Siamese, T32 & T64)
+# Chart 2: Low-Latency Causal Streaming (M2-DEC, R4 vs Siamese, Tiny 67-Byte Framing)
 # ============================================================================
 def plot_v2_streaming_m2_r4_tiny():
     v2_path = os.path.join(RESULTS_DIR, "serval_v2_benchmarks.csv")
@@ -672,7 +656,7 @@ def plot_v2_streaming_m2_r4_tiny():
         v2_path,
         required_cols=[
             "suite", "isa", "W", "S", "loss", "reorder", "cadence", "burst",
-            "dec_gbs", "combined_ns", "emit_p50_ns", "emit_p99_ns",
+            "threads", "cache_regime", "dec_gbs", "combined_ns", "emit_p50_ns", "emit_p99_ns",
             "dec_rep_p50_ns", "enc_ws", "dec_ws", "verified",
         ],
     )
@@ -687,17 +671,20 @@ def plot_v2_streaming_m2_r4_tiny():
     m2_map = {}
     r4_map = {}
     tiny_map = {}
+    seen_all = set()
 
     for i, r in enumerate(v2_rows, 2):
         ctx = f"serval_v2_benchmarks.csv:{i}"
         if not is_verified_ok(r, ctx):
             continue
         suite = as_str(r, "suite", ctx)
-        if suite not in ("m2", "r4", "t32", "t64"):
-            continue
+        if suite not in ("m2", "r4", "t32"):
+            raise ValueError(f"{ctx}: unexpected retired/unknown suite={suite!r}")
         isa = as_str(r, "isa", ctx).lower()
         W = as_int(r, "W", ctx)
         S = as_int(r, "S", ctx)
+        t_val, reg_val = _parse_sched_meta(r, ctx)
+        is_1t_w = (t_val == 1 and reg_val == "L1_L2_warm")
 
         if suite == "m2":
             loss = as_int(r, "loss", ctx)
@@ -706,7 +693,12 @@ def plot_v2_streaming_m2_r4_tiny():
             dec_ws = as_int(r, "dec_ws", ctx)
             if dec <= 0.0:
                 raise ValueError(f"{ctx}: non-positive m2 dec_gbs={dec}")
-            _put_unique(m2_map, (isa, W, S, loss, reord), dict(dec=dec, dec_ws=dec_ws), ctx)
+            full_k = ("m2", isa, W, S, loss, reord, t_val, reg_val)
+            if full_k in seen_all:
+                raise ValueError(f"{ctx}: duplicate verified row {full_k!r}")
+            seen_all.add(full_k)
+            if is_1t_w:
+                _put_unique(m2_map, (isa, W, S, loss, reord), dict(dec=dec, dec_ws=dec_ws), ctx)
         elif suite == "r4":
             cad = as_int(r, "cadence", ctx)
             e50 = as_float(r, "emit_p50_ns", ctx)
@@ -715,24 +707,34 @@ def plot_v2_streaming_m2_r4_tiny():
             enc_ws = as_int(r, "enc_ws", ctx)
             if e50 <= 0.0 or e99 < e50 or comb <= 0.0:
                 raise ValueError(f"{ctx}: invalid r4 latencies ({e50}, {e99}, {comb})")
-            _put_unique(
-                r4_map, (isa, W, S, cad),
-                dict(p50_ns=e50, p99_ns=e99, combined_ns=comb, enc_ws=enc_ws),
-                ctx,
-            )
-        elif suite in ("t32", "t64"):
+            full_k = ("r4", isa, W, S, cad, t_val, reg_val)
+            if full_k in seen_all:
+                raise ValueError(f"{ctx}: duplicate verified row {full_k!r}")
+            seen_all.add(full_k)
+            if is_1t_w:
+                _put_unique(
+                    r4_map, (isa, W, S, cad),
+                    dict(p50_ns=e50, p99_ns=e99, combined_ns=comb, enc_ws=enc_ws),
+                    ctx,
+                )
+        elif suite == "t32":
             burst = as_int(r, "burst", ctx)
             e50 = as_float(r, "emit_p50_ns", ctx)
             d50 = as_float(r, "dec_rep_p50_ns", ctx)
             enc_ws = as_int(r, "enc_ws", ctx)
             dec_ws = as_int(r, "dec_ws", ctx)
             if e50 <= 0.0 or d50 <= 0.0:
-                raise ValueError(f"{ctx}: non-positive {suite} latencies ({e50}, {d50})")
-            _put_unique(
-                tiny_map, (suite, isa, W, S, burst),
-                dict(emit_ns=e50, dec_ns=d50, enc_ws=enc_ws, dec_ws=dec_ws),
-                ctx,
-            )
+                raise ValueError(f"{ctx}: non-positive t32 latencies ({e50}, {d50})")
+            full_k = ("t32", isa, W, S, burst, t_val, reg_val)
+            if full_k in seen_all:
+                raise ValueError(f"{ctx}: duplicate verified row {full_k!r}")
+            seen_all.add(full_k)
+            if is_1t_w:
+                _put_unique(
+                    tiny_map, ("t32", isa, W, S, burst),
+                    dict(emit_ns=e50, dec_ns=d50, enc_ws=enc_ws, dec_ws=dec_ws),
+                    ctx,
+                )
 
     siam_map = {}
     siam_isas = set()
@@ -887,8 +889,8 @@ def plot_v2_streaming_m2_r4_tiny():
     r4_ws = [128, 1024, 4096, 8192, 16384]
     siam_ws = [128, 256, 1024, 4096]
     r4_win_specs = [
-        ("r4",   4,  "Serval v2 R4 (25% / cad=4, AVX-512+GFNI)",  OKABE_ITO["blue"],   "-",  "o"),
-        ("r4",   10, "Serval v2 R4 (10% / cad=10, AVX-512+GFNI)", OKABE_ITO["green"],  "-",  "s"),
+        ("r4",   4,  "Serval R4 (25% / cad=4, AVX-512+GFNI)",  OKABE_ITO["blue"],   "-",  "o"),
+        ("r4",   10, "Serval R4 (10% / cad=10, AVX-512+GFNI)", OKABE_ITO["green"],  "-",  "s"),
         ("siam", 25, f"Siamese (25% rate, {siam_isa_lbl})",       OKABE_ITO["verm"],   "--", "^"),
         ("siam", 10, f"Siamese (10% rate, {siam_isa_lbl})",       OKABE_ITO["orange"], "-.", "v"),
     ]
@@ -1010,70 +1012,102 @@ def plot_v2_streaming_m2_r4_tiny():
     ax_r4_isa.set_ylim(min(170.0, r4_isa_min * 0.65), max(85000.0, r4_isa_max * 2.6))
     ax_r4_isa.legend(loc="upper left", fontsize=7.8, frameon=True)
 
-    # ---- Panels E & F: T32 (burst 1..3) & T64 (burst 1..4) Tiny-Packet (W=64, S=64 B) ----
+    # ---- Panel E: Tiny 67-Byte Framing (burst 1..3, W=64, S=64 B) ----
     tiny_isas = [
         ("avx512_gfni", "AVX-512+GFNI", OKABE_ITO["blue"],   OKABE_ITO["sky"]),
         ("avx2_gfni",   "AVX2+GFNI",    OKABE_ITO["green"],  OKABE_ITO["orange"]),
         ("scalar",      "Scalar",       OKABE_ITO["charcoal"], OKABE_ITO["purple"]),
     ]
-    for suite_k, bursts, ax_t, p_title in (
-        ("t32", [1, 2, 3],    ax_t32, "E. T32 (GF(2^32)) 64-Byte Tiny-Packet Emit & Burst Decode (W = 64, S = 64 B)"),
-        ("t64", [1, 2, 3, 4], ax_t64, "F. T64 (Exact-MDS GF(2^64)) 64-Byte Tiny-Packet Emit & Burst Decode (W = 64, S = 64 B)"),
-    ):
-        xb = np.arange(len(bursts), dtype=float)
-        wb = 0.125
-        tmax, tmin = 0.0, 1e9
-        ref_rec = None
-        for idx_i, (isa_k, isa_lbl, col_emit, col_dec) in enumerate(tiny_isas):
-            emits = []
-            decs = []
-            for b_v in bursts:
-                key = (suite_k, isa_k, 64, 64, b_v)
-                if key not in tiny_map:
-                    raise ValueError(f"Missing {suite_k} row: {key}")
-                rec = tiny_map[key]
-                ref_rec = rec
-                emits.append(rec["emit_ns"])
-                decs.append(rec["dec_ns"])
-                tmax = max(tmax, rec["emit_ns"], rec["dec_ns"])
-                tmin = min(tmin, rec["emit_ns"], rec["dec_ns"])
-
-            slot_emit = (2 * idx_i - 2.5) * (wb * 1.06)
-            slot_dec = (2 * idx_i - 1.5) * (wb * 1.06)
-            b_em = ax_t.bar(
-                xb + slot_emit, emits, width=wb, color=col_emit,
-                edgecolor="#FFFFFF", linewidth=0.5, label=f"{isa_lbl} Emit p50", zorder=3,
-            )
-            b_dc = ax_t.bar(
-                xb + slot_dec, decs, width=wb, color=col_dec,
-                edgecolor="#FFFFFF", linewidth=0.5, label=f"{isa_lbl} Decode p50", zorder=3,
-            )
-            for b, v in list(zip(b_em, emits)) + list(zip(b_dc, decs)):
-                ax_t.text(
-                    b.get_x() + b.get_width() / 2.0, v * 1.07, f"{v:.0f}",
-                    ha="center", va="bottom", fontsize=6.2, rotation=90, color="#222222",
-                )
-
-        tot_kib = (ref_rec["enc_ws"] + ref_rec["dec_ws"]) / 1024.0
-        style_log_axes(
-            ax_t, xticks=None, yticks=[100, 200, 500, 1000, 2000, 5000],
-            yfmt=_fmt_ns, xlog=False, ylog=True,
+    bursts = [1, 2, 3]
+    xb = np.arange(len(bursts), dtype=float)
+    wb = 0.125
+    tmax, tmin = 0.0, 1e9
+    ref_rec = None
+    for idx_i, (isa_k, isa_lbl, col_emit, col_dec) in enumerate(tiny_isas):
+        emits, decs = [], []
+        for b_v in bursts:
+            key = ("t32", isa_k, 64, 64, b_v)
+            if key not in tiny_map:
+                raise ValueError(f"Missing t32 row: {key}")
+            rec = tiny_map[key]
+            ref_rec = rec
+            emits.append(rec["emit_ns"])
+            decs.append(rec["dec_ns"])
+            tmax = max(tmax, rec["emit_ns"], rec["dec_ns"])
+            tmin = min(tmin, rec["emit_ns"], rec["dec_ns"])
+        slot_emit = (2 * idx_i - 2.5) * (wb * 1.06)
+        slot_dec = (2 * idx_i - 1.5) * (wb * 1.06)
+        b_em = ax_t32.bar(
+            xb + slot_emit, emits, width=wb, color=col_emit,
+            edgecolor="#FFFFFF", linewidth=0.5, label=f"{isa_lbl} Emit p50", zorder=3,
         )
-        ax_t.set_title(p_title, pad=8, fontsize=10.4)
-        ax_t.set_xticks(xb)
-        ax_t.set_xticklabels([f"Burst = {b}" for b in bursts], fontsize=9.0)
-        ax_t.set_ylabel("p50 Latency (log scale)")
-        ax_t.set_ylim(min(75.0, tmin * 0.68), max(21000.0, tmax * 6.2))
-        ax_t.legend(loc="upper left", ncol=2, fontsize=7.2, frameon=True)
-        ax_t.text(
-            0.985, 0.965,
-            f"Total Enc + Dec RAM:\n{tot_kib:.1f} KiB ({ref_rec['enc_ws'] / 1024.0:.1f} + {ref_rec['dec_ws'] / 1024.0:.1f} KiB)",
-            transform=ax_t.transAxes, ha="right", va="top", fontsize=7.6, color="#111111",
-            bbox=dict(boxstyle="round,pad=0.28", facecolor="#F7F9FC", edgecolor="#B8C2D1", alpha=0.96),
+        b_dc = ax_t32.bar(
+            xb + slot_dec, decs, width=wb, color=col_dec,
+            edgecolor="#FFFFFF", linewidth=0.5, label=f"{isa_lbl} Per-Repair Decode p50", zorder=3,
         )
+        for b, v in list(zip(b_em, emits)) + list(zip(b_dc, decs)):
+            ax_t32.text(
+                b.get_x() + b.get_width() / 2.0, v * 1.07, f"{v:.0f}",
+                ha="center", va="bottom", fontsize=6.4, rotation=90, color="#222222",
+            )
+
+    tot_kib = (ref_rec["enc_ws"] + ref_rec["dec_ws"]) / 1024.0
+    style_log_axes(
+        ax_t32, xticks=None, yticks=[100, 200, 500, 1000, 2000, 5000],
+        yfmt=_fmt_ns, xlog=False, ylog=True,
+    )
+    ax_t32.set_title("E. Tiny 67-Byte Emit & Per-Repair Decode p50 (W = 64, S = 64 B, Burst = 1..3)", pad=8, fontsize=10.3)
+    ax_t32.set_xticks(xb)
+    ax_t32.set_xticklabels([f"Burst = {b}" for b in bursts], fontsize=9.0)
+    ax_t32.set_ylabel("p50 Latency (log scale)")
+    ax_t32.set_ylim(min(75.0, tmin * 0.68), max(21000.0, tmax * 6.2))
+    ax_t32.legend(loc="upper left", ncol=2, fontsize=7.2, frameon=True)
+    ax_t32.text(
+        0.985, 0.965,
+        f"Total Enc + Dec RAM:\n{tot_kib:.1f} KiB ({ref_rec['enc_ws'] / 1024.0:.1f} + {ref_rec['dec_ws'] / 1024.0:.1f} KiB)",
+        transform=ax_t32.transAxes, ha="right", va="top", fontsize=7.6, color="#111111",
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F7F9FC", edgecolor="#B8C2D1", alpha=0.96),
+    )
+
+    # ---- Panel F: Tiny 67-Byte All-6-ISA Portability (W=64, S=64 B, Burst=3) ----
+    t32_all_isas = ["avx512_gfni", "avx512", "avx2_gfni", "avx2", "ssse3", "scalar"]
+    xf = np.arange(len(t32_all_isas), dtype=float)
+    wf = 0.34
+    em_all, dc_all = [], []
+    for isa_k in t32_all_isas:
+        key = ("t32", isa_k, 64, 64, 3)
+        if key not in tiny_map:
+            raise ValueError(f"Missing t32 6-ISA burst=3 row: {key}")
+        em_all.append(tiny_map[key]["emit_ns"])
+        dc_all.append(tiny_map[key]["dec_ns"])
+    b_fe = ax_t64.bar(
+        xf - wf * 0.53, em_all, width=wf, color=OKABE_ITO["blue"],
+        edgecolor="#FFFFFF", linewidth=0.5, label="Repair Emit p50 (ns)", zorder=3,
+    )
+    b_fd = ax_t64.bar(
+        xf + wf * 0.53, dc_all, width=wf, color=OKABE_ITO["green"],
+        edgecolor="#FFFFFF", linewidth=0.5, label="Per-Repair Decode p50 (ns)", zorder=3,
+    )
+    for b, v in list(zip(b_fe, em_all)) + list(zip(b_fd, dc_all)):
+        ax_t64.text(
+            b.get_x() + b.get_width() / 2.0, v * 1.08, f"{v:.0f}",
+            ha="center", va="bottom", fontsize=6.8, rotation=90, color="#111111", fontweight="bold",
+        )
+    fmax = max(max(em_all), max(dc_all))
+    fmin = min(min(em_all), min(dc_all))
+    style_log_axes(
+        ax_t64, xticks=None, yticks=[100, 200, 500, 1000, 2000, 5000],
+        yfmt=_fmt_ns, xlog=False, ylog=True,
+    )
+    ax_t64.set_title("F. Tiny 67-Byte 6-ISA Emit & Per-Repair Decode p50 (W = 64, S = 64 B, Burst = 3)", pad=8, fontsize=10.3)
+    ax_t64.set_xticks(xf)
+    ax_t64.set_xticklabels([V2_ISA_TICK[i] for i in t32_all_isas], fontsize=8.4)
+    ax_t64.set_ylabel("p50 Latency (log scale)")
+    ax_t64.set_ylim(min(75.0, fmin * 0.68), max(16000.0, fmax * 4.5))
+    ax_t64.legend(loc="upper left", fontsize=8.0, frameon=True)
 
     fig.suptitle(
-        "Serval v2 Low-Latency Causal Streaming: M2-DEC, R4 vs Fresh Siamese, and T32 / T64 Tiny-Packet",
+        "Serval Low-Latency Causal Streaming: M2-DEC, R4 vs Fresh Siamese, and Tiny 67-Byte Variable-Length Framing",
         fontsize=13.5, fontweight="bold", y=0.993,
     )
     fig.tight_layout(rect=[0, 0.0, 1, 0.978])

@@ -5,7 +5,7 @@
 ### When to Update Docs
 Update `README.md`, `BENCHMARKS.md`, `docs/charts/*.png`, `math.md`, `math_details.md`, and `docs/math/*.md` **together** before landing any milestone or performance/algorithm wave on `main`:
 - **Benchmark refreshes:** Re-run quiet pinned benchmarks (`results/*.csv`), regenerate all charts via `python3 -B -W error::UserWarning bench/scripts/plot_benchmarks.py`, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` + `BENCHMARKS.md` strictly from verified CSVs.
-- **Algorithm / proof changes:** Update `math.md` (short ~5-minute human overview, keep `< 18 KiB`), `math_details.md` (chapter index), and the relevant split chapter under `docs/math/` (keep each chapter `< 22 KiB` so GitHub MathJax never times out on giant pages). Keep Lean theorem counts synchronized with `proofs/serval_v2_bounds/README.md` (currently 27 advertised theorems). Update `code_math.md` when wire formats or kernel layouts change.
+- **Algorithm / proof changes:** Update `math.md` (short ~5-minute human overview, keep `< 18 KiB`), `math_details.md` (chapter index), and the relevant split chapter under `docs/math/` (keep each chapter `< 22 KiB` so GitHub MathJax never times out on giant pages). Keep Lean theorem counts synchronized with `proofs/serval_v2_bounds/README.md` (currently 31 advertised theorems). Update `code_math.md` when wire formats or kernel layouts change.
 - **README tone:** Keep `README.md` crisp and product-facing. Never leak internal workflow jargon (`"Wave 2"`, `"Cycle 1"`, `"Phase 3"`, internal ticket IDs) into `README.md`.
 
 ### Mandatory GitHub GFM + MathJax v3 Formatting Rules
@@ -14,7 +14,12 @@ GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeated
 1. **Inline math MUST use GitHub's backtick-protected syntax `` $`...`$ ``** (never plain `$...$`).
    - Plain `$...$` allows `cmark-gfm` to eat matching `_` subscripts (e.g., `$\mathbb{F}_{2^8}$ to $\mathbb{F}_{2^{16}}$` -> broken `<em>`), `*` superscripts (`i^*`), escaped braces `\{` / `\}`, and hyphen-prefixed math (`degree-$\le 3$`).
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.**
-   - `*$`x`$*` and `1. *$`x`$ ...*` break into literal `$<code>x</code>$` on GitHub.
+   - The adjacent single-asterisk patterns below break into literal `$<code>x</code>$` on GitHub:
+
+```text
+BAD: *$`x`$*   and   1. *$`x`$ ...*
+```
+
    - Bold `**$`x`$**` is safe, and punctuation between `` `$ `` and `*` (e.g. `... $`x`$.*`) is safe. When starting an italicized theorem/list item with math, start `*` after the leading expression (e.g., `1. $`M_{\mathrm{log}}(i+1) \le M_{\mathrm{log}}(i)`$ *(monotonically non-increasing);*`).
 3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, and **never indent ` ```math ` inside a list item**!).
    - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Indented ` ```math ` inside list items fails to convert to `<math-renderer>` on GitHub and renders as a raw `<pre lang="math">` code block.
@@ -45,15 +50,15 @@ Do **not** declare a documentation update complete until this command exits `0` 
 
 ## 2. Build, ISA Isolation & Push Hygiene
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
-- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `101` C99 ABI exports, `0` hot-path allocations). Keep PGO OFF by default.
+- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and verify per-TU SIMD isolation (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `22` C99 ABI exports, `0` hot-path allocations). Keep PGO OFF by default.
 - **Forwarded SSH agent for GitHub push:** If the inherited `SSH_AUTH_SOCK` is stale, locate the live agent under `/tmp/ssh-*/agent.*`, validate with `ssh-add -l` and `ssh -o BatchMode=yes -T git@github.com`, and export it only for the push command.
 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** 100% pure streaming FEC (`v1` causal sliding-window + `v2` `M2-DEC`/`R4`/`R6`/`T32`/`UEP` over primitive RS `0x11D`, 8 ISAs incl. baseline `ARMv8.0-A` NEON); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
-- **Banned Regressions:** Zero block-fountain reintroduction, zero hot-path heap allocations, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero exceptions/RTTI/LTO.
-- **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` `main` floors across `v1` streaming and `v2` `R4`/`T32`/`UEP`; exact `101`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
+- **Core Invariants:** 100% pure unified streaming FEC over primitive RS `0x11D` (Hybrid Rolling `R4` + deterministic `GF(2^32)` Cauchy tail/overflow + `M2-DEC` incremental solver + built-in 3-tier Priority `UEP` + automatic `67 B` `T32` tiny-packet framing across 8 ISAs incl. baseline `ARMv8.0-A` NEON; historical `v1` split archived on `archive/serval-v1`); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
+- **Banned Regressions:** Zero block-fountain reintroduction, zero legacy `v1`/`cheetah_rateless` split reintroduction, zero hot-path heap allocations, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero exceptions/RTTI/LTO.
+- **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` and `simulations/uep_eval/results/*.csv` `main` floors across `R4`, `M2-DEC`, `T32`, and `UEP`; exact `22`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
 
 ### Mandatory Anti-Regression Rules (No Exceptions)
 1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.

@@ -8,7 +8,7 @@
 # error "src/internal/kernels/kernels_dispatch.cpp must be compiled at strict baseline ISA"
 #endif
 
-#include "kernels/kernels.hpp"
+#include "internal/kernels/kernels.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -27,7 +27,7 @@ static_assert(std::atomic<uintptr_t>::is_always_lock_free,
               "KernelTable pointer cache requires lock-free std::atomic<uintptr_t>");
 
 [[nodiscard]] const KernelTable& resolve_and_cache_kernels(uintptr_t sentinel) noexcept {
-    const KernelTable& kt = get_kernels_for_isa(active_isa());
+    const KernelTable& kt = get_kernels_for_isa(detail::active_isa_level());
     uintptr_t expected = sentinel;
     (void)detail::g_active_kernel_table.compare_exchange_strong(
         expected,
@@ -42,42 +42,42 @@ static_assert(std::atomic<uintptr_t>::is_always_lock_free,
 const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
     switch (isa) {
         case IsaLevel::Avx512Gfni:
-#if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && defined(CHEETAH_RATELESS_HAS_AVX512_GFNI_KERNELS)
+#if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
             if (isa_supported(IsaLevel::Avx512Gfni)) {
                 return detail::get_kernels_avx512_gfni();
             }
 #endif
             [[fallthrough]];
         case IsaLevel::Avx512:
-#if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && defined(CHEETAH_RATELESS_HAS_AVX512_KERNELS)
+#if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_AVX512_KERNELS)
             if (isa_supported(IsaLevel::Avx512)) {
                 return detail::get_kernels_avx512();
             }
 #endif
             [[fallthrough]];
         case IsaLevel::Avx2Gfni:
-#if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && defined(CHEETAH_RATELESS_HAS_AVX2_GFNI_KERNELS)
+#if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
             if (isa_supported(IsaLevel::Avx2Gfni)) {
                 return detail::get_kernels_avx2_gfni();
             }
 #endif
             [[fallthrough]];
         case IsaLevel::Avx2:
-#if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && defined(CHEETAH_RATELESS_HAS_AVX2_KERNELS)
+#if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_AVX2_KERNELS)
             if (isa_supported(IsaLevel::Avx2)) {
                 return detail::get_kernels_avx2();
             }
 #endif
             [[fallthrough]];
         case IsaLevel::Avx128:
-#if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && defined(CHEETAH_RATELESS_HAS_AVX128_KERNELS)
+#if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_AVX128_KERNELS)
             if (isa_supported(IsaLevel::Avx128)) {
                 return detail::get_kernels_avx128();
             }
 #endif
             [[fallthrough]];
         case IsaLevel::Ssse3:
-#if defined(CHEETAH_RATELESS_HAS_X86_SIMD) && defined(CHEETAH_RATELESS_HAS_SSSE3_KERNELS)
+#if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_SSSE3_KERNELS)
             if (isa_supported(IsaLevel::Ssse3)) {
                 return detail::get_kernels_ssse3();
             }
@@ -86,12 +86,12 @@ const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
         case IsaLevel::Scalar:
             return detail::get_kernels_scalar();
         case IsaLevel::Neon:
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_SHA3_KERNELS)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_SHA3_KERNELS)
             if (detail::arm64_has_sha3()) {
                 return detail::get_kernels_neon_sha3();
             }
 #endif
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(CHEETAH_RATELESS_HAS_NEON_KERNELS)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_KERNELS)
             if (isa_supported(IsaLevel::Neon)) {
                 return detail::get_kernels_neon();
             }

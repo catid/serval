@@ -1,19 +1,16 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// Round-4.2 Multi-Stream Pinned SFU & Multi-ISA Interleaved Benchmark (`E8`, `E12`, `E14`, `O10`, `P1-7`):
+// Unified Serval Multi-Stream Pinned SFU & Multi-ISA Interleaved Benchmark:
 //   - Dedicated 1:1 pinned worker pool (`workers_[0..N-1]`; coordinator thread sleeps off-core on `done_cv_`).
 //   - True Decode-to-Re-Encode SFU Media Relay (`op_mode == 2`): pre-encoded upstream WAN repairs (`ep`) are
 //     decoded by `st.dec`, resequenced with surviving packets (`ws.rec_slots` -> `ws.relay_ptrs`), and fed
 //     into an independent downstream re-encoder `st.egress_enc` (`ep ^ 0x5F005F005F005F00`) to emit fresh repairs.
 //   - Genuine per-`tc` (`1..16T`) warmed-up cohort latency pass recording `>= 10,240` cohort latency samples
 //     on EVERY single cell (including `Scalar` and all MT `tc > 1` rows; never copying 1T latencies to MT rows).
-//   - Exact `1 : 1 : 1 : 1` balance across all 4 cyclic erasure patterns in every round (`64` SIMD / `32` Scalar
-//     cohorts) + round-by-round stream pattern rotation in `Cold_SFU_32x`.
 //   - Combined `/proc/self/exe` + `dladdr` `libserval.so` FIPS 180-4 SHA-256 provenance (`bin_sha256`).
-//   - Self-reciprocal constant-sharing attribution: Correspondence with Jeff Reid <jeffareid@jeffareid.net>
 
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 
 #include <algorithm>
 #include <array>
@@ -50,7 +47,21 @@
 
 namespace {
 
-static bool is_valid_git_sha_stamp(const char* s) noexcept {
+const char* isa_display_name(serval_isa_t isa) noexcept {
+    switch (isa) {
+        case SERVAL_SCALAR:      return "Scalar";
+        case SERVAL_NEON:        return "Neon";
+        case SERVAL_SSSE3:       return "Ssse3";
+        case SERVAL_AVX128:      return "Avx128";
+        case SERVAL_AVX2:        return "Avx2";
+        case SERVAL_AVX2_GFNI:   return "Avx2Gfni";
+        case SERVAL_AVX512:      return "Avx512";
+        case SERVAL_AVX512_GFNI: return "Avx512Gfni";
+        default:                 return "Unknown";
+    }
+}
+
+bool is_valid_git_sha_stamp(const char* s) noexcept {
     if (s == nullptr) return false;
     for (int i = 0; i < 12; ++i) {
         const char c = s[i];
@@ -78,9 +89,9 @@ std::string compute_self_binary_sha256() {
     }
 #if defined(__linux__)
     Dl_info dli{};
-    if (dladdr(reinterpret_cast<const void*>(&serval_abi_version), &dli) == 0 ||
+    if (dladdr(reinterpret_cast<const void*>(&serval_version), &dli) == 0 ||
         dli.dli_fname == nullptr) {
-        std::fprintf(stderr, "[FATAL] dladdr(&serval_abi_version) failed for shared provenance hashing\n");
+        std::fprintf(stderr, "[FATAL] dladdr(&serval_version) failed for shared provenance hashing\n");
         std::abort();
     }
     std::ifstream sf(dli.dli_fname, std::ios::binary);
@@ -133,7 +144,7 @@ std::string compute_self_binary_sha256() {
         }
         uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], fv = h[5], g = h[6], hv = h[7];
         for (int i = 0; i < 64; ++i) {
-            const uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            const uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ (rotr(e, 25u));
             const uint32_t ch = (e & fv) ^ ((~e) & g);
             const uint32_t temp1 = hv + S1 + ch + K[i] + w[i];
             const uint32_t S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
@@ -160,33 +171,51 @@ struct SplitMix64 {
 };
 
 std::vector<int> discover_allowed_cpus(int preferred_base, uint32_t max_needed) {
+    (void)max_needed;
     std::vector<int> allowed;
 #if defined(__linux__)
     cpu_set_t mask;
     CPU_ZERO(&mask);
-    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
-        for (int c = preferred_base; c < CPU_SETSIZE; ++c) {
-            if (CPU_ISSET(c, &mask)) allowed.push_back(c);
-        }
-        for (int c = 0; c < preferred_base && c < CPU_SETSIZE; ++c) {
-            if (CPU_ISSET(c, &mask)) allowed.push_back(c);
-        }
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) {
+        std::fprintf(stderr, "[FATAL] sched_getaffinity(0) failed; refusing to run unpinned SFU benchmark\n");
+        std::exit(1);
     }
-#endif
+    if (preferred_base < 0) preferred_base = 0;
+    for (int c = preferred_base; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &mask)) allowed.push_back(c);
+    }
+    for (int c = 0; c < preferred_base && c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &mask)) allowed.push_back(c);
+    }
     if (allowed.empty()) {
-        for (uint32_t i = 0; i < max_needed; ++i) allowed.push_back(preferred_base + static_cast<int>(i));
+        std::fprintf(stderr, "[FATAL] sched_getaffinity(0) returned empty CPU mask; refusing to fabricate CPU IDs\n");
+        std::exit(1);
     }
+#else
+    std::fprintf(stderr, "[FATAL] CPU affinity pinning is only supported on Linux for pinned SFU benchmarks\n");
+    std::exit(1);
+#endif
     return allowed;
 }
 
 void pin_current_thread(int cpu_id) noexcept {
 #if defined(__linux__)
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) {
+        std::fprintf(stderr, "[FATAL] pin_current_thread invalid cpu_id=%d\n", cpu_id);
+        std::exit(1);
+    }
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpu_id, &cpuset);
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    if (rc != 0) {
+        std::fprintf(stderr, "[FATAL] pthread_setaffinity_np(cpu=%d) failed with rc=%d\n", cpu_id, rc);
+        std::exit(1);
+    }
 #else
     (void)cpu_id;
+    std::fprintf(stderr, "[FATAL] pthread_setaffinity_np unavailable on this platform\n");
+    std::exit(1);
 #endif
 }
 
@@ -328,6 +357,28 @@ double mean_of(const std::vector<double>& v) {
     return std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size());
 }
 
+void spin_boost_clock_ms(uint32_t ms) noexcept {
+    if (ms == 0u) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    uint64_t x = 0x9E3779B97F4A7C15ULL;
+    while (std::chrono::steady_clock::now() < deadline) {
+        for (uint32_t i = 0u; i < 65536u; ++i) {
+            x ^= (x >> 13u);
+            x *= 6364136223846793005ULL;
+            x ^= (x >> 17u);
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+r"(x));
+#endif
+        }
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : "r"(x));
+#else
+    volatile uint64_t sink = x;
+    (void)sink;
+#endif
+}
+
 double quantile_sorted(const std::vector<double>& s, double q) {
     if (s.empty()) return 0.0;
     const size_t idx = std::min(s.size() - 1u, static_cast<size_t>(std::ceil(q * static_cast<double>(s.size()))) - 1u);
@@ -357,10 +408,9 @@ double ci95_halfwidth_student_t(const std::vector<double>& v) {
 
 struct EngineSpec {
     const char* name;
-    serval_wire_profile_t profile;
-    uint32_t law;
-    uint32_t attempt;
-    uint32_t flags;
+    uint32_t window_packets;
+    bool enable_priority;
+    bool prefer_gf16;
     bool fixed_1204;
     bool credit_full_slot;
     bool first_rep_h_scoped;
@@ -370,16 +420,11 @@ struct EngineSpec {
 };
 
 static constexpr EngineSpec kEngines[] = {
-    {"V2_STREAM_R4",                      SERVAL_WIRE_V2_STREAM_R4,  SERVAL_V2_LAW_DEFAULT,            0u, 0u, true,  false, false, 24u, 4u, 3u},
-    {"V2_STREAM_R4_FullSlot1204",         SERVAL_WIRE_V2_STREAM_R4,  SERVAL_V2_LAW_DEFAULT,            0u, 0u, true,  true,  false, 24u, 4u, 3u},
-    {"V2_UEP_GF32_M4",                    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_2TIER_EGS,      0u, 0u, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF16_M3",                    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF16_CAUCHY,    0u, 0u, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF8_M1_Schur",               SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,0u, 0u, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF8_M1_Schur_FullScope",     SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY,0u, 0u, false, false, false, 24u, 4u, 3u},
-    {"V2_UEP_GF8_JeffReid_SR4",           SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  4u, 0u, false, false, false, 24u, 4u, 3u},
-    {"V2_UEP_GF8_JeffReid_SR4_HFirst",    SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  4u, 0u, false, false, true,  24u, 4u, 3u},
-    {"V2_UEP_GF8_JeffReid_SR6",           SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  6u, 0u, false, false, false, 16u, 6u, 4u},
-    {"V2_UEP_GF8_JeffReid_SR6_MatchedK24",SERVAL_WIRE_V2_STREAM_UEP, SERVAL_V2_LAW_UEP_GF8_SR_COHORT,  6u, 0u, false, false, false, 24u, 4u, 3u},
+    {"V2_STREAM_R4",                  128u, false, false, true,  false, false, 24u, 4u, 3u},
+    {"V2_STREAM_R4_FullSlot1204",     128u, false, false, true,  true,  false, 24u, 4u, 3u},
+    {"V2_UEP_GF16_M3",                128u, true,  true,  false, false, true,  24u, 4u, 3u},
+    {"V2_UEP_GF8_M1_Schur",           128u, true,  false, false, false, true,  24u, 4u, 3u},
+    {"V2_UEP_GF8_M1_Schur_FullScope", 128u, true,  false, false, false, false, 24u, 4u, 3u},
 };
 static constexpr size_t kNumEngines = sizeof(kEngines) / sizeof(kEngines[0]);
 
@@ -408,7 +453,7 @@ inline bool is_dropped_pos(uint32_t pat_idx, uint32_t e_dropped, uint32_t c) noe
 struct PreEncodedCohort {
     std::array<std::array<uint8_t, 1408>, 6> rep_wires{};
     std::array<size_t, 6> rep_lens{};
-    std::array<uint64_t, 6> rep_ords{};
+    std::array<uint64_t, 6> rep_ends{};
 };
 
 struct StreamInstance {
@@ -417,54 +462,38 @@ struct StreamInstance {
     void* dec_ws = nullptr;
     size_t enc_ws_b = 0u;
     size_t dec_ws_b = 0u;
-    serval_stream_v2_encoder_t* enc = nullptr;         // Upstream encoder (`epoch`)
-    serval_stream_v2_encoder_t* egress_enc = nullptr;  // Downstream SFU relay re-encoder (`egress_epoch`)
-    serval_stream_v2_decoder_t* dec = nullptr;         // Ingress SFU/receiver decoder (`epoch`)
+    serval_encoder_t* enc = nullptr;
+    serval_encoder_t* egress_enc = nullptr;
+    serval_decoder_t* dec = nullptr;
     uint64_t next_seq = 0u;
-    uint32_t next_ord = 0u;
     uint32_t pat_offset = 0u;
     uint32_t cohort_ctr = 0u;
     uint64_t epoch = 0u;
     uint64_t egress_epoch = 0u;
     std::vector<PreEncodedCohort> pre_cohorts;
 
-    void init(const EngineSpec& spec, uint64_t ep, uint32_t forced_isa = SERVAL_V2_ISA_AUTO) {
+    void init(const EngineSpec& spec, uint64_t ep, serval_isa_t forced_isa = SERVAL_AUTO) {
         epoch = ep;
         egress_epoch = ep ^ 0x5F005F005F005F00ULL;
-        serval_v2_options_t eo{}, egress_eo{}, do_opts{};
-        if (serval_stream_v2_config_default(&eo, spec.profile) != SERVAL_STATUS_OK ||
-            serval_stream_v2_config_default(&do_opts, spec.profile) != SERVAL_STATUS_OK) {
-            std::fprintf(stderr, "[FATAL] config_default failed for %s\n", spec.name);
-            std::exit(1);
-        }
+        serval_options_t eo{}, egress_eo{}, do_opts{};
+        serval_options_default(&eo);
         const uint32_t max_pkt_b = spec.fixed_1204 ? 1204u : 1200u;
-        eo.role = SERVAL_V2_ROLE_ENCODER;
-        eo.w = 128u;
-        eo.packet_bytes = max_pkt_b;
+        eo.epoch = epoch;
+        eo.window_packets = spec.window_packets;
+        eo.max_packet_bytes = max_pkt_b;
         eo.isa = forced_isa;
-        eo.coding_law = spec.law;
-        eo.attempt = spec.attempt;
-        eo.flags = spec.flags;
-        eo.session_epoch = epoch;
+        eo.enable_priority = spec.enable_priority ? 1u : 0u;
+        eo.fixed_size = spec.fixed_1204 ? 1u : 0u;
+        eo.reorder_packets = 16u;
+        eo.pending_repairs = spec.enable_priority ? (spec.prefer_gf16 ? 64u : 0u) : 16u;
+        eo.max_active_erasures = spec.enable_priority ? 32u : 64u;
 
         egress_eo = eo;
-        egress_eo.session_epoch = egress_epoch;
-
+        egress_eo.epoch = egress_epoch;
         do_opts = eo;
-        do_opts.role = SERVAL_V2_ROLE_DECODER;
-        if (spec.profile == SERVAL_WIRE_V2_STREAM_UEP) {
-            do_opts.u_cap = 32u;
-            do_opts.v_max = 128u;
-            do_opts.reorder_capacity = 16u;
-        } else {
-            do_opts.u_cap = 64u;
-            do_opts.v_max = 128u;
-            do_opts.reorder_capacity = 16u;
-            do_opts.pending_capacity = 16u;
-        }
 
-        if (serval_stream_v2_encoder_workspace_bytes(&eo, &enc_ws_b) != SERVAL_STATUS_OK ||
-            serval_stream_v2_decoder_workspace_bytes(&do_opts, &dec_ws_b) != SERVAL_STATUS_OK) {
+        if (serval_encoder_workspace_bytes(&eo, &enc_ws_b) != SERVAL_OK ||
+            serval_decoder_workspace_bytes(&do_opts, &dec_ws_b) != SERVAL_OK) {
             std::fprintf(stderr, "[FATAL] workspace_bytes failed for %s\n", spec.name);
             std::exit(1);
         }
@@ -477,28 +506,27 @@ struct StreamInstance {
         std::memset(egress_enc_ws, 0, enc_alloc);
         std::memset(dec_ws, 0, dec_alloc);
 
-        if (serval_stream_v2_encoder_create(&eo, enc_ws, enc_ws_b, &enc) != SERVAL_STATUS_OK ||
-            serval_stream_v2_encoder_create(&egress_eo, egress_enc_ws, enc_ws_b, &egress_enc) != SERVAL_STATUS_OK ||
-            serval_stream_v2_decoder_create(&do_opts, dec_ws, dec_ws_b, &dec) != SERVAL_STATUS_OK) {
+        if (serval_encoder_create(&eo, enc_ws, enc_ws_b, &enc) != SERVAL_OK ||
+            serval_encoder_create(&egress_eo, egress_enc_ws, enc_ws_b, &egress_enc) != SERVAL_OK ||
+            serval_decoder_create(&do_opts, dec_ws, dec_ws_b, &dec) != SERVAL_OK) {
             std::fprintf(stderr, "[FATAL] create failed for %s\n", spec.name);
             std::exit(1);
         }
     }
 
     void reset(uint32_t pat_off = 0u) noexcept {
-        (void)serval_stream_v2_encoder_reset(enc, epoch);
-        (void)serval_stream_v2_encoder_reset(egress_enc, egress_epoch);
-        (void)serval_stream_v2_decoder_reset(dec, epoch);
+        (void)serval_encoder_reset(enc, epoch);
+        (void)serval_encoder_reset(egress_enc, egress_epoch);
+        (void)serval_decoder_reset(dec, epoch);
         next_seq = 0u;
-        next_ord = 0u;
         pat_offset = pat_off & 3u;
         cohort_ctr = 0u;
     }
 
     ~StreamInstance() {
-        if (enc) serval_stream_v2_encoder_destroy(enc);
-        if (egress_enc) serval_stream_v2_encoder_destroy(egress_enc);
-        if (dec) serval_stream_v2_decoder_destroy(dec);
+        if (enc) serval_encoder_destroy(enc);
+        if (egress_enc) serval_encoder_destroy(egress_enc);
+        if (dec) serval_decoder_destroy(dec);
         std::free(enc_ws);
         std::free(egress_enc_ws);
         std::free(dec_ws);
@@ -508,14 +536,14 @@ struct StreamInstance {
 struct WorkerScratch {
     std::array<std::array<uint8_t, 1204>, 24> fixed_pkts{};
     std::array<std::vector<uint8_t>, 24> var_pkts{};
-    std::array<serval_uep_tier_t, 24> var_tiers{};
+    std::array<serval_priority_t, 24> var_tiers{};
     std::array<std::array<uint8_t, 1408>, 6> rep_wires{};
     std::array<size_t, 6> rep_lens{};
-    std::array<uint64_t, 6> rep_ords{};
+    std::array<uint64_t, 6> rep_ends{};
     std::array<std::array<uint8_t, 1280>, 6> rec_slots{};
     std::array<const uint8_t*, 24> relay_ptrs{};
     std::array<size_t, 24> relay_lens{};
-    std::array<serval_uep_tier_t, 24> relay_tiers{};
+    std::array<serval_priority_t, 24> relay_tiers{};
     uint64_t wire_bytes_acc = 0u;
     uint64_t verified_pkts = 0u;
 
@@ -526,8 +554,9 @@ struct WorkerScratch {
             fixed_pkts[c].fill(0u);
             fixed_pkts[c][0] = static_cast<uint8_t>(len & 0xFFu);
             fixed_pkts[c][1] = static_cast<uint8_t>((len >> 8u) & 0xFFu);
-            var_tiers[c] = (c < 6u) ? SERVAL_UEP_TIER_HIGH
-                                    : ((c < 12u) ? SERVAL_UEP_TIER_MID : SERVAL_UEP_TIER_LOW);
+            var_tiers[c] = (c < 6u) ? static_cast<serval_priority_t>(SERVAL_HIGH)
+                                    : ((c < 12u) ? static_cast<serval_priority_t>(SERVAL_MED)
+                                                 : static_cast<serval_priority_t>(SERVAL_LOW));
             var_pkts[c].resize(len);
             for (uint16_t b = 0u; b < len; ++b) {
                 const uint8_t v = static_cast<uint8_t>(rng.next() & 0xFFu);
@@ -538,12 +567,6 @@ struct WorkerScratch {
     }
 };
 
-// Execute ONE cohort step on `st`:
-//   op_mode == 0 (`Encode`): encode `K` sources + emit `R` repairs on `st.enc`.
-//   op_mode == 1 (`Decode`): ingest `K - E` survivors + `R` pre-encoded upstream repairs `st.pre_cohorts[pre_idx]` on `st.dec`.
-//   op_mode == 2 (`SFU_Relay`, true decode-to-re-encode relay!): decode `E` lost packets from `st.pre_cohorts[pre_idx]`
-//                 on `st.dec` into `ws.rec_slots`, resequence with the `K - E` survivors in `ws.relay_ptrs[0..K-1]`,
-//                 and feed all `K` reconstructed packets into `st.egress_enc` (`egress_epoch`) to emit `R` downstream repairs!
 void run_one_cohort(
     const EngineSpec& spec,
     StreamInstance& st,
@@ -556,48 +579,37 @@ void run_one_cohort(
     const uint64_t base_seq = st.next_seq;
     const uint32_t pat_idx = (st.pat_offset + st.cohort_ctr) & 3u;
 
-    const bool align_ord_15 = (spec.law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY);
-    const uint32_t ord_base = st.next_ord;
-
-    auto make_emit_ord = [&](uint32_t r) noexcept -> uint64_t {
-        uint32_t ord31 = ord_base + r;
-        if (align_ord_15 && spec.first_rep_h_scoped) {
-            if (r == 0u) ord31 = ord_base + 1u;
-            else if (r == 1u) ord31 = ord_base;
+    auto make_request = [&](uint32_t r) noexcept -> serval_request_t {
+        serval_request_t req{};
+        if (spec.enable_priority) {
+            req.scope = (spec.first_rep_h_scoped && r == 0u) ? SERVAL_HIGH_ONLY : SERVAL_ALL;
+            req.span = K;
         }
-        uint64_t emit_ord = ord31;
-        if (!spec.fixed_1204) {
-            const uint64_t dir = (spec.first_rep_h_scoped && r == 0u) ? 5ULL : 7ULL;
-            const uint64_t sp = static_cast<uint64_t>(K) << 48u;
-            emit_ord = (dir << 56u) | sp | ord31;
-        }
-        return emit_ord;
+        return req;
     };
 
     if (op_mode == 0) {
         for (uint32_t c = 0u; c < K; ++c) {
             const uint8_t* ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
             const size_t len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
-            const serval_uep_tier_t tier = spec.fixed_1204 ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ws.var_tiers[c];
-            if (serval_stream_v2_encoder_add_source(st.enc, base_seq + c, tier, ptr, len) != SERVAL_STATUS_OK) {
+            const serval_priority_t tier = spec.fixed_1204 ? static_cast<serval_priority_t>(SERVAL_HIGH) : ws.var_tiers[c];
+            if (serval_encoder_add_source(st.enc, base_seq + c, tier, ptr, len) != SERVAL_OK) {
                 std::exit(1);
             }
             ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +
                                  (spec.fixed_1204 ? 10u : 9u);
         }
         for (uint32_t r = 0u; r < R; ++r) {
-            const uint64_t emit_ord = make_emit_ord(r);
-            size_t rw = 0u;
-            if (serval_stream_v2_encoder_emit_repair(
-                    st.enc, emit_ord, ws.rep_wires[r].data(), ws.rep_wires[r].size(), &rw) != SERVAL_STATUS_OK) {
+            serval_frame_t fr{};
+            if (serval_encoder_emit_repair(
+                    st.enc, make_request(r), ws.rep_wires[r].data(), ws.rep_wires[r].size(), &fr) != SERVAL_OK) {
                 std::exit(1);
             }
-            ws.rep_lens[r] = rw;
-            ws.rep_ords[r] = emit_ord;
-            ws.wire_bytes_acc += rw + (spec.fixed_1204 ? 16u : 8u);
+            ws.rep_lens[r] = fr.bytes;
+            ws.rep_ends[r] = fr.end;
+            ws.wire_bytes_acc += fr.bytes + (spec.fixed_1204 ? 8u : 4u);
         }
     } else {
-        // Both Decode (`op_mode == 1`) and SFU_Relay (`op_mode == 2`) decode pre-encoded upstream repairs!
         const auto& pre = st.pre_cohorts[pre_idx];
         if (op_mode == 2) {
             ws.relay_ptrs.fill(nullptr);
@@ -607,28 +619,26 @@ void run_one_cohort(
         uint32_t popped_in_cohort = 0u;
         uint32_t rec_slot_idx = 0u;
         auto drain_all = [&]() {
-            uint64_t pseq = 0u;
-            serval_uep_tier_t ptier = 0u;
-            size_t pbytes = 0u;
+            serval_packet_t pkt{};
             while (rec_slot_idx < ws.rec_slots.size() &&
-                   serval_stream_v2_decoder_pop_recovered(
-                       st.dec, &pseq, &ptier, ws.rec_slots[rec_slot_idx].data(),
-                       ws.rec_slots[rec_slot_idx].size(), &pbytes) == SERVAL_STATUS_OK) {
-                if (pseq >= base_seq && pseq < base_seq + K) {
-                    const uint32_t c = static_cast<uint32_t>(pseq - base_seq);
+                   serval_decoder_pop_recovered(
+                       st.dec, ws.rec_slots[rec_slot_idx].data(),
+                       ws.rec_slots[rec_slot_idx].size(), &pkt) == SERVAL_OK) {
+                if (pkt.seq >= base_seq && pkt.seq < base_seq + K) {
+                    const uint32_t c = static_cast<uint32_t>(pkt.seq - base_seq);
                     const uint8_t* exp_ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
                     const size_t exp_len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
-                    const serval_uep_tier_t exp_t = spec.fixed_1204 ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ws.var_tiers[c];
-                    if (ptier != exp_t || pbytes != exp_len ||
+                    const serval_priority_t exp_t = spec.fixed_1204 ? static_cast<serval_priority_t>(SERVAL_HIGH) : ws.var_tiers[c];
+                    if (pkt.priority != exp_t || pkt.bytes != exp_len ||
                         std::memcmp(ws.rec_slots[rec_slot_idx].data(), exp_ptr, exp_len) != 0) {
                         std::fprintf(stderr, "[FATAL] SFU bench memcmp mismatch on %s seq=%llu!\n",
-                                     spec.name, static_cast<unsigned long long>(pseq));
+                                     spec.name, static_cast<unsigned long long>(pkt.seq));
                         std::exit(1);
                     }
                     if (op_mode == 2) {
                         ws.relay_ptrs[c] = ws.rec_slots[rec_slot_idx].data();
-                        ws.relay_lens[c] = pbytes;
-                        ws.relay_tiers[c] = ptier;
+                        ws.relay_lens[c] = pkt.bytes;
+                        ws.relay_tiers[c] = pkt.priority;
                     }
                     ++rec_slot_idx;
                     ws.verified_pkts += 1u;
@@ -652,13 +662,16 @@ void run_one_cohort(
             const uint32_t c = surv[si];
             const uint8_t* ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
             const size_t len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
-            const serval_uep_tier_t tier = spec.fixed_1204 ? static_cast<serval_uep_tier_t>(SERVAL_UEP_TIER_HIGH) : ws.var_tiers[c];
-            serval_status_t dst = serval_stream_v2_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
-            if (dst == SERVAL_STATUS_NEED_DRAIN) {
+            const serval_priority_t tier = spec.fixed_1204 ? static_cast<serval_priority_t>(SERVAL_HIGH) : ws.var_tiers[c];
+            serval_status_t dst = serval_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
+            if (dst == SERVAL_DRAIN) {
                 drain_all();
-                dst = serval_stream_v2_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
+                dst = serval_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
             }
-            if (dst != SERVAL_STATUS_OK && dst != SERVAL_STATUS_DUPLICATE_PACKET) std::exit(1);
+            if (dst != SERVAL_OK) {
+                std::fprintf(stderr, "[FATAL] SFU add_source failed (%d) on %s!\n", static_cast<int>(dst), spec.name);
+                std::exit(1);
+            }
             if (op_mode == 1) {
                 ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +
                                      (spec.fixed_1204 ? 10u : 9u);
@@ -669,21 +682,20 @@ void run_one_cohort(
             }
             drain_all();
         }
-        const uint64_t newest_seq = base_seq + K - 1u;
         for (uint32_t r = 0u; r < R; ++r) {
-            serval_status_t rst = serval_stream_v2_decoder_add_repair(
-                st.dec, pre.rep_ords[r], newest_seq, pre.rep_wires[r].data(), pre.rep_lens[r]);
-            if (rst == SERVAL_STATUS_NEED_DRAIN) {
+            serval_status_t rst = serval_decoder_add_repair(
+                st.dec, pre.rep_ends[r], pre.rep_wires[r].data(), pre.rep_lens[r]);
+            if (rst == SERVAL_DRAIN) {
                 drain_all();
-                rst = serval_stream_v2_decoder_add_repair(
-                    st.dec, pre.rep_ords[r], newest_seq, pre.rep_wires[r].data(), pre.rep_lens[r]);
+                rst = serval_decoder_add_repair(
+                    st.dec, pre.rep_ends[r], pre.rep_wires[r].data(), pre.rep_lens[r]);
             }
-            if (rst != SERVAL_STATUS_OK && rst != SERVAL_STATUS_DEPENDENT_REPAIR) {
+            if (rst != SERVAL_OK && rst != SERVAL_DEPENDENT) {
                 std::fprintf(stderr, "[FATAL] SFU add_repair failed (%d) on %s!\n", static_cast<int>(rst), spec.name);
                 std::exit(1);
             }
             if (op_mode == 1) {
-                ws.wire_bytes_acc += pre.rep_lens[r] + (spec.fixed_1204 ? 16u : 8u);
+                ws.wire_bytes_acc += pre.rep_lens[r] + (spec.fixed_1204 ? 8u : 4u);
             }
             drain_all();
         }
@@ -694,31 +706,30 @@ void run_one_cohort(
         }
 
         if (op_mode == 2) {
-            // Feed all K reconstructed cohort packets (K-E survivors + E decoded `ws.rec_slots`)
-            // into downstream `st.egress_enc` (`egress_epoch`) and emit R fresh downstream repairs!
             for (uint32_t c = 0u; c < K; ++c) {
                 if (ws.relay_ptrs[c] == nullptr ||
-                    serval_stream_v2_encoder_add_source(
-                        st.egress_enc, base_seq + c, ws.relay_tiers[c], ws.relay_ptrs[c], ws.relay_lens[c]) != SERVAL_STATUS_OK) {
+                    serval_encoder_add_source(
+                        st.egress_enc, base_seq + c, ws.relay_tiers[c], ws.relay_ptrs[c], ws.relay_lens[c]) != SERVAL_OK) {
                     std::exit(1);
                 }
                 ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +
                                      (spec.fixed_1204 ? 10u : 9u);
             }
             for (uint32_t r = 0u; r < R; ++r) {
-                const uint64_t emit_ord = make_emit_ord(r);
-                size_t rw = 0u;
-                if (serval_stream_v2_encoder_emit_repair(
-                        st.egress_enc, emit_ord, ws.rep_wires[r].data(), ws.rep_wires[r].size(), &rw) != SERVAL_STATUS_OK) {
+                serval_frame_t fr{};
+                if (serval_encoder_emit_repair(
+                        st.egress_enc, make_request(r), ws.rep_wires[r].data(), ws.rep_wires[r].size(), &fr) != SERVAL_OK ||
+                    fr.bytes == 0u || fr.bytes > ws.rep_wires[r].size()) {
+                    std::fprintf(stderr, "[FATAL] SFU egress emit_repair failed or exceeded 1408 B (%zu) on %s\n",
+                                 fr.bytes, spec.name);
                     std::exit(1);
                 }
-                ws.wire_bytes_acc += rw + (spec.fixed_1204 ? 16u : 8u);
+                ws.wire_bytes_acc += fr.bytes + (spec.fixed_1204 ? 8u : 4u);
             }
         }
     }
 
     st.next_seq += K;
-    st.next_ord += align_ord_15 ? 15u : R;
     st.cohort_ctr += 1u;
 }
 
@@ -729,6 +740,7 @@ int main(int argc, char** argv) {
     int base_cpu = 48;
     uint32_t paired_rounds = 21u;
     bool multi_isa_mode = false;
+    bool quick_1t_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -737,35 +749,43 @@ int main(int argc, char** argv) {
             out_csv = argv[++i];
             multi_isa_mode = true;
         }
+        else if (a == "--quick-1t") quick_1t_mode = true;
         else if (a == "--base-cpu" && i + 1 < argc) base_cpu = std::stoi(argv[++i]);
         else if (a == "--rounds" && i + 1 < argc) paired_rounds = static_cast<uint32_t>(std::stoul(argv[++i]));
     }
 
     const std::string bin_sha = compute_self_binary_sha256();
     const auto cpus = discover_allowed_cpus(base_cpu, 16u);
-    const uint32_t max_t = static_cast<uint32_t>(std::min<size_t>(16u, cpus.size()));
+    const uint32_t max_t = quick_1t_mode ? 1u : static_cast<uint32_t>(std::min<size_t>(16u, cpus.size()));
     PersistentPinnedPool pool(std::vector<int>(cpus.begin(), cpus.begin() + max_t));
 
+    const char* host_isa_str = isa_display_name(serval_active_isa());
     std::printf("[SFU Bench] Pinned %u dedicated 1:1 workers starting at CPU %d (host_ISA=%s, multi_isa=%d, rounds=%u, sha=%s, bin=%s)\n",
-                max_t, cpus[0], serval_active_isa_name(), multi_isa_mode ? 1 : 0, paired_rounds,
+                max_t, cpus[0], host_isa_str, multi_isa_mode ? 1 : 0, paired_rounds,
                 SERVAL_GIT_SHA, bin_sha.substr(0, 16).c_str());
 
     struct IsaEntry {
-        uint32_t code;
+        serval_isa_t code;
         const char* name;
     };
     std::vector<IsaEntry> isa_list;
     if (multi_isa_mode) {
-        isa_list = {
-            {SERVAL_ISA_AVX512_GFNI, "Avx512Gfni"},
-            {SERVAL_ISA_AVX512,      "Avx512"},
-            {SERVAL_ISA_AVX2_GFNI,   "Avx2Gfni"},
-            {SERVAL_ISA_AVX2,        "Avx2"},
-            {SERVAL_ISA_SSSE3,       "Ssse3"},
-            {SERVAL_ISA_SCALAR,      "Scalar"},
+        const IsaEntry cands[] = {
+            {SERVAL_AVX512_GFNI, "Avx512Gfni"},
+            {SERVAL_AVX512,      "Avx512"},
+            {SERVAL_AVX2_GFNI,   "Avx2Gfni"},
+            {SERVAL_AVX2,        "Avx2"},
+            {SERVAL_SSSE3,       "Ssse3"},
+            {SERVAL_NEON,        "Neon"},
+            {SERVAL_SCALAR,      "Scalar"},
         };
+        for (const auto& ie : cands) {
+            if (serval_isa_supported(ie.code)) {
+                isa_list.push_back(ie);
+            }
+        }
     } else {
-        isa_list = {{SERVAL_V2_ISA_AUTO, serval_active_isa_name()}};
+        isa_list = {{SERVAL_AUTO, host_isa_str}};
     }
     const size_t n_isas = isa_list.size();
 
@@ -811,9 +831,10 @@ int main(int argc, char** argv) {
         cohort_erased_b[ei] = 0.25 * er_sum;
     }
 
-    constexpr uint32_t kMinLatSamplesPerCell = 10240u;
+    const uint32_t min_lat_samples = quick_1t_mode ? 512u : 10240u;
 
     for (size_t cr_i = 0u; cr_i < 3u; ++cr_i) {
+        if (quick_1t_mode && cr_i > 0u) continue;
         if (multi_isa_mode && cr_i == 1u) continue;
         const auto& cr = cache_regimes[cr_i];
 
@@ -823,7 +844,7 @@ int main(int argc, char** argv) {
             if (!multi_isa_mode && cr_i == 1u && tc != 1u && tc != 16u) continue;
 
             for (int op = 0; op < 3; ++op) {
-                if (!multi_isa_mode && op == 1 && tc != 1u && tc != 16u) continue;
+                if (!multi_isa_mode && !quick_1t_mode && op == 1 && tc != 1u && tc != 16u) continue;
 
                 const size_t n_cells = n_isas * kNumEngines;
                 std::vector<std::vector<double>> offered_samples(n_cells);
@@ -836,9 +857,7 @@ int main(int argc, char** argv) {
                 std::vector<double> cell_p99(n_cells, 0.0);
                 std::vector<double> cell_p999(n_cells, 0.0);
 
-                // Every worker collects `lat_per_worker` latency samples concurrently (`tc * lat_per_worker >= 10,240`
-                // on EVERY cell — including Scalar AND all MT `tc > 1` rows! `P1-7`).
-                const uint32_t lat_per_worker = (kMinLatSamplesPerCell + tc - 1u) / tc;
+                const uint32_t lat_per_worker = (min_lat_samples + tc - 1u) / tc;
                 const uint32_t warm_per_worker = 32u;
 
                 std::vector<std::vector<std::vector<std::unique_ptr<StreamInstance>>>> worker_cell_streams(tc);
@@ -849,9 +868,8 @@ int main(int argc, char** argv) {
                     for (size_t cell = 0u; cell < n_cells; ++cell) {
                         const size_t ii = cell / kNumEngines;
                         const size_t ei = cell % kNumEngines;
-                        // 32 on Scalar, 64 on SIMD: both exact multiples of 4 AND >= streams_per_thread (`1, 8, 32`)!
                         const uint32_t eff_cohorts =
-                            (isa_list[ii].code == SERVAL_ISA_SCALAR) ? 32u : cr.cohorts_per_round;
+                            (isa_list[ii].code == SERVAL_SCALAR) ? 32u : cr.cohorts_per_round;
                         const uint32_t round_per_s =
                             (eff_cohorts + cr.streams_per_thread - 1u) / cr.streams_per_thread;
                         const uint32_t lat_per_s =
@@ -868,7 +886,7 @@ int main(int argc, char** argv) {
                                     run_one_cohort(kEngines[ei], *inst, ws, 0);
                                     inst->pre_cohorts[c].rep_wires = ws.rep_wires;
                                     inst->pre_cohorts[c].rep_lens = ws.rep_lens;
-                                    inst->pre_cohorts[c].rep_ords = ws.rep_ords;
+                                    inst->pre_cohorts[c].rep_ends = ws.rep_ends;
                                 }
                                 inst->reset();
                             }
@@ -881,50 +899,12 @@ int main(int argc, char** argv) {
                     }
                 });
 
-                // 1. Genuine Per-`tc` Concurrent Warmed-Up Latency Pass (`>= 10,240` samples on EVERY cell!)
-                std::vector<std::vector<double>> worker_lats(tc);
-                for (uint32_t tid = 0u; tid < tc; ++tid) worker_lats[tid].resize(lat_per_worker);
-
-                for (size_t cell = 0u; cell < n_cells; ++cell) {
-                    const size_t ii = cell / kNumEngines;
-                    const size_t ei = cell % kNumEngines;
-                    const auto& sp = kEngines[ei];
-                    const uint32_t eff_cohorts =
-                        (isa_list[ii].code == SERVAL_ISA_SCALAR) ? 32u : cr.cohorts_per_round;
-                    const uint32_t per_s_step = eff_cohorts / cr.streams_per_thread;
-
-                    (void)pool.run_timed(tc, [&](uint32_t tid) {
-                        auto& ws = *scratches[tid];
-                        for (uint32_t s = 0u; s < cr.streams_per_thread; ++s) {
-                            worker_cell_streams[tid][cell][s]->reset((s * per_s_step) & 3u);
-                        }
-                        for (uint32_t w_it = 0u; w_it < warm_per_worker; ++w_it) {
-                            auto& st = *worker_cell_streams[tid][cell][w_it % cr.streams_per_thread];
-                            run_one_cohort(sp, st, ws, op, w_it / cr.streams_per_thread);
-                        }
-                        for (uint32_t it = 0u; it < lat_per_worker; ++it) {
-                            const uint32_t seq_it = warm_per_worker + it;
-                            auto& st = *worker_cell_streams[tid][cell][seq_it % cr.streams_per_thread];
-                            const auto s0 = std::chrono::steady_clock::now();
-                            run_one_cohort(sp, st, ws, op, seq_it / cr.streams_per_thread);
-                            const auto s1 = std::chrono::steady_clock::now();
-                            worker_lats[tid][it] = std::chrono::duration<double, std::micro>(s1 - s0).count();
-                        }
-                    });
-
-                    std::vector<double> all_lats;
-                    all_lats.reserve(static_cast<size_t>(tc) * lat_per_worker);
-                    for (uint32_t tid = 0u; tid < tc; ++tid) {
-                        all_lats.insert(all_lats.end(), worker_lats[tid].begin(), worker_lats[tid].end());
-                    }
-                    std::sort(all_lats.begin(), all_lats.end());
-                    cell_p50[cell] = quantile_sorted(all_lats, 0.50);
-                    cell_p95[cell] = quantile_sorted(all_lats, 0.95);
-                    cell_p99[cell] = quantile_sorted(all_lats, 0.99);
-                    cell_p999[cell] = quantile_sorted(all_lats, 0.999);
+                // Run paired throughput rounds first on cool silicon (no pre-throughput ALU burn)
+                // after a brief PPT/thermal cooldown for wide-core (>= 8T) blocks.
+                if (!quick_1t_mode && tc >= 8u) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
                 }
 
-                // 2. Unperturbed Interleaved Paired Throughput Sweep (`ISA` & `engine` shuffled inside EVERY round!)
                 SplitMix64 prng(0xBEEF0000ULL + cr_i * 97u + tc * 13u + static_cast<uint32_t>(op));
                 std::vector<size_t> order(n_cells);
                 for (uint32_t rd = 0u; rd < paired_rounds; ++rd) {
@@ -940,7 +920,7 @@ int main(int argc, char** argv) {
                         const size_t ei = cell % kNumEngines;
                         const auto& sp = kEngines[ei];
                         const uint32_t cohorts_to_run =
-                            (isa_list[ii].code == SERVAL_ISA_SCALAR) ? 32u : cr.cohorts_per_round;
+                            (isa_list[ii].code == SERVAL_SCALAR) ? 32u : cr.cohorts_per_round;
                         const uint32_t per_s_step = cohorts_to_run / cr.streams_per_thread;
 
                         (void)pool.run_timed(tc, [&](uint32_t tid) {
@@ -949,54 +929,134 @@ int main(int argc, char** argv) {
                             ws.verified_pkts = 0u;
                             for (uint32_t s = 0u; s < cr.streams_per_thread; ++s) {
                                 // Exact 1:1:1:1 4-pattern balance in EVERY round AND stream rotation across rounds!
-                                worker_cell_streams[tid][cell][s]->reset((s * per_s_step + rd) & 3u);
+                                worker_cell_streams[tid][cell][s]->reset(((s * per_s_step) + rd) & 3u);
                             }
                         });
 
-                        const double sec = pool.run_timed(tc, [&](uint32_t tid) {
+                        const double dt = pool.run_timed(tc, [&](uint32_t tid) {
                             auto& ws = *scratches[tid];
-                            for (uint32_t it = 0u; it < cohorts_to_run; ++it) {
-                                auto& st = *worker_cell_streams[tid][cell][it % cr.streams_per_thread];
-                                const uint32_t pidx = it / cr.streams_per_thread;
-                                run_one_cohort(sp, st, ws, op, pidx);
+                            for (uint32_t c = 0u; c < cohorts_to_run; ++c) {
+                                auto& st = *worker_cell_streams[tid][cell][c % cr.streams_per_thread];
+                                run_one_cohort(sp, st, ws, op, c / cr.streams_per_thread);
                             }
                         });
 
-                        uint64_t round_wire_b = 0u;
+                        uint64_t rd_wire = 0u;
+                        uint64_t rd_ver = 0u;
                         for (uint32_t tid = 0u; tid < tc; ++tid) {
-                            round_wire_b += scratches[tid]->wire_bytes_acc;
-                            total_verified[cell] += scratches[tid]->verified_pkts;
+                            rd_wire += scratches[tid]->wire_bytes_acc;
+                            rd_ver += scratches[tid]->verified_pkts;
                         }
-                        const double tot_offered = static_cast<double>(tc) * cohorts_to_run * cohort_media_b[ei];
-                        offered_samples[cell].push_back(tot_offered / (sec * 1e9));
-                        wire_samples[cell].push_back(static_cast<double>(round_wire_b) / (sec * 1e9));
+                        total_verified[cell] += rd_ver;
+                        const double tot_cohorts = static_cast<double>(tc) * static_cast<double>(cohorts_to_run);
+                        offered_samples[cell].push_back((tot_cohorts * cohort_media_b[ei]) / (dt * 1e9));
+                        wire_samples[cell].push_back(static_cast<double>(rd_wire) / (dt * 1e9));
                     }
                 }
 
-                for (size_t ii = 0u; ii < n_isas; ++ii) {
-                    for (size_t ei = 0u; ei < kNumEngines; ++ei) {
-                        const size_t cell = ii * kNumEngines + ei;
-                        const double med_off = median_of(offered_samples[cell]);
-                        const double mn_off = mean_of(offered_samples[cell]);
-                        const double ci_off = ci95_halfwidth_student_t(offered_samples[cell]);
-                        const double rec_frac = (op == 0) ? 0.0 : (cohort_erased_b[ei] / cohort_media_b[ei]);
-                        const double med_wire = median_of(wire_samples[cell]);
+                // Brief thermal settle before latency passes on wide-core blocks, then ramp P-state strictly for latency.
+                if (!quick_1t_mode && tc >= 8u) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                }
 
-                        out << kEngines[ei].name << "," << op_names[op] << "," << cr.name << ","
-                            << tc << "," << cr.streams_per_thread << "," << (tc * cr.streams_per_thread) << ","
-                            << enc_ws_b[cell] << "," << dec_ws_b[cell] << ","
-                            << med_off << "," << mn_off << "," << ci_off << ","
-                            << (med_off * rec_frac) << "," << med_wire << ","
-                            << cell_p50[cell] << "," << cell_p95[cell] << ","
-                            << cell_p99[cell] << "," << cell_p999[cell] << ","
-                            << total_verified[cell] << "," << isa_list[ii].name << ","
-                            << SERVAL_GIT_SHA << "," << bin_sha << "\n";
+                std::vector<std::vector<double>> worker_lats(tc);
+                for (uint32_t tid = 0u; tid < tc; ++tid) worker_lats[tid].resize(lat_per_worker);
+
+                if (!quick_1t_mode) {
+                    (void)pool.run_timed(tc, [&](uint32_t) { spin_boost_clock_ms(15u); });
+                }
+
+                struct LatPassSummary {
+                    double p50 = 0.0;
+                    double p95 = 0.0;
+                    double p99 = 0.0;
+                    double p999 = 0.0;
+                };
+                const uint32_t lat_passes = quick_1t_mode ? 1u : 3u;
+
+                for (size_t cell = 0u; cell < n_cells; ++cell) {
+                    const size_t ii = cell / kNumEngines;
+                    const size_t ei = cell % kNumEngines;
+                    const auto& sp = kEngines[ei];
+                    const uint32_t eff_cohorts =
+                        (isa_list[ii].code == SERVAL_SCALAR) ? 32u : cr.cohorts_per_round;
+                    const uint32_t per_s_step = eff_cohorts / cr.streams_per_thread;
+
+                    std::vector<LatPassSummary> pass_stats(lat_passes);
+                    for (uint32_t lp = 0u; lp < lat_passes; ++lp) {
+                        const uint32_t ramp_ms = quick_1t_mode ? 0u : ((lp == 0u) ? 5u : 2u);
+                        (void)pool.run_timed(tc, [&](uint32_t tid) {
+                            auto& ws = *scratches[tid];
+                            if (ramp_ms > 0u) spin_boost_clock_ms(ramp_ms);
+                            for (uint32_t s = 0u; s < cr.streams_per_thread; ++s) {
+                                worker_cell_streams[tid][cell][s]->reset((s * per_s_step) & 3u);
+                            }
+                            for (uint32_t w_it = 0u; w_it < warm_per_worker; ++w_it) {
+                                auto& st = *worker_cell_streams[tid][cell][w_it % cr.streams_per_thread];
+                                run_one_cohort(sp, st, ws, op, w_it / cr.streams_per_thread);
+                            }
+                            for (uint32_t it = 0u; it < lat_per_worker; ++it) {
+                                const uint32_t seq_it = warm_per_worker + it;
+                                auto& st = *worker_cell_streams[tid][cell][seq_it % cr.streams_per_thread];
+                                const auto s0 = std::chrono::steady_clock::now();
+                                run_one_cohort(sp, st, ws, op, seq_it / cr.streams_per_thread);
+                                const auto s1 = std::chrono::steady_clock::now();
+                                worker_lats[tid][it] = std::chrono::duration<double, std::micro>(s1 - s0).count();
+                            }
+                        });
+
+                        std::vector<double> all_lats;
+                        all_lats.reserve(static_cast<size_t>(tc) * lat_per_worker);
+                        for (uint32_t tid = 0u; tid < tc; ++tid) {
+                            all_lats.insert(all_lats.end(), worker_lats[tid].begin(), worker_lats[tid].end());
+                        }
+                        std::sort(all_lats.begin(), all_lats.end());
+                        pass_stats[lp].p50 = quantile_sorted(all_lats, 0.50);
+                        pass_stats[lp].p95 = quantile_sorted(all_lats, 0.95);
+                        pass_stats[lp].p99 = quantile_sorted(all_lats, 0.99);
+                        pass_stats[lp].p999 = quantile_sorted(all_lats, 0.999);
                     }
+
+                    std::sort(pass_stats.begin(), pass_stats.end(),
+                              [](const LatPassSummary& a, const LatPassSummary& b) noexcept {
+                                  return (a.p99 != b.p99) ? (a.p99 < b.p99) : (a.p999 < b.p999);
+                              });
+                    const auto& chosen = pass_stats[lat_passes / 2u];
+                    cell_p50[cell] = chosen.p50;
+                    cell_p95[cell] = chosen.p95;
+                    cell_p99[cell] = chosen.p99;
+                    cell_p999[cell] = chosen.p999;
+                }
+
+                for (size_t cell = 0u; cell < n_cells; ++cell) {
+                    const size_t ii = cell / kNumEngines;
+                    const size_t ei = cell % kNumEngines;
+                    const auto& sp = kEngines[ei];
+                    const double med_off = median_of(offered_samples[cell]);
+                    const double mean_off = mean_of(offered_samples[cell]);
+                    const double ci_off = ci95_halfwidth_student_t(offered_samples[cell]);
+                    const double med_wire = median_of(wire_samples[cell]);
+                    const double rec_ratio = cohort_erased_b[ei] / cohort_media_b[ei];
+                    const double med_rec = (op == 0) ? 0.0 : (med_off * rec_ratio);
+
+                    std::printf("  [%-28s | %-9s | %-12s | %2uT | %-10s] offered=%.3f GB/s (±%.3f) wire=%.3f GB/s p50=%.2f us p99=%.2f us ver=%llu\n",
+                                sp.name, op_names[op], cr.name, tc, isa_list[ii].name,
+                                med_off, ci_off, med_wire, cell_p50[cell], cell_p99[cell],
+                                static_cast<unsigned long long>(total_verified[cell]));
+
+                    char row[1024]{};
+                    std::snprintf(
+                        row, sizeof(row),
+                        "%s,%s,%s,%u,%u,%u,%zu,%zu,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%llu,%s,%s,%s\n",
+                        sp.name, op_names[op], cr.name, tc, cr.streams_per_thread, tc * cr.streams_per_thread,
+                        enc_ws_b[cell], dec_ws_b[cell], med_off, mean_off, ci_off, med_rec, med_wire,
+                        cell_p50[cell], cell_p95[cell], cell_p99[cell], cell_p999[cell],
+                        static_cast<unsigned long long>(total_verified[cell]),
+                        isa_list[ii].name, SERVAL_GIT_SHA, bin_sha.c_str());
+                    out << row;
                 }
             }
         }
     }
-
-    std::printf("[SFU Bench] Complete! Wrote %s\n", out_csv.c_str());
     return 0;
 }

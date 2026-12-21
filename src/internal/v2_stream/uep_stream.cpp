@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -20,7 +21,7 @@
 
 #include "internal/kernels/kernels.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
-#include "serval/tower.hpp"
+#include "internal/core/tower.hpp"
 
 namespace serval::v2::stream {
 
@@ -43,7 +44,6 @@ template <typename T>
 inline constexpr uint8_t kUepFamilyGf32 = 0xA0u;
 inline constexpr uint8_t kUepFamilyGf8Cauchy = 0xB0u;
 inline constexpr uint8_t kUepFamilyGf16 = 0xC0u;
-inline constexpr uint8_t kUepFamilyGf8Sr = 0xD0u;
 
 inline constexpr uint8_t kUepSubAll = 0x00u;
 inline constexpr uint8_t kUepSubMask64 = 0x01u;
@@ -58,14 +58,12 @@ enum class UepFieldKind : uint8_t {
     Gf32 = 0u,
     Gf16 = 1u,
     Gf8Cauchy = 2u,
-    Gf8Sr = 3u,
 };
 
 [[nodiscard]] inline UepFieldKind law_to_field_kind(uint32_t coding_law) noexcept {
     const uint32_t eff = effective_uep_law(coding_law);
     if (eff == SERVAL_V2_LAW_UEP_GF16_CAUCHY) return UepFieldKind::Gf16;
     if (eff == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY) return UepFieldKind::Gf8Cauchy;
-    if (eff == SERVAL_V2_LAW_UEP_GF8_SR_COHORT) return UepFieldKind::Gf8Sr;
     return UepFieldKind::Gf32;
 }
 
@@ -73,7 +71,6 @@ enum class UepFieldKind : uint8_t {
     switch (fk) {
         case UepFieldKind::Gf16: return kUepFamilyGf16;
         case UepFieldKind::Gf8Cauchy: return kUepFamilyGf8Cauchy;
-        case UepFieldKind::Gf8Sr: return kUepFamilyGf8Sr;
         default: return kUepFamilyGf32;
     }
 }
@@ -129,20 +126,8 @@ inline void bit_clear(uint64_t* mask, uint32_t idx) noexcept {
 }
 
 // ============================================================================
-// 1. Compile-Time GF(2^8) (0x11D) Tables for M1 NormCauchy & Jeff Reid SR-RS
+// 1. Compile-Time GF(2^8) (0x11D) Tables for Normalized Cauchy Priority UEP
 // ============================================================================
-
-[[nodiscard]] constexpr uint8_t gf8_mul_const(uint8_t a, uint8_t b) noexcept {
-    uint8_t p = 0u;
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        if ((b & 1u) != 0u) p ^= a;
-        const bool hi = (a & 0x80u) != 0u;
-        a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Du;
-        b >>= 1u;
-    }
-    return p;
-}
 
 
 struct Gf8InvTable {
@@ -214,73 +199,45 @@ struct NormCauchy15x240Table {
 alignas(64) inline constexpr NormCauchy24x4Table kNormCauchy24x4 = make_norm_cauchy_24x4();
 alignas(64) inline constexpr NormCauchy15x240Table kNormCauchy15x240 = make_norm_cauchy_15x240();
 
-// Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
-// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-//   r = 4: g_4(x) = x^4 + 0x38*x^3 + 0xCF*x^2 + 0x38*x + 1 (roots alpha^{126..129})
-//   r = 6: g_6(x) = x^6 + 0x25*x^5 + 0x6C*x^4 + 0x8E*x^3 + 0x6C*x^2 + 0x25*x + 1 (roots alpha^{125..130})
-struct SrRemainderTables {
-    std::array<std::array<uint8_t, 240>, 4> g4{};
-    std::array<std::array<uint8_t, 240>, 6> g6{};
-};
-
-[[nodiscard]] constexpr SrRemainderTables make_sr_remainder_tables() noexcept {
-    SrRemainderTables t{};
-    uint8_t rem4[4] = {1u, 0x38u, 0xCFu, 0x38u};
-    for (uint32_t d = 0u; d < 240u; ++d) {
-        for (uint32_t j = 0u; j < 4u; ++j) t.g4[j][d] = rem4[j];
-        const uint8_t f = rem4[3];
-        const uint8_t a = gf8_mul_const(f, 0x38u);
-        const uint8_t b = gf8_mul_const(f, 0xCFu);
-        rem4[3] = static_cast<uint8_t>(rem4[2] ^ a);
-        rem4[2] = static_cast<uint8_t>(rem4[1] ^ b);
-        rem4[1] = static_cast<uint8_t>(rem4[0] ^ a);
-        rem4[0] = f;
-    }
-    uint8_t rem6[6] = {1u, 0x25u, 0x6Cu, 0x8Eu, 0x6Cu, 0x25u};
-    for (uint32_t d = 0u; d < 240u; ++d) {
-        for (uint32_t j = 0u; j < 6u; ++j) t.g6[j][d] = rem6[j];
-        const uint8_t f = rem6[5];
-        const uint8_t a = gf8_mul_const(f, 0x25u);
-        const uint8_t b = gf8_mul_const(f, 0x6Cu);
-        const uint8_t c = gf8_mul_const(f, 0x8Eu);
-        rem6[5] = static_cast<uint8_t>(rem6[4] ^ a);
-        rem6[4] = static_cast<uint8_t>(rem6[3] ^ b);
-        rem6[3] = static_cast<uint8_t>(rem6[2] ^ c);
-        rem6[2] = static_cast<uint8_t>(rem6[1] ^ b);
-        rem6[1] = static_cast<uint8_t>(rem6[0] ^ a);
-        rem6[0] = f;
-    }
-    return t;
-}
-
-alignas(64) inline constexpr SrRemainderTables kSrRem = make_sr_remainder_tables();
-
 // ============================================================================
 // 2. CRC-16/CCITT & Bijective + Dyadic-Paired Coordinate Maps (P0-1, B7, S8)
 // ============================================================================
 
-[[nodiscard]] uint16_t uep_crc16_step(uint16_t crc, const uint8_t* data, size_t len) noexcept {
-    for (size_t i = 0u; i < len; ++i) {
-        crc ^= static_cast<uint16_t>(data[i]) << 8u;
+struct UepCrc16Table {
+    uint16_t entry[256];
+};
+
+constexpr UepCrc16Table make_uep_crc16_table() noexcept {
+    UepCrc16Table t{};
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        uint16_t crc = static_cast<uint16_t>(c << 8u);
         for (uint32_t b = 0u; b < 8u; ++b) {
             crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1u) ^ 0x1021u)
                                   : static_cast<uint16_t>(crc << 1u);
         }
+        t.entry[c] = crc;
+    }
+    return t;
+}
+
+alignas(64) inline constexpr UepCrc16Table kUepCrc16Tbl = make_uep_crc16_table();
+
+[[nodiscard]] inline uint16_t uep_crc16_step(uint16_t crc, const uint8_t* data, size_t len) noexcept {
+    for (size_t i = 0u; i < len; ++i) {
+        crc = static_cast<uint16_t>((crc << 8u) ^ kUepCrc16Tbl.entry[((crc >> 8u) ^ data[i]) & 0xFFu]);
     }
     return crc;
 }
 
-[[nodiscard]] uint16_t compute_uep_hdr_crc16(const uint8_t hdr14[14],
-                                             uint32_t coding_law,
+[[nodiscard]] uint16_t compute_uep_hdr_crc16(const uint8_t desc14[14],
+                                             uint32_t repair_id,
                                              uint64_t session_epoch,
-                                             uint64_t repair_ord,
                                              uint64_t newest_seq) noexcept {
-    uint16_t crc = uep_crc16_step(0xFFFFu, hdr14, 14u);
-    uint8_t aux[28]{};
-    store_le32(aux + 0u, effective_uep_law(coding_law));
+    uint16_t crc = uep_crc16_step(0xFFFFu, desc14, 14u);
+    uint8_t aux[20]{};
+    store_le32(aux + 0u, repair_id);
     store_le64(aux + 4u, session_epoch);
-    store_le64(aux + 12u, repair_ord & 0x7FFFFFFFULL);
-    store_le64(aux + 20u, newest_seq);
+    store_le64(aux + 12u, newest_seq);
     return uep_crc16_step(crc, aux, sizeof(aux));
 }
 
@@ -288,9 +245,10 @@ alignas(64) inline constexpr SrRemainderTables kSrRem = make_sr_remainder_tables
                                                         uint32_t& out_ord31,
                                                         uint32_t& out_directive,
                                                         uint8_t& out_custom_span,
-                                                        uint16_t& out_qwire_cap) noexcept {
-    // Bit 31 (counter overflow >= 2^31) and bits 59..63 MUST be 0 (also rejects UINT64_MAX!).
-    if ((repair_ord & 0xF800000080000000ULL) != 0ULL) {
+                                                        uint16_t& out_qwire_cap,
+                                                        bool& out_force_gf32_tail) noexcept {
+    // Bit 31 (counter overflow >= 2^31) and bits 60..63 MUST be 0 (bit 59 = kUepOrdForceGf32Tail).
+    if ((repair_ord & 0xF000000080000000ULL) != 0ULL) {
         return false;
     }
     const uint32_t dir = static_cast<uint32_t>((repair_ord >> 56u) & 0x7u);
@@ -301,6 +259,7 @@ alignas(64) inline constexpr SrRemainderTables kSrRem = make_sr_remainder_tables
     out_directive = dir;
     out_custom_span = (dir >= 5u) ? static_cast<uint8_t>((repair_ord >> 48u) & 0xFFu) : 0u;
     out_qwire_cap = (dir >= 5u) ? static_cast<uint16_t>((repair_ord >> 32u) & 0xFFFFu) : 0u;
+    out_force_gf32_tail = ((repair_ord & kUepOrdForceGf32Tail) != 0ULL);
     return true;
 }
 
@@ -348,7 +307,7 @@ alignas(64) inline constexpr SrRemainderTables kSrRem = make_sr_remainder_tables
 // 3. Multi-Field Logical <-> Slot Packing, Validation & SIMD Primitives
 // ============================================================================
 
-[[nodiscard]] inline constexpr uint32_t uep_max_slot_bytes(const serval_v2_options_t& opts) noexcept {
+[[nodiscard]] inline constexpr uint32_t uep_max_slot_bytes(const InternalStreamOptions& opts) noexcept {
     return opts.packet_bytes + 1u;
 }
 
@@ -367,6 +326,44 @@ alignas(64) inline constexpr SrRemainderTables kSrRem = make_sr_remainder_tables
 [[nodiscard]] inline size_t round_qwire_to_qsimd(uint16_t q_wire, size_t plane_stride) noexcept {
     const size_t q = ((static_cast<size_t>(q_wire) + 63u) / 64u) * 64u;
     return (q == 0u) ? 64u : std::min(q, plane_stride);
+}
+
+inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
+                                             size_t gf8_len,
+                                             uint8_t* dst_slot,
+                                             size_t gf32_plane_stride,
+                                             uint16_t& out_qw32,
+                                             uint16_t& out_qs32) noexcept {
+    const uint16_t qw32 = static_cast<uint16_t>((gf8_len + 3u) >> 2u);
+    const uint16_t qs32 = static_cast<uint16_t>(round_qwire_to_qsimd(qw32, gf32_plane_stride));
+    uint8_t* p0 = dst_slot;
+    uint8_t* p2 = dst_slot + gf32_plane_stride;
+    uint8_t* p1 = dst_slot + 2u * gf32_plane_stride;
+    uint8_t* p3 = dst_slot + 3u * gf32_plane_stride;
+    size_t k = 0u;
+    size_t b = 0u;
+    for (; b + 4u <= gf8_len; b += 4u, ++k) {
+        p0[k] = gf8_src[b + 0u];
+        p2[k] = gf8_src[b + 1u];
+        p1[k] = gf8_src[b + 2u];
+        p3[k] = gf8_src[b + 3u];
+    }
+    if (b < gf8_len) {
+        p0[k] = gf8_src[b + 0u];
+        p2[k] = (b + 1u < gf8_len) ? gf8_src[b + 1u] : 0u;
+        p1[k] = (b + 2u < gf8_len) ? gf8_src[b + 2u] : 0u;
+        p3[k] = 0u;
+        ++k;
+    }
+    if (gf32_plane_stride > k) {
+        const size_t zlen = gf32_plane_stride - k;
+        std::memset(p0 + k, 0, zlen);
+        std::memset(p2 + k, 0, zlen);
+        std::memset(p1 + k, 0, zlen);
+        std::memset(p3 + k, 0, zlen);
+    }
+    out_qw32 = qw32;
+    out_qs32 = qs32;
 }
 
 [[nodiscard]] bool validate_and_unpack_slot(UepFieldKind fk,
@@ -593,6 +590,11 @@ void pack_tiered_logical_to_slot(UepFieldKind fk,
     if (actual_len < 1u) return false;
     const size_t payload_len = actual_len - 1u;
     out_payload_len = payload_len;
+    if (out_tier != nullptr) {
+        *out_tier = (fk == UepFieldKind::Gf32)
+                        ? slot_base[2u * plane_stride]
+                        : ((fk == UepFieldKind::Gf16) ? slot_base[1u] : slot_base[2u]);
+    }
     if (!copy_payload) return true;
     if (payload_len > 0u && (out_payload == nullptr || out_cap < payload_len)) return false;
 
@@ -663,6 +665,7 @@ inline void ensure_slot_watermark(UepFieldKind fk,
                                   size_t plane_stride,
                                   uint16_t& dst_qsimd,
                                   uint16_t need_qsimd) noexcept {
+    assert(dst_qsimd <= plane_stride && need_qsimd <= plane_stride);
     if (dst_qsimd >= need_qsimd) return;
     const size_t delta = static_cast<size_t>(need_qsimd - dst_qsimd);
     if (fk == UepFieldKind::Gf32) {
@@ -969,15 +972,17 @@ inline void slot_scale_inplace(UepFieldKind fk,
 struct EncLayout {
     UepFieldKind fk = UepFieldKind::Gf32;
     size_t plane_stride = 0u;
+    size_t gf32_plane_stride = 0u;
     size_t slot_bytes = 0u;
+    size_t work_bytes = 0u;
+    size_t off_pack_scratch = 0u;
     uint32_t ring_cap = 0u;
     uint32_t ring_mask = 0u;
-    uint32_t sr_r = 0u;
     size_t off_planar = 0u;
     size_t off_work = 0u;
-    size_t off_sr_cache = 0u;
     size_t off_qwire = 0u;
     size_t off_qsimd = 0u;
+    size_t off_raw_len = 0u;
     size_t off_tier = 0u;
     size_t off_src_ptrs = 0u;
     size_t off_coeffs32 = 0u;
@@ -988,7 +993,10 @@ struct EncLayout {
 
 struct DecLayout {
     UepFieldKind fk = UepFieldKind::Gf32;
+    UepFieldKind base_fk = UepFieldKind::Gf32;
     size_t plane_stride = 0u;
+    size_t base_plane_stride = 0u;
+    size_t gf32_plane_stride = 0u;
     size_t slot_bytes = 0u;
     uint32_t ring_cap = 0u;
     uint32_t ring_mask = 0u;
@@ -1041,11 +1049,18 @@ struct UepEncoder {
     uint64_t magic = kUepEncMagicTag;
     void* workspace_base = nullptr;
     size_t workspace_bytes = 0u;
-    serval_v2_options_t opts{};
+    InternalStreamOptions opts{};
     const serval::KernelTable* kt = nullptr;
     EncLayout layout{};
     uint64_t session_epoch = 0u;
     uint64_t next_seq = 0u;
+    uint32_t next_ord31 = 0u;
+    uint32_t next_gf32_ord31 = 0u;
+    uint32_t gf16_cursor = 0u;
+    uint32_t endpoint_gf16_emits = 0u;
+    uint32_t sched_turn = 0u;
+    uint16_t endpoint_gf8_used = 0u;
+    bool tail_mode = false;
 
     bool gf8_ctx_valid = false;
     uint64_t gf8_ctx_newest = 0u;
@@ -1053,15 +1068,13 @@ struct UepEncoder {
     uint16_t gf8_ctx_span = 0u;
     uint64_t gf8_ctx_mask = 0u;
     uint32_t gf8_used_rows_mask = 0u;
-    uint16_t sr_cached_qwire = 0u;
-    bool sr_cache_ready = false;
-    uint8_t sr_slot_map[6] = {0u, 1u, 2u, 3u, 4u, 5u};
 
     uint8_t* ring_planar = nullptr;
     uint8_t* work_planar = nullptr;
-    uint8_t* sr_cache = nullptr;
+    uint8_t* pack_scratch = nullptr;
     uint16_t* ring_qwire = nullptr;
     uint16_t* ring_qsimd = nullptr;
+    uint16_t* ring_raw_len = nullptr;
     uint8_t* ring_tier = nullptr;
     const uint8_t** src_ptrs = nullptr;
     uint32_t* coeffs32 = nullptr;
@@ -1073,13 +1086,14 @@ struct UepDecoder {
     uint64_t magic = kUepDecMagicTag;
     void* workspace_base = nullptr;
     size_t workspace_bytes = 0u;
-    serval_v2_options_t opts{};
+    InternalStreamOptions opts{};
     const serval::KernelTable* kt = nullptr;
     DecLayout layout{};
     uint64_t session_epoch = 0u;
     uint64_t highest_seq_seen = 0u;
     bool has_seen_any = false;
     bool pending_harvest = false;
+    bool promoted_to_gf32 = false;
     uint32_t active_vars_cnt = 0u;
     uint32_t active_pivots_cnt = 0u;
     uint32_t deliv_head = 0u;
@@ -1130,12 +1144,13 @@ struct UepDecoder {
 
 namespace {
 
-[[nodiscard]] bool compute_slot_geometry(const serval_v2_options_t& opts,
+[[nodiscard]] bool compute_slot_geometry(const InternalStreamOptions& opts,
                                          UepFieldKind& out_fk,
                                          size_t& out_plane_stride,
+                                         size_t& out_gf32_plane_stride,
                                          size_t& out_slot_bytes) noexcept {
     out_fk = law_to_field_kind(opts.coding_law);
-    const uint32_t max_w = (out_fk == UepFieldKind::Gf8Cauchy || out_fk == UepFieldKind::Gf8Sr) ? 240u : 256u;
+    const uint32_t max_w = (out_fk == UepFieldKind::Gf8Cauchy) ? 240u : 256u;
     if ((opts.flags & ~SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK) != 0u) {
         return false;
     }
@@ -1144,24 +1159,33 @@ namespace {
         return false;
     }
     const size_t tot = static_cast<size_t>(max_slot) + 2u;
+    out_gf32_plane_stride = ((tot + 255u) / 256u) * 64u;
     if (out_fk == UepFieldKind::Gf32) {
-        out_plane_stride = ((tot + 255u) / 256u) * 64u;
-        out_slot_bytes = 4u * out_plane_stride;
+        out_plane_stride = out_gf32_plane_stride;
+        out_slot_bytes = 4u * out_gf32_plane_stride;
     } else if (out_fk == UepFieldKind::Gf16) {
         out_plane_stride = ((tot + 127u) / 128u) * 64u;
         out_slot_bytes = 2u * out_plane_stride;
     } else {
-        out_plane_stride = ((tot + 63u) / 64u) * 64u;
-        out_slot_bytes = out_plane_stride;
+        out_plane_stride = 4u * out_gf32_plane_stride;
+        out_slot_bytes = 4u * out_gf32_plane_stride;
     }
     return true;
 }
 
-[[nodiscard]] bool compute_enc_layout(const serval_v2_options_t& opts, EncLayout& out) noexcept {
-    if (!compute_slot_geometry(opts, out.fk, out.plane_stride, out.slot_bytes)) return false;
+[[nodiscard]] bool compute_enc_layout(const InternalStreamOptions& opts, EncLayout& out) noexcept {
+    if (!compute_slot_geometry(opts, out.fk, out.plane_stride, out.gf32_plane_stride, out.work_bytes)) return false;
+    if (out.fk == UepFieldKind::Gf8Cauchy) {
+        const size_t tot = static_cast<size_t>(uep_max_slot_bytes(opts)) + 2u;
+        const size_t gf8_stride = ((tot + 63u) / 64u) * 64u;
+        out.plane_stride = gf8_stride;
+        out.slot_bytes = gf8_stride;
+    } else {
+        out.slot_bytes = out.work_bytes;
+    }
+
     out.ring_cap = round_up_pow2_u32(opts.w);
     out.ring_mask = out.ring_cap - 1u;
-    out.sr_r = (out.fk == UepFieldKind::Gf8Sr) ? ((opts.attempt == 6u) ? 6u : 4u) : 0u;
 
     size_t cur = sizeof(UepEncoder);
     auto bump = [&](size_t bytes, size_t& off_out) noexcept -> bool {
@@ -1172,22 +1196,27 @@ namespace {
 
     size_t sz = 0u;
     if (!checked_mul_sz(out.ring_cap, out.slot_bytes, sz) || !bump(sz, out.off_planar)) return false;
-    if (!bump(out.slot_bytes, out.off_work)) return false;
-    if (out.sr_r > 0u) {
-        if (!checked_mul_sz(out.sr_r, out.slot_bytes, sz) || !bump(sz, out.off_sr_cache)) return false;
+    if (!bump(out.work_bytes, out.off_work)) return false;
+    if (out.fk == UepFieldKind::Gf8Cauchy) {
+        if (!bump(out.work_bytes, out.off_pack_scratch)) return false;
+    } else {
+        out.off_pack_scratch = 0u;
     }
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qwire)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qsimd)) return false;
+    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_raw_len)) return false;
     if (!bump(static_cast<size_t>(out.ring_cap), out.off_tier)) return false;
     if (!bump(256u * sizeof(const uint8_t*), out.off_src_ptrs)) return false;
     if (!bump(256u * sizeof(uint32_t), out.off_coeffs32)) return false;
-    if (!bump(256u * sizeof(uint16_t), out.off_coeffs16)) return false;
-    if (!bump(256u * sizeof(uint8_t), out.off_coeffs8)) return false;
+    out.off_coeffs16 = out.off_coeffs32;
+    out.off_coeffs8 = out.off_coeffs32;
     return align_up_64(cur, out.total_bytes);
 }
 
-[[nodiscard]] bool compute_dec_layout(const serval_v2_options_t& opts, DecLayout& out) noexcept {
-    if (!compute_slot_geometry(opts, out.fk, out.plane_stride, out.slot_bytes)) return false;
+[[nodiscard]] bool compute_dec_layout(const InternalStreamOptions& opts, DecLayout& out) noexcept {
+    if (!compute_slot_geometry(opts, out.fk, out.plane_stride, out.gf32_plane_stride, out.slot_bytes)) return false;
+    out.base_fk = out.fk;
+    out.base_plane_stride = out.plane_stride;
     if (opts.u_cap == 0u || opts.u_cap > 256u || opts.v_max < opts.u_cap || opts.v_max > 512u ||
         opts.reorder_capacity > 64u) {
         return false;
@@ -1267,13 +1296,6 @@ uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) 
     return uep_norm_cauchy_coeff_gf8(row_label, source_seq);
 }
 
-uint8_t uep_test_sr_coeff_gf8(uint32_t sr_r, uint32_t row_label, uint32_t dist_from_newest) noexcept {
-    if (dist_from_newest >= 240u) return 0u;
-    if (sr_r == 4u) return kSrRem.g4[row_label % 4u][dist_from_newest];
-    if (sr_r == 6u) return kSrRem.g6[row_label % 6u][dist_from_newest];
-    return 0u;
-}
-
 UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept {
     if (dec == nullptr || dec->magic != kUepDecMagicTag) return {};
     UepDecoderStats s = dec->stats;
@@ -1283,7 +1305,7 @@ UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept {
     return s;
 }
 
-#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+#if defined(SERVAL_ENABLE_TEST_HOOKS)
 void uep_test_fused_dot_1dst_gf16(const serval::KernelTable& kt,
                                   uint8_t* dst_base,
                                   const uint8_t* const* srcs,
@@ -1318,13 +1340,41 @@ void uep_test_get_pivot_meta(const UepDecoder* dec,
     out_is_xor = dec->piv_is_xor[row_r];
     out_qsimd = dec->piv_qsimd[row_r];
 }
+
+void uep_test_get_promo_state(const UepDecoder* dec,
+                              bool& out_promoted,
+                              uint32_t& out_fk,
+                              size_t& out_plane_stride,
+                              uint16_t& out_work_prev_qsimd,
+                              uint32_t& out_ring_cap) noexcept {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag) {
+        out_promoted = false;
+        out_fk = 0u;
+        out_plane_stride = 0u;
+        out_work_prev_qsimd = 0u;
+        out_ring_cap = 0u;
+        return;
+    }
+    out_promoted = dec->promoted_to_gf32;
+    out_fk = static_cast<uint32_t>(dec->layout.fk);
+    out_plane_stride = dec->layout.plane_stride;
+    out_work_prev_qsimd = dec->work_prev_qsimd;
+    out_ring_cap = dec->layout.ring_cap;
+}
+
+uint16_t uep_test_get_ring_qsimd(const UepDecoder* dec, uint32_t rsl) noexcept {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag || rsl >= dec->layout.ring_cap) {
+        return 0u;
+    }
+    return dec->ring_qsimd[rsl];
+}
 #endif
 
 // ============================================================================
 // 5. Encoder Implementation
 // ============================================================================
 
-serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,
+serval_status_t uep_encoder_workspace_bytes(const InternalStreamOptions* opts,
                                             size_t* out_bytes) noexcept {
     if (opts == nullptr || out_bytes == nullptr) return SERVAL_STATUS_INVALID_ARGUMENT;
     EncLayout lay{};
@@ -1333,7 +1383,7 @@ serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t uep_encoder_create(const serval_v2_options_t* opts,
+serval_status_t uep_encoder_create(const InternalStreamOptions* opts,
                                    void* workspace,
                                    size_t workspace_bytes,
                                    UepEncoder** out_enc) noexcept {
@@ -1363,18 +1413,25 @@ serval_status_t uep_encoder_create(const serval_v2_options_t* opts,
     enc->next_seq = 0u;
     enc->ring_planar = start_trivial_array<uint8_t>(base + lay.off_planar,
                                                     static_cast<size_t>(lay.ring_cap) * lay.slot_bytes);
-    enc->work_planar = start_trivial_array<uint8_t>(base + lay.off_work, lay.slot_bytes);
-    enc->sr_cache = (lay.sr_r > 0u)
-                        ? start_trivial_array<uint8_t>(base + lay.off_sr_cache,
-                                                       static_cast<size_t>(lay.sr_r) * lay.slot_bytes)
-                        : nullptr;
+    enc->work_planar = start_trivial_array<uint8_t>(base + lay.off_work, lay.work_bytes);
+    enc->pack_scratch = (lay.off_pack_scratch != 0u)
+                            ? start_trivial_array<uint8_t>(base + lay.off_pack_scratch, lay.work_bytes)
+                            : nullptr;
     enc->ring_qwire = start_trivial_array<uint16_t>(base + lay.off_qwire, lay.ring_cap);
     enc->ring_qsimd = start_trivial_array<uint16_t>(base + lay.off_qsimd, lay.ring_cap);
+    enc->ring_raw_len = start_trivial_array<uint16_t>(base + lay.off_raw_len, lay.ring_cap);
     enc->ring_tier = start_trivial_array<uint8_t>(base + lay.off_tier, lay.ring_cap);
     enc->src_ptrs = start_trivial_array<const uint8_t*>(base + lay.off_src_ptrs, 256u);
-    enc->coeffs32 = start_trivial_array<uint32_t>(base + lay.off_coeffs32, 256u);
-    enc->coeffs16 = start_trivial_array<uint16_t>(base + lay.off_coeffs16, 256u);
-    enc->coeffs8 = start_trivial_array<uint8_t>(base + lay.off_coeffs8, 256u);
+    uint8_t* coeff_mem = base + lay.off_coeffs32;
+    enc->coeffs32 = (lay.fk == UepFieldKind::Gf32)
+                        ? start_trivial_array<uint32_t>(coeff_mem, 256u)
+                        : nullptr;
+    enc->coeffs16 = (lay.fk == UepFieldKind::Gf16)
+                        ? start_trivial_array<uint16_t>(coeff_mem, 256u)
+                        : nullptr;
+    enc->coeffs8 = (lay.fk == UepFieldKind::Gf8Cauchy)
+                       ? start_trivial_array<uint8_t>(coeff_mem, 256u)
+                       : nullptr;
 
     *out_enc = enc;
     return SERVAL_STATUS_OK;
@@ -1384,14 +1441,19 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     if (enc == nullptr || enc->magic != kUepEncMagicTag) return SERVAL_STATUS_INVALID_ARGUMENT;
     enc->session_epoch = session_epoch;
     enc->next_seq = 0u;
+    enc->next_ord31 = 0u;
+    enc->next_gf32_ord31 = 0u;
+    enc->gf16_cursor = 0u;
+    enc->endpoint_gf16_emits = 0u;
+    enc->sched_turn = 0u;
+    enc->endpoint_gf8_used = 0u;
+    enc->tail_mode = false;
     enc->gf8_ctx_valid = false;
     enc->gf8_used_rows_mask = 0u;
-    enc->sr_cached_qwire = 0u;
-    enc->sr_cache_ready = false;
-    for (uint8_t i = 0u; i < 6u; ++i) enc->sr_slot_map[i] = i;
     // Preserve enc->ring_qsimd[] across reset(): ring_planar[] is not bulk-zeroed on reset,
     // so ring_qsimd[slot] tracks the dirty physical byte watermark cleared on the next pack_tiered_logical_to_slot().
     std::memset(enc->ring_qwire, 0, static_cast<size_t>(enc->layout.ring_cap) * sizeof(uint16_t));
+    std::memset(enc->ring_raw_len, 0, static_cast<size_t>(enc->layout.ring_cap) * sizeof(uint16_t));
     std::memset(enc->ring_tier, 0, enc->layout.ring_cap);
     return SERVAL_STATUS_OK;
 }
@@ -1402,11 +1464,16 @@ void uep_encoder_destroy(UepEncoder* enc) noexcept {
     }
 }
 
-serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
-                                        uint64_t repair_ord,
-                                        uint8_t* out_wire,
-                                        size_t out_cap,
-                                        size_t* out_written) noexcept {
+namespace {
+
+serval_status_t uep_encoder_emit_core(UepEncoder* enc,
+                                      uint64_t repair_ord,
+                                      bool use_exact_raw_cap,
+                                      uint32_t exact_max_raw_bytes,
+                                      bool allow_tier_fallback,
+                                      uint8_t* out_wire,
+                                      size_t out_cap,
+                                      size_t* out_written) noexcept {
     if (enc == nullptr || enc->magic != kUepEncMagicTag || out_written == nullptr ||
         (out_cap > 0u && out_wire == nullptr)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
@@ -1428,12 +1495,23 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
     uint32_t directive = 0u;
     uint8_t custom_span = 0u;
     uint16_t qwire_cap = 0u;
-    if (!validate_and_split_repair_ord(repair_ord, ord31, directive, custom_span, qwire_cap)) {
+    bool force_gf32_tail = false;
+    if (!validate_and_split_repair_ord(repair_ord, ord31, directive, custom_span, qwire_cap, force_gf32_tail)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     *out_written = 0u;
     if (enc->next_seq == 0u) {
         return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
+
+    const UepFieldKind fk = enc->layout.fk;
+    if (!force_gf32_tail) {
+        if (fk == UepFieldKind::Gf8Cauchy && ord31 >= 15u) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (fk == UepFieldKind::Gf16 && ord31 >= 32768u) {
+            return SERVAL_STATUS_EXHAUSTED;
+        }
     }
 
     const uint64_t newest_seq = enc->next_seq - 1u;
@@ -1455,51 +1533,74 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         const uint32_t m3 = ord31 % 3u;
         max_tier = (m3 == 0u) ? 0u : ((m3 == 1u) ? 1u : 2u);
     } else {
-        // LAW_DEFAULT (= GF8_NORM_CAUCHY), 2TIER_EGS, GF8_NORM_CAUCHY, GF16_CAUCHY, GF8_SR_COHORT
         max_tier = ((ord31 & 1u) == 0u) ? 0u : 2u;
     }
 
-    const bool has_tier_filter = (max_tier < 2u);
-    const bool has_len_filter = (qwire_cap > 0u);
-
-    auto pos_eligible = [&](uint32_t rel_i) noexcept -> bool {
-        const uint32_t sl = static_cast<uint32_t>(win_start + rel_i) & enc->layout.ring_mask;
-        if (has_tier_filter && enc->ring_tier[sl] > max_tier) return false;
-        if (has_len_filter && enc->ring_qwire[sl] > qwire_cap) return false;
+    const bool has_len_filter = use_exact_raw_cap || (qwire_cap > 0u);
+    auto len_eligible = [&](uint32_t sl) noexcept -> bool {
+        if (use_exact_raw_cap) return enc->ring_raw_len[sl] <= exact_max_raw_bytes;
+        if (qwire_cap > 0u) return enc->ring_qwire[sl] <= qwire_cap;
         return true;
     };
 
     uint8_t elig[256]{};
     uint32_t n_elig = 0u;
-    if (!has_tier_filter && !has_len_filter && !scoped_single_h_run) {
-        for (uint32_t i = 0u; i < avail; ++i) elig[i] = 1u;
-        n_elig = avail;
-    } else if (scoped_single_h_run) {
-        int32_t i = static_cast<int32_t>(avail) - 1;
-        while (i >= 0 && !pos_eligible(static_cast<uint32_t>(i))) --i;
-        if (i >= 0) {
-            const int32_t end_i = i;
-            while (i >= 0 && pos_eligible(static_cast<uint32_t>(i))) --i;
-            const uint32_t start_i = static_cast<uint32_t>(i + 1);
-            for (uint32_t k = start_i; k <= static_cast<uint32_t>(end_i); ++k) {
-                elig[k] = 1u;
-                ++n_elig;
+    bool fell_back_tier = false;
+
+    auto collect_for_tier = [&](uint8_t tier_cap) noexcept {
+        std::memset(elig, 0, avail);
+        n_elig = 0u;
+        const bool tier_filt = (tier_cap < 2u);
+        auto pos_ok = [&](uint32_t rel_i) noexcept -> bool {
+            const uint32_t sl = static_cast<uint32_t>(win_start + rel_i) & enc->layout.ring_mask;
+            if (tier_filt && enc->ring_tier[sl] > tier_cap) return false;
+            if (has_len_filter && !len_eligible(sl)) return false;
+            return true;
+        };
+        if (!tier_filt && !has_len_filter && !scoped_single_h_run) {
+            for (uint32_t i = 0u; i < avail; ++i) elig[i] = 1u;
+            n_elig = avail;
+        } else if (scoped_single_h_run && tier_cap == 0u) {
+            int32_t i = static_cast<int32_t>(avail) - 1;
+            while (i >= 0 && !pos_ok(static_cast<uint32_t>(i))) --i;
+            if (i >= 0) {
+                const int32_t end_i = i;
+                while (i >= 0 && pos_ok(static_cast<uint32_t>(i))) --i;
+                const uint32_t start_i = static_cast<uint32_t>(i + 1);
+                for (uint32_t k = start_i; k <= static_cast<uint32_t>(end_i); ++k) {
+                    elig[k] = 1u;
+                    ++n_elig;
+                }
+            }
+        } else {
+            for (uint32_t i = 0u; i < avail; ++i) {
+                if (pos_ok(i)) {
+                    elig[i] = 1u;
+                    ++n_elig;
+                }
             }
         }
-    } else {
-        for (uint32_t i = 0u; i < avail; ++i) {
-            if (pos_eligible(i)) {
-                elig[i] = 1u;
-                ++n_elig;
+    };
+
+    collect_for_tier(max_tier);
+    if (n_elig == 0u && allow_tier_fallback && max_tier < 2u) {
+        if (max_tier == 0u) {
+            collect_for_tier(1u);
+            if (n_elig > 0u) {
+                max_tier = 1u;
+                fell_back_tier = true;
+            }
+        }
+        if (n_elig == 0u) {
+            collect_for_tier(2u);
+            if (n_elig > 0u) {
+                max_tier = 2u;
+                fell_back_tier = true;
             }
         }
     }
-
-    bool fell_back_any = false;
     if (n_elig == 0u) {
-        fell_back_any = (has_tier_filter || has_len_filter || scoped_single_h_run);
-        for (uint32_t i = 0u; i < avail; ++i) elig[i] = 1u;
-        n_elig = avail;
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
     }
 
     uint8_t sub_mode = kUepSubAll;
@@ -1605,10 +1706,9 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         }
     }
 
-    const UepFieldKind fk = enc->layout.fk;
-    const bool non_h_scope_enc = (max_tier > 0u || fell_back_any);
+    const bool non_h_scope_enc = (max_tier > 0u || fell_back_tier);
     const bool explicit_h_only_enc = !non_h_scope_enc;
-    const uint8_t hdr_mode = static_cast<uint8_t>(
+    const uint8_t base_hdr_mode = static_cast<uint8_t>(
         field_kind_to_family(fk) |
         (non_h_scope_enc ? kUepHdrFallbackNonH : 0u) |
         (explicit_h_only_enc ? kUepHdrExplicitHOnly : 0u) |
@@ -1621,24 +1721,33 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         enc->src_ptrs[i] = enc->ring_planar + static_cast<size_t>(sl) * enc->layout.slot_bytes;
     }
 
-    const size_t unit_b = field_kind_unit_bytes(fk);
-    const size_t total_wire = kUepWireHeaderBytes + unit_b * static_cast<size_t>(max_qwire);
-
-    const uint32_t max_gf8_rows =
-        (fk == UepFieldKind::Gf8Cauchy) ? 15u : ((fk == UepFieldKind::Gf8Sr) ? enc->layout.sr_r : 0u);
+    const uint32_t max_gf8_rows = (fk == UepFieldKind::Gf8Cauchy) ? 15u : 0u;
     uint32_t gf8_row_label = 0u;
     bool same_gf8_ctx = false;
-    if (max_gf8_rows > 0u) {
-        gf8_row_label = ord31 % max_gf8_rows;
+    bool promote_emit_gf32 = force_gf32_tail && (max_gf8_rows > 0u);
+    if (max_gf8_rows > 0u && !promote_emit_gf32) {
+        gf8_row_label = ord31;
         same_gf8_ctx = enc->gf8_ctx_valid &&
                        enc->gf8_ctx_newest == newest_seq &&
-                       ((enc->gf8_ctx_mode & 0xF3u) == (hdr_mode & 0xF3u)) &&
+                       ((enc->gf8_ctx_mode & 0xF3u) == (base_hdr_mode & 0xF3u)) &&
                        enc->gf8_ctx_span == static_cast<uint16_t>(avail) &&
                        enc->gf8_ctx_mask == mask_or_runs;
         if (same_gf8_ctx && ((enc->gf8_used_rows_mask >> gf8_row_label) & 1u) != 0u) {
-            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+            promote_emit_gf32 = true;
         }
     }
+
+    const UepFieldKind wire_fk = promote_emit_gf32 ? UepFieldKind::Gf32 : fk;
+    const uint16_t wire_qwire =
+        promote_emit_gf32 ? static_cast<uint16_t>((max_qwire + 3u) >> 2u) : max_qwire;
+    const uint8_t hdr_mode = static_cast<uint8_t>(
+        field_kind_to_family(wire_fk) |
+        (non_h_scope_enc ? kUepHdrFallbackNonH : 0u) |
+        (explicit_h_only_enc ? kUepHdrExplicitHOnly : 0u) |
+        sub_mode);
+
+    const size_t unit_b = field_kind_unit_bytes(wire_fk);
+    const size_t total_wire = kUepWireHeaderBytes + unit_b * static_cast<size_t>(wire_qwire);
     if (out_wire == nullptr || out_cap < total_wire) {
         *out_written = total_wire;
         return SERVAL_STATUS_INVALID_SIZE;
@@ -1648,7 +1757,34 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
     const size_t q_simd = round_qwire_to_qsimd(max_qwire, P);
     uint8_t* const body = out_wire + kUepWireHeaderBytes;
 
-    if (fk == UepFieldKind::Gf32) {
+    if (promote_emit_gf32) {
+        const size_t P32 = enc->layout.gf32_plane_stride;
+        const size_t qs32 = round_qwire_to_qsimd(wire_qwire, P32);
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            std::memset(enc->work_planar + p * P32, 0, qs32);
+        }
+        for (uint32_t i = 0u; i < active_cnt; ++i) {
+            const uint64_t s_seq = win_start + active_rel[i];
+            const uint32_t sl = static_cast<uint32_t>(s_seq) & enc->layout.ring_mask;
+            uint16_t d_qw = 0u;
+            uint16_t d_qs = 0u;
+            convert_gf8_bytes_to_gf32_planes(enc->src_ptrs[i], enc->ring_qwire[sl],
+                                             enc->pack_scratch, P32, d_qw, d_qs);
+            if (qs32 > d_qs) {
+                const size_t zlen = qs32 - d_qs;
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    std::memset(enc->pack_scratch + p * P32 + d_qs, 0, zlen);
+                }
+            }
+            const uint32_t c32 = uep_cauchy_coeff_gf32(enc->session_epoch, ord31, s_seq);
+            slot_mul_add_1(UepFieldKind::Gf32, *enc->kt, enc->work_planar,
+                           enc->pack_scratch, P32, c32, qs32);
+        }
+        std::memcpy(body + 0u * wire_qwire, enc->work_planar + 0u * P32, wire_qwire);
+        std::memcpy(body + 1u * wire_qwire, enc->work_planar + 1u * P32, wire_qwire);
+        std::memcpy(body + 2u * wire_qwire, enc->work_planar + 2u * P32, wire_qwire);
+        std::memcpy(body + 3u * wire_qwire, enc->work_planar + 3u * P32, wire_qwire);
+    } else if (fk == UepFieldKind::Gf32) {
         for (uint32_t i = 0u; i < active_cnt; ++i) {
             enc->coeffs32[i] = uep_cauchy_coeff_gf32(enc->session_epoch, ord31, win_start + active_rel[i]);
         }
@@ -1661,7 +1797,7 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         }
         fused_dot_1dst_gf16(*enc->kt, enc->work_planar, enc->src_ptrs, c16,
                             active_cnt, P, q_simd, /*accumulate=*/false);
-    } else if (fk == UepFieldKind::Gf8Cauchy) {
+    } else {
         uint8_t* c8 = enc->coeffs8;
         if (gf8_row_label > 0u) {
             for (uint32_t i = 0u; i < active_cnt; ++i) {
@@ -1671,33 +1807,13 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
         fused_dot_1dst_gf8(*enc->kt, body, enc->src_ptrs, c8,
                            active_cnt, max_qwire, /*accumulate=*/false,
                            /*all_ones_xor=*/(gf8_row_label == 0u));
-    } else {
-        // Self-reciprocal polynomial constant-sharing & loop-inverted register-resident LFSR schedule:
-        // Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-        const uint32_t r_sr = enc->layout.sr_r;
-        const size_t sb = enc->layout.slot_bytes;
-        if (!same_gf8_ctx || !enc->sr_cache_ready) {
-            if (r_sr == 4u) {
-                dispatch_stream_uep_sr4_gf8(enc->kt->isa, enc->sr_cache, sb,
-                                            enc->src_ptrs, active_cnt, q_simd);
-            } else {
-                dispatch_stream_uep_sr6_gf8(enc->kt->isa, enc->sr_cache, sb,
-                                            enc->src_ptrs, active_cnt, q_simd);
-            }
-            for (uint32_t j = 0u; j < r_sr; ++j) enc->sr_slot_map[j] = static_cast<uint8_t>(j);
-            enc->sr_cached_qwire = max_qwire;
-            enc->sr_cache_ready = true;
-        }
-        std::memcpy(body,
-                    enc->sr_cache + static_cast<size_t>(enc->sr_slot_map[gf8_row_label]) * sb,
-                    max_qwire);
     }
 
-    if (max_gf8_rows > 0u) {
+    if (max_gf8_rows > 0u && !promote_emit_gf32) {
         if (!same_gf8_ctx) {
             enc->gf8_ctx_valid = true;
             enc->gf8_ctx_newest = newest_seq;
-            enc->gf8_ctx_mode = hdr_mode;
+            enc->gf8_ctx_mode = base_hdr_mode;
             enc->gf8_ctx_span = static_cast<uint16_t>(avail);
             enc->gf8_ctx_mask = mask_or_runs;
             enc->gf8_used_rows_mask = (1u << gf8_row_label);
@@ -1708,25 +1824,193 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
 
     out_wire[0] = hdr_mode;
     out_wire[1] = static_cast<uint8_t>(enc->session_epoch & 0xFFu);
-    store_le16_u(out_wire + 2u, max_qwire);
+    store_le16_u(out_wire + 2u, wire_qwire);
     store_le16_u(out_wire + 4u, static_cast<uint16_t>(avail));
     store_le64(out_wire + 6u, mask_or_runs);
-    const uint16_t crc = compute_uep_hdr_crc16(
-        out_wire, enc->opts.coding_law, enc->session_epoch, repair_ord, newest_seq);
+    const uint16_t crc = compute_uep_hdr_crc16(out_wire, ord31, enc->session_epoch, newest_seq);
     store_le16_u(out_wire + 14u, crc);
+    store_le32(out_wire + 16u, ord31);
 
-    if (fk == UepFieldKind::Gf32) {
-        std::memcpy(body + 0u * max_qwire, enc->work_planar + 0u * P, max_qwire);
-        std::memcpy(body + 1u * max_qwire, enc->work_planar + 1u * P, max_qwire);
-        std::memcpy(body + 2u * max_qwire, enc->work_planar + 2u * P, max_qwire);
-        std::memcpy(body + 3u * max_qwire, enc->work_planar + 3u * P, max_qwire);
-    } else if (fk == UepFieldKind::Gf16) {
-        std::memcpy(body + 0u * max_qwire, enc->work_planar + 0u * P, max_qwire);
-        std::memcpy(body + 1u * max_qwire, enc->work_planar + 1u * P, max_qwire);
+    if (!promote_emit_gf32) {
+        if (fk == UepFieldKind::Gf32) {
+            std::memcpy(body + 0u * wire_qwire, enc->work_planar + 0u * P, wire_qwire);
+            std::memcpy(body + 1u * wire_qwire, enc->work_planar + 1u * P, wire_qwire);
+            std::memcpy(body + 2u * wire_qwire, enc->work_planar + 2u * P, wire_qwire);
+            std::memcpy(body + 3u * wire_qwire, enc->work_planar + 3u * P, wire_qwire);
+        } else if (fk == UepFieldKind::Gf16) {
+            std::memcpy(body + 0u * wire_qwire, enc->work_planar + 0u * P, wire_qwire);
+            std::memcpy(body + 1u * wire_qwire, enc->work_planar + 1u * P, wire_qwire);
+        }
     }
 
     *out_written = total_wire;
     return SERVAL_STATUS_OK;
+}
+
+}  // namespace
+
+serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
+                                        uint64_t repair_ord,
+                                        uint8_t* out_wire,
+                                        size_t out_cap,
+                                        size_t* out_written) noexcept {
+    const uint32_t dir = static_cast<uint32_t>((repair_ord >> 56u) & 0x7u);
+    const serval_status_t st = uep_encoder_emit_core(
+        enc, repair_ord, false, 0u, (dir == 0u), out_wire, out_cap, out_written);
+    if (st == SERVAL_STATUS_OK) {
+        const uint32_t ord31 = static_cast<uint32_t>(repair_ord & 0x7FFFFFFFu);
+        if (ord31 >= enc->next_ord31) {
+            enc->next_ord31 = ord31 + 1u;
+        }
+    }
+    return st;
+}
+
+serval_status_t uep_encoder_emit_request(UepEncoder* enc,
+                                         const serval_request_t* req,
+                                         uint8_t* out_wire,
+                                         size_t out_cap,
+                                         size_t* out_written) noexcept {
+    if (enc == nullptr || enc->magic != kUepEncMagicTag || out_written == nullptr ||
+        (out_cap > 0u && out_wire == nullptr)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const uint32_t scope = (req != nullptr) ? req->scope : static_cast<uint32_t>(SERVAL_NORMAL);
+    const uint32_t req_span = (req != nullptr) ? req->span : 0u;
+    const uint32_t req_max_b = (req != nullptr) ? req->max_source_bytes : 0u;
+    if (scope > SERVAL_TAIL) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (enc->next_seq == 0u) {
+        *out_written = 0u;
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
+
+    const uint8_t custom_span =
+        (req_span > 0u && req_span < enc->opts.w) ? static_cast<uint8_t>(req_span) : 0u;
+    const bool use_exact_raw_cap = (req_max_b > 0u);
+    const uint32_t exact_max_raw_bytes =
+        use_exact_raw_cap ? std::min(req_max_b, enc->opts.packet_bytes) : 0u;
+
+    const UepFieldKind fk = enc->layout.fk;
+    const bool is_gf8_cauchy = (fk == UepFieldKind::Gf8Cauchy);
+    const bool is_gf16 = (fk == UepFieldKind::Gf16);
+
+    const uint32_t turn3 = enc->sched_turn % 3u;
+    uint8_t req_tier = 2u;
+    if (scope == SERVAL_HIGH_ONLY) {
+        req_tier = 0u;
+    } else if (scope == SERVAL_HIGH_MED) {
+        req_tier = 1u;
+    } else if (scope == SERVAL_ALL || scope == SERVAL_TAIL) {
+        req_tier = 2u;
+    } else if (enc->tail_mode) {
+        req_tier = 2u;
+    } else {
+        req_tier = static_cast<uint8_t>(turn3);
+    }
+
+    bool force_gf32_tail = is_gf8_cauchy && (enc->tail_mode || scope == SERVAL_TAIL);
+    uint32_t ord31 = 0u;
+    uint32_t chosen_gf8_row = 16u;
+
+    if (is_gf8_cauchy) {
+        if (!force_gf32_tail && (enc->endpoint_gf8_used & 0x7FFFu) == 0x7FFFu) {
+            force_gf32_tail = true;
+            req_tier = (scope == SERVAL_NORMAL) ? 2u : req_tier;
+        }
+        if (force_gf32_tail) {
+            if (enc->next_gf32_ord31 >= 0x80000000u) {
+                *out_written = 0u;
+                return SERVAL_STATUS_EXHAUSTED;
+            }
+            ord31 = enc->next_gf32_ord31;
+        } else {
+            bool eff_multi_tier = (req_tier > 0u);
+            if (!eff_multi_tier && scope == SERVAL_NORMAL) {
+                const uint64_t newest_seq = enc->next_seq - 1u;
+                uint32_t avail = static_cast<uint32_t>(std::min<uint64_t>(enc->next_seq, enc->opts.w));
+                if (custom_span > 0u && custom_span < avail) avail = custom_span;
+                const uint64_t win_start = newest_seq + 1u - avail;
+                bool any_h = false;
+                for (uint32_t i = 0u; i < avail; ++i) {
+                    const uint32_t sl = static_cast<uint32_t>(win_start + i) & enc->layout.ring_mask;
+                    if (enc->ring_tier[sl] == 0u &&
+                        (!use_exact_raw_cap || enc->ring_raw_len[sl] <= exact_max_raw_bytes)) {
+                        any_h = true;
+                        break;
+                    }
+                }
+                if (!any_h) eff_multi_tier = true;
+            }
+            if (eff_multi_tier && (enc->endpoint_gf8_used & 1u) == 0u) {
+                chosen_gf8_row = 0u;
+            } else {
+                const uint32_t free_nonzero = (~static_cast<uint32_t>(enc->endpoint_gf8_used)) & 0x7FFEu;
+                chosen_gf8_row = (free_nonzero != 0u)
+                                     ? serval::baseline_ctz64(free_nonzero)
+                                     : 0u;
+            }
+            ord31 = chosen_gf8_row;
+        }
+    } else if (is_gf16) {
+        if (enc->endpoint_gf16_emits >= 32768u) {
+            *out_written = 0u;
+            return SERVAL_STATUS_EXHAUSTED;
+        }
+        ord31 = enc->gf16_cursor & 0x7FFFu;
+    } else {
+        if (enc->next_ord31 >= 0x80000000u) {
+            *out_written = 0u;
+            return SERVAL_STATUS_EXHAUSTED;
+        }
+        ord31 = enc->next_ord31;
+    }
+
+    const bool has_custom = (custom_span > 0u);
+    uint32_t directive = 0u;
+    if (req_tier == 0u) {
+        directive = has_custom ? 5u : 1u;
+    } else if (req_tier == 1u) {
+        directive = has_custom ? 6u : 2u;
+    } else {
+        directive = has_custom ? 7u : 3u;
+    }
+
+    uint64_t r_ord = uep_make_repair_ord(ord31, directive, custom_span, 0u);
+    if (force_gf32_tail) {
+        r_ord |= kUepOrdForceGf32Tail;
+    }
+    const bool allow_fallback = (scope == SERVAL_NORMAL);
+    const serval_status_t st = uep_encoder_emit_core(
+        enc, r_ord, use_exact_raw_cap, exact_max_raw_bytes, allow_fallback,
+        out_wire, out_cap, out_written);
+
+    if (st == SERVAL_STATUS_OK) {
+        if (scope == SERVAL_TAIL) {
+            enc->tail_mode = true;
+        }
+        if (scope == SERVAL_NORMAL) {
+            ++enc->sched_turn;
+        }
+        if (is_gf8_cauchy) {
+            if (force_gf32_tail) {
+                ++enc->next_gf32_ord31;
+            } else if (chosen_gf8_row < 15u) {
+                enc->endpoint_gf8_used = static_cast<uint16_t>(enc->endpoint_gf8_used | (1u << chosen_gf8_row));
+            }
+        } else if (is_gf16) {
+            ++enc->endpoint_gf16_emits;
+            enc->gf16_cursor = (enc->gf16_cursor + 1u) & 0x7FFFu;
+        } else {
+            ++enc->next_ord31;
+        }
+    }
+    return st;
+}
+
+uint64_t uep_encoder_source_count(const UepEncoder* enc) noexcept {
+    return (enc != nullptr && enc->magic == kUepEncMagicTag) ? enc->next_seq : 0u;
 }
 
 // ============================================================================
@@ -1734,6 +2018,125 @@ serval_status_t uep_encoder_emit_repair(UepEncoder* enc,
 // ============================================================================
 
 namespace {
+
+void promote_uep_decoder_gf8_to_gf32(UepDecoder* dec) noexcept {
+    if (dec->promoted_to_gf32 || dec->layout.fk == UepFieldKind::Gf32) {
+        return;
+    }
+    const size_t P32 = dec->layout.gf32_plane_stride;
+    const size_t sb = dec->layout.slot_bytes;
+    for (uint32_t rsl = 0u; rsl < dec->layout.ring_cap; ++rsl) {
+        uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(rsl) * sb;
+        if (dec->ring_state[rsl] == 0u) {
+            std::memset(slot_pl, 0, sb);
+            dec->ring_qwire[rsl] = 0u;
+            dec->ring_qsimd[rsl] = 0u;
+            continue;
+        }
+        const size_t old_qw = dec->ring_qwire[rsl];
+        std::memcpy(dec->scratch_planar, slot_pl, old_qw);
+        convert_gf8_bytes_to_gf32_planes(dec->scratch_planar, old_qw, slot_pl, P32,
+                                         dec->ring_qwire[rsl], dec->ring_qsimd[rsl]);
+    }
+    for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
+        uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * sb;
+        if (dec->piv_used[r] == 0u) {
+            std::memset(piv_pl, 0, sb);
+            dec->piv_qsimd[r] = 0u;
+            dec->piv_is_xor[r] = 0u;
+            continue;
+        }
+        const size_t old_qs = dec->piv_qsimd[r];
+        std::memcpy(dec->scratch_planar, piv_pl, old_qs);
+        uint16_t dummy_qw = 0u;
+        convert_gf8_bytes_to_gf32_planes(dec->scratch_planar, old_qs, piv_pl, P32,
+                                         dummy_qw, dec->piv_qsimd[r]);
+        dec->piv_is_xor[r] = 0u;
+    }
+    std::memset(dec->work_planar, 0, sb);
+    dec->layout.fk = UepFieldKind::Gf32;
+    dec->layout.plane_stride = P32;
+    dec->promoted_to_gf32 = true;
+    dec->work_prev_qsimd = static_cast<uint16_t>(P32);
+}
+
+inline void convert_gf32_planes_to_gf8_bytes(const uint8_t* src_slot,
+                                             size_t gf32_plane_stride,
+                                             uint8_t* gf8_dst,
+                                             size_t gf8_len) noexcept {
+    const uint8_t* p0 = src_slot;
+    const uint8_t* p2 = src_slot + gf32_plane_stride;
+    const uint8_t* p1 = src_slot + 2u * gf32_plane_stride;
+    const uint8_t* p3 = src_slot + 3u * gf32_plane_stride;
+    size_t k = 0u;
+    size_t b = 0u;
+    for (; b + 4u <= gf8_len; b += 4u, ++k) {
+        gf8_dst[b + 0u] = p0[k];
+        gf8_dst[b + 1u] = p2[k];
+        gf8_dst[b + 2u] = p1[k];
+        gf8_dst[b + 3u] = p3[k];
+    }
+    if (b < gf8_len) {
+        gf8_dst[b] = p0[k];
+        if (b + 1u < gf8_len) gf8_dst[b + 1u] = p2[k];
+        if (b + 2u < gf8_len) gf8_dst[b + 2u] = p1[k];
+    }
+}
+
+void revert_uep_decoder_gf32_to_gf8(UepDecoder* dec,
+                                    const uint8_t* pre_piv_used,
+                                    const uint8_t* pre_piv_is_xor,
+                                    const uint16_t* pre_piv_qsimd,
+                                    const uint16_t* pre_ring_qsimd,
+                                    uint16_t pre_work_prev_qsimd) noexcept {
+    const size_t P32 = dec->layout.gf32_plane_stride;
+    const size_t P8 = dec->layout.base_plane_stride;
+    const size_t sb = dec->layout.slot_bytes;
+    for (uint32_t rsl = 0u; rsl < dec->layout.ring_cap; ++rsl) {
+        uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(rsl) * sb;
+        if (dec->ring_state[rsl] == 0u) {
+            std::memset(slot_pl, 0, sb);
+            dec->ring_qwire[rsl] = 0u;
+            dec->ring_qsimd[rsl] = pre_ring_qsimd[rsl];
+            continue;
+        }
+        // ring_actual_len stores 1B tier + payload_len; packed logical length is 2B len + ring_actual_len.
+        const uint16_t old_qw = static_cast<uint16_t>(2u + dec->ring_actual_len[rsl]);
+        const uint16_t old_qs = static_cast<uint16_t>(round_qwire_to_qsimd(old_qw, P8));
+        convert_gf32_planes_to_gf8_bytes(slot_pl, P32, dec->scratch_planar, old_qw);
+        std::memcpy(slot_pl, dec->scratch_planar, old_qw);
+        if (sb > old_qw) {
+            std::memset(slot_pl + old_qw, 0, sb - old_qw);
+        }
+        dec->ring_qwire[rsl] = old_qw;
+        dec->ring_qsimd[rsl] = old_qs;
+    }
+    for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
+        uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * sb;
+        if (pre_piv_used[r] == 0u) {
+            std::memset(piv_pl, 0, sb);
+            dec->piv_used[r] = 0u;
+            dec->piv_qsimd[r] = pre_piv_qsimd[r];
+            dec->piv_is_xor[r] = 0u;
+            continue;
+        }
+        const uint16_t old_qs = pre_piv_qsimd[r];
+        convert_gf32_planes_to_gf8_bytes(piv_pl, P32, dec->scratch_planar, old_qs);
+        std::memcpy(piv_pl, dec->scratch_planar, old_qs);
+        if (sb > old_qs) {
+            std::memset(piv_pl + old_qs, 0, sb - old_qs);
+        }
+        dec->piv_used[r] = pre_piv_used[r];
+        dec->piv_is_xor[r] = pre_piv_is_xor[r];
+        dec->piv_qsimd[r] = old_qs;
+    }
+    std::memset(dec->work_planar, 0, sb);
+    std::memset(dec->scratch_planar, 0, sb);
+    dec->layout.fk = dec->layout.base_fk;
+    dec->layout.plane_stride = P8;
+    dec->promoted_to_gf32 = false;
+    dec->work_prev_qsimd = pre_work_prev_qsimd;
+}
 
 [[nodiscard]] inline uint64_t* piv_mask_row(UepDecoder* dec, uint32_t r) noexcept {
     return dec->piv_row_mask + static_cast<size_t>(r) * kMaxVWords;
@@ -2276,7 +2679,7 @@ void project_expired_vars(UepDecoder* dec,
 
 }  // namespace
 
-serval_status_t uep_decoder_workspace_bytes(const serval_v2_options_t* opts,
+serval_status_t uep_decoder_workspace_bytes(const InternalStreamOptions* opts,
                                             size_t* out_bytes) noexcept {
     if (opts == nullptr || out_bytes == nullptr) return SERVAL_STATUS_INVALID_ARGUMENT;
     DecLayout lay{};
@@ -2285,7 +2688,7 @@ serval_status_t uep_decoder_workspace_bytes(const serval_v2_options_t* opts,
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t uep_decoder_create(const serval_v2_options_t* opts,
+serval_status_t uep_decoder_create(const InternalStreamOptions* opts,
                                    void* workspace,
                                    size_t workspace_bytes,
                                    UepDecoder** out_dec) noexcept {
@@ -2371,12 +2774,32 @@ serval_status_t uep_decoder_reset(UepDecoder* dec, uint64_t session_epoch) noexc
     dec->highest_seq_seen = 0u;
     dec->has_seen_any = false;
     dec->pending_harvest = false;
+    if (dec->promoted_to_gf32) {
+        dec->layout.fk = dec->layout.base_fk;
+        dec->layout.plane_stride = dec->layout.base_plane_stride;
+        dec->promoted_to_gf32 = false;
+        std::memset(dec->ring_planar, 0, static_cast<size_t>(dec->layout.ring_cap) * dec->layout.slot_bytes);
+        std::memset(dec->work_planar, 0, dec->layout.slot_bytes);
+    } else {
+        for (uint32_t s = 0u; s < dec->layout.ring_cap; ++s) {
+            const uint16_t qs = dec->ring_qsimd[s];
+            if (qs > 0u) {
+                uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(s) * dec->layout.slot_bytes;
+                uint16_t zero_wm = 0u;
+                ensure_slot_watermark(dec->layout.fk, slot_pl, dec->layout.plane_stride, zero_wm, qs);
+            }
+        }
+        if (dec->work_prev_qsimd > 0u) {
+            uint16_t zero_wm = 0u;
+            ensure_slot_watermark(dec->layout.fk, dec->work_planar, dec->layout.plane_stride, zero_wm, dec->work_prev_qsimd);
+        }
+    }
+    std::memset(dec->ring_qsimd, 0, static_cast<size_t>(dec->layout.ring_cap) * sizeof(uint16_t));
+    dec->work_prev_qsimd = 0u;
     dec->active_vars_cnt = 0u;
     dec->active_pivots_cnt = 0u;
     dec->deliv_head = 0u;
     dec->deliv_count = 0u;
-    // Preserve dec->ring_qsimd[] and dec->work_prev_qsimd across reset(): ring_planar[] and work_planar[]
-    // are not bulk-zeroed on reset, so their watermarks ensure shorter post-reset packets zero stale tail bytes.
     dec->stats = {};
     std::memset(dec->ring_qwire, 0, static_cast<size_t>(dec->layout.ring_cap) * sizeof(uint16_t));
     std::memset(dec->ring_actual_len, 0, static_cast<size_t>(dec->layout.ring_cap) * sizeof(uint16_t));
@@ -2416,17 +2839,13 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         newest_seq == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    ByteSpan sp_ws{}, sp_in{};
-    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
-        !make_span(wire_data, wire_bytes, sp_in) ||
-        spans_overlap(sp_ws, sp_in)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
+
     uint32_t ord31 = 0u;
     uint32_t directive = 0u;
     uint8_t custom_span = 0u;
     uint16_t qwire_cap = 0u;
-    if (!validate_and_split_repair_ord(repair_ord, ord31, directive, custom_span, qwire_cap)) {
+    bool force_gf32_tail_unused = false;
+    if (!validate_and_split_repair_ord(repair_ord, ord31, directive, custom_span, qwire_cap, force_gf32_tail_unused)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     (void)directive;
@@ -2437,43 +2856,62 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         return SERVAL_STATUS_INVALID_SIZE;
     }
 
-    const UepFieldKind fk = dec->layout.fk;
-    const uint8_t expected_family = field_kind_to_family(fk);
+    const uint16_t got_crc = load_le16_u(wire_data + 14u);
+    const uint32_t hdr_ord31 = load_le32(wire_data + 16u);
+    const uint16_t exp_crc = compute_uep_hdr_crc16(wire_data, hdr_ord31, dec->session_epoch, newest_seq);
+    if (got_crc != exp_crc || (hdr_ord31 & 0x80000000u) != 0u || hdr_ord31 != ord31) {
+        dec->stats.inconsistent_rejected += 1u;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+
+    const UepFieldKind base_fk = dec->layout.base_fk;
+    const uint8_t base_family = field_kind_to_family(base_fk);
+    const bool can_promote_gf32 = (base_fk == UepFieldKind::Gf8Cauchy);
     const bool has_prefix_tier = true;
     const uint8_t hdr_mode = wire_data[0];
+    const uint8_t wire_family = static_cast<uint8_t>(hdr_mode & 0xF0u);
     const bool non_h_scope = ((hdr_mode & kUepHdrFallbackNonH) != 0u);
     const bool explicit_h_only = ((hdr_mode & kUepHdrExplicitHOnly) != 0u);
     const uint8_t sub_mode = static_cast<uint8_t>(hdr_mode & 0x03u);
-    if ((hdr_mode & 0xF0u) != expected_family ||
+    if ((wire_family != base_family && !(can_promote_gf32 && wire_family == kUepFamilyGf32)) ||
         sub_mode > kUepSubAnchor48 ||
         (explicit_h_only == non_h_scope)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
+        dec->stats.inconsistent_rejected += 1u;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+    const UepFieldKind wire_fk = (wire_family == kUepFamilyGf32) ? UepFieldKind::Gf32 : base_fk;
+    if ((wire_fk == UepFieldKind::Gf8Cauchy && ord31 >= 15u) ||
+        (wire_fk == UepFieldKind::Gf16 && ord31 >= 32768u)) {
+        dec->stats.inconsistent_rejected += 1u;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
     const uint8_t epoch8 = wire_data[1];
     if (epoch8 != static_cast<uint8_t>(dec->session_epoch & 0xFFu)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
+        dec->stats.inconsistent_rejected += 1u;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
 
     const uint16_t q_wire = load_le16_u(wire_data + 2u);
     const uint16_t win_span = load_le16_u(wire_data + 4u);
     const uint64_t mask_or_runs = load_le64_u(wire_data + 6u);
-    const uint16_t got_crc = load_le16_u(wire_data + 14u);
-    const uint16_t exp_crc = compute_uep_hdr_crc16(
-        wire_data, dec->opts.coding_law, dec->session_epoch, repair_ord, newest_seq);
-    if (got_crc != exp_crc) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
 
     if (win_span == 0u || win_span > dec->opts.w || static_cast<uint64_t>(win_span - 1u) > newest_seq) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    const uint16_t q_min = min_legal_qwire(fk);
-    const uint16_t q_max = max_legal_qwire(fk, uep_max_slot_bytes(dec->opts));
-    const size_t unit_b = field_kind_unit_bytes(fk);
+    const uint16_t q_min = min_legal_qwire(wire_fk);
+    const uint16_t q_max = max_legal_qwire(wire_fk, uep_max_slot_bytes(dec->opts));
+    const size_t unit_b = field_kind_unit_bytes(wire_fk);
     if (q_wire < q_min || q_wire > q_max ||
         wire_bytes != kUepWireHeaderBytes + unit_b * static_cast<size_t>(q_wire)) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
+
+    const UepFieldKind target_fk =
+        (wire_fk == UepFieldKind::Gf32) ? UepFieldKind::Gf32 : dec->layout.fk;
+    const uint16_t eff_qwire =
+        (target_fk == UepFieldKind::Gf32 && wire_fk != UepFieldKind::Gf32)
+            ? static_cast<uint16_t>((q_wire + 3u) >> 2u)
+            : q_wire;
 
     const uint64_t keep_span = static_cast<uint64_t>(dec->opts.w) + dec->opts.reorder_capacity;
     const uint64_t max_jump = decoder_max_forward_jump(dec, keep_span);
@@ -2565,9 +3003,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     bool any_known_non_h = false;
     uint8_t known_pos[256];
     uint8_t unk_pos[256];
-    const uint32_t r_sr = (fk == UepFieldKind::Gf8Sr) ? ((dec->opts.attempt == 6u) ? 6u : 4u) : 0u;
-    const uint32_t gf8_row_label =
-        (fk == UepFieldKind::Gf8Cauchy) ? (ord31 % 15u) : ((fk == UepFieldKind::Gf8Sr) ? (ord31 % r_sr) : 0u);
+    const uint32_t gf8_row_label = (wire_fk == UepFieldKind::Gf8Cauchy) ? ord31 : 0u;
 
     // O6/O7: Classify known vs unknown in O(n_active) O(1) direct-mapped lookups BEFORE evaluating
     // any GF(2^32)/GF(2^16) field inversions, so n_unk == 0 early-out executes 0 inversions!
@@ -2575,7 +3011,11 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         const uint64_t s_seq = dec->active_seqs[i];
         uint32_t rsl = 0u;
         if (ring_has_seq(dec, s_seq, rsl)) {
-            if (dec->ring_qwire[rsl] > q_wire) {
+            const uint16_t ring_eff_qw =
+                (target_fk == UepFieldKind::Gf32 && dec->layout.fk != UepFieldKind::Gf32)
+                    ? static_cast<uint16_t>((dec->ring_qwire[rsl] + 3u) >> 2u)
+                    : dec->ring_qwire[rsl];
+            if (ring_eff_qw > eff_qwire) {
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
@@ -2625,34 +3065,59 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         return SERVAL_STATUS_DEPENDENT_REPAIR;
     }
 
-    auto eval_active_coeff = [&](uint32_t pos_i, uint64_t s_seq) noexcept -> uint32_t {
-        if (fk == UepFieldKind::Gf32) {
+    const uint32_t U_pre = dec->layout.u_cap;
+    const bool did_promote_here =
+        (wire_fk == UepFieldKind::Gf32 && dec->layout.fk != UepFieldKind::Gf32);
+    uint8_t pre_promo_piv_used[256]{};
+    uint8_t pre_promo_piv_is_xor[256]{};
+    uint16_t pre_promo_piv_qsimd[256]{};
+    uint16_t* const pre_promo_ring_qsimd = dec->known_coeffs16;
+    const uint16_t pre_promo_work_prev_qsimd = dec->work_prev_qsimd;
+    if (did_promote_here) {
+        for (uint32_t r = 0u; r < U_pre; ++r) {
+            pre_promo_piv_used[r] = dec->piv_used[r];
+            pre_promo_piv_is_xor[r] = dec->piv_is_xor[r];
+            pre_promo_piv_qsimd[r] = dec->piv_qsimd[r];
+        }
+        for (uint32_t rsl = 0u; rsl < dec->layout.ring_cap; ++rsl) {
+            pre_promo_ring_qsimd[rsl] = dec->ring_qsimd[rsl];
+        }
+        promote_uep_decoder_gf8_to_gf32(dec);
+    }
+    auto revert_promo_if_needed = [&]() noexcept {
+        if (did_promote_here) {
+            revert_uep_decoder_gf32_to_gf8(dec, pre_promo_piv_used, pre_promo_piv_is_xor,
+                                           pre_promo_piv_qsimd, pre_promo_ring_qsimd,
+                                           pre_promo_work_prev_qsimd);
+        }
+    };
+    const UepFieldKind fk = dec->layout.fk;
+
+    auto eval_active_coeff = [&](uint64_t s_seq) noexcept -> uint32_t {
+        if (wire_fk == UepFieldKind::Gf32) {
             return uep_cauchy_coeff_gf32(dec->session_epoch, ord31, s_seq);
         }
-        if (fk == UepFieldKind::Gf16) {
+        if (wire_fk == UepFieldKind::Gf16) {
             return uep_cauchy_coeff_gf16(dec->session_epoch, ord31, s_seq);
         }
-        if (fk == UepFieldKind::Gf8Cauchy) {
-            return uep_norm_cauchy_coeff_gf8(gf8_row_label, s_seq);
-        }
-        const uint32_t deg_d = (n_active - 1u) - pos_i;
-        return (r_sr == 4u) ? kSrRem.g4[gf8_row_label][deg_d] : kSrRem.g6[gf8_row_label][deg_d];
+        return uep_norm_cauchy_coeff_gf8(gf8_row_label, s_seq);
     };
 
     const bool is_xor_row_gf8 = (fk == UepFieldKind::Gf8Cauchy && gf8_row_label == 0u);
+    (void)unk_pos;
     if (!is_xor_row_gf8) {
         for (uint32_t k = 0u; k < n_known; ++k) {
             const uint32_t pos_i = known_pos[k];
-            dec->known_coeffs[k] = eval_active_coeff(pos_i, dec->active_seqs[pos_i]);
+            dec->known_coeffs[k] = eval_active_coeff(dec->active_seqs[pos_i]);
         }
     }
     for (uint32_t u = 0u; u < n_unk; ++u) {
-        dec->unk_coeffs[u] = is_xor_row_gf8 ? 1u : eval_active_coeff(unk_pos[u], dec->unk_seqs[u]);
+        dec->unk_coeffs[u] = is_xor_row_gf8 ? 1u : eval_active_coeff(dec->unk_seqs[u]);
     }
 
     const size_t P = dec->layout.plane_stride;
     const uint16_t base_qsimd = [&]() noexcept -> uint16_t {
-        uint16_t q = static_cast<uint16_t>(round_qwire_to_qsimd(q_wire, P));
+        uint16_t q = static_cast<uint16_t>(round_qwire_to_qsimd(eff_qwire, P));
         for (uint32_t i = 0u; i < n_known; ++i) {
             const uint16_t sqs = dec->ring_qsimd[dec->known_slots[i]];
             if (sqs > q) q = sqs;
@@ -2690,10 +3155,22 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     for (uint32_t evict_attempt = 0u; evict_attempt < 2u; ++evict_attempt) {
         uint16_t cur_qsimd = base_qsimd;
         if (fk == UepFieldKind::Gf32) {
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                std::memcpy(dec->work_planar + p * P, body + p * q_wire, q_wire);
-                if (cur_qsimd > q_wire) {
-                    std::memset(dec->work_planar + p * P + q_wire, 0, static_cast<size_t>(cur_qsimd - q_wire));
+            if (wire_fk == UepFieldKind::Gf32) {
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    std::memcpy(dec->work_planar + p * P, body + p * q_wire, q_wire);
+                    if (cur_qsimd > q_wire) {
+                        std::memset(dec->work_planar + p * P + q_wire, 0, static_cast<size_t>(cur_qsimd - q_wire));
+                    }
+                }
+            } else {
+                uint16_t d_qw = 0u;
+                uint16_t d_qs = 0u;
+                convert_gf8_bytes_to_gf32_planes(body, q_wire, dec->work_planar, P, d_qw, d_qs);
+                if (cur_qsimd > d_qs) {
+                    const size_t zlen = static_cast<size_t>(cur_qsimd - d_qs);
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        std::memset(dec->work_planar + p * P + d_qs, 0, zlen);
+                    }
                 }
             }
             if (n_known > 0u) {
@@ -2732,6 +3209,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
 
         if (n_unk == 0u) {
             if (!is_slot_all_zero(fk, dec->work_planar, P, cur_qsimd)) {
+                revert_promo_if_needed();
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
@@ -2753,12 +3231,14 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             if (!validate_and_unpack_slot(fk, dec->scratch_planar, P, cur_qsimd,
                                           uep_max_slot_bytes(dec->opts), has_prefix_tier,
                                           nullptr, 0u, raw_actual_b)) {
+                revert_promo_if_needed();
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
             if (has_prefix_tier) {
                 const uint8_t raw_tier = extract_packed_slot_tier(fk, dec->scratch_planar, P);
                 if (is_h_scoped && raw_tier != 0u) {
+                    revert_promo_if_needed();
                     dec->stats.inconsistent_rejected += 1u;
                     return SERVAL_STATUS_INCONSISTENT_EQUATION;
                 }
@@ -2818,9 +3298,10 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
 
         auto abort_all_tentative = [&](bool commit_first_strikes) noexcept {
             rollback_tentative();
+            const bool keep_strikes = commit_first_strikes && !has_hidden_evictions && !did_promote_here;
             for (uint32_t r = 0u; r < U; ++r) {
                 const bool was_hidden = (((evict_hide_mask[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
-                dec->piv_used[r] = (commit_first_strikes && !has_hidden_evictions) ? strike_piv_used[r] : orig_piv_used[r];
+                dec->piv_used[r] = keep_strikes ? strike_piv_used[r] : orig_piv_used[r];
                 dec->piv_is_xor[r] = orig_piv_is_xor[r];
                 dec->piv_qsimd[r] = orig_piv_qsimd[r];
                 if (was_hidden) {
@@ -2830,6 +3311,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                     }
                 }
             }
+            revert_promo_if_needed();
         };
 
         auto commit_pending_evictions = [&](const uint32_t* preserve_coeffs) noexcept {
@@ -3041,7 +3523,8 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
-            const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + unit_b - 1u) / unit_b);
+            const size_t active_unit_b = field_kind_unit_bytes(fk);
+            const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + active_unit_b - 1u) / active_unit_b);
             const uint16_t rec_qs = static_cast<uint16_t>(round_qwire_to_qsimd(rec_qw, P));
 
             // C1 preflight: validate downstream non-expiring pivots reduced to nnz <= 1 by substituting `lv`
@@ -3382,25 +3865,9 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     return harvest_determined_variables(dec);
 }
 
-serval_status_t uep_pack_repair_ord_checked(uint32_t ord31,
-                                            serval_uep_directive_t directive,
-                                            uint8_t custom_span,
-                                            uint16_t qwire_cap,
-                                            uint64_t* out_repair_ord) noexcept {
-    if (out_repair_ord == nullptr) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if ((ord31 & 0x80000000u) != 0u ||
-        directive > SERVAL_UEP_DIRECTIVE_SCOPED_FULL ||
-        (directive <= SERVAL_UEP_DIRECTIVE_LATEST_HIGH_RUN &&
-         (custom_span != 0u || qwire_cap != 0u))) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    *out_repair_ord = uep_make_repair_ord(ord31, directive, custom_span, qwire_cap);
-    return SERVAL_STATUS_OK;
-}
 
-serval_status_t uep_repair_max_wire_bytes(const serval_v2_options_t* opts,
+
+serval_status_t uep_repair_max_wire_bytes(const InternalStreamOptions* opts,
                                           size_t* out_wire_bytes) noexcept {
     if (opts == nullptr || out_wire_bytes == nullptr) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
@@ -3414,13 +3881,14 @@ serval_status_t uep_repair_max_wire_bytes(const serval_v2_options_t* opts,
     if (opts->profile != SERVAL_WIRE_V2_STREAM_UEP) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    const serval_status_t st = validate_stream_options(opts, SERVAL_V2_ROLE_UNSPECIFIED, true);
+    const serval_status_t st = validate_stream_options(opts, SERVAL_V2_ROLE_UNSPECIFIED);
     if (st != SERVAL_STATUS_OK) {
         return st;
     }
     const UepFieldKind fk = law_to_field_kind(opts->coding_law);
-    const uint16_t q_max = max_legal_qwire(fk, uep_max_slot_bytes(*opts));
-    const size_t elem_b = (fk == UepFieldKind::Gf32) ? 4u : ((fk == UepFieldKind::Gf16) ? 2u : 1u);
+    const UepFieldKind max_fk = (fk == UepFieldKind::Gf8Cauchy) ? UepFieldKind::Gf32 : fk;
+    const uint16_t q_max = max_legal_qwire(max_fk, uep_max_slot_bytes(*opts));
+    const size_t elem_b = field_kind_unit_bytes(max_fk);
     *out_wire_bytes = kUepWireHeaderBytes + elem_b * static_cast<size_t>(q_max);
     return SERVAL_STATUS_OK;
 }
@@ -3439,7 +3907,11 @@ serval_status_t uep_encoder_add_source(UepEncoder* enc,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const uint32_t max_slot = uep_max_slot_bytes(enc->opts);
-    if (data_bytes >= max_slot) {
+    if (enc->opts.fixed_size != 0u) {
+        if (data_bytes != static_cast<size_t>(enc->opts.packet_bytes)) {
+            return SERVAL_STATUS_INVALID_SIZE;
+        }
+    } else if (data_bytes >= max_slot) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
     if (data_bytes > 0u) {
@@ -3463,10 +3935,13 @@ serval_status_t uep_encoder_add_source(UepEncoder* enc,
         static_cast<uint16_t>(data_bytes),
         qw);
     enc->ring_qwire[slot] = qw;
+    enc->ring_raw_len[slot] = static_cast<uint16_t>(data_bytes);
     enc->ring_tier[slot] = tier;
     enc->next_seq = seq + 1u;
+    enc->tail_mode = false;
+    enc->endpoint_gf8_used = 0u;
+    enc->endpoint_gf16_emits = 0u;
     enc->gf8_ctx_valid = false;
-    enc->sr_cache_ready = false;
     return SERVAL_STATUS_OK;
 }
 
@@ -3482,7 +3957,11 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const uint32_t max_slot = uep_max_slot_bytes(dec->opts);
-    if (data_bytes >= max_slot) {
+    if (dec->opts.fixed_size != 0u) {
+        if (data_bytes != static_cast<size_t>(dec->opts.packet_bytes)) {
+            return SERVAL_STATUS_INVALID_SIZE;
+        }
+    } else if (data_bytes >= max_slot) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
     if (data_bytes > 0u) {
@@ -3633,18 +4112,29 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
             continue;
         }
         const uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(rsl) * dec->layout.slot_bytes;
+        uint8_t peek_tier = 0u;
         size_t payload_len = 0u;
         if (!validate_and_unpack_tiered_slot(
                 dec->layout.fk, slot_pl, dec->layout.plane_stride, dec->ring_qsimd[rsl],
-                max_slot, nullptr, nullptr, 0u, false, payload_len)) {
+                max_slot, &peek_tier, nullptr, 0u, false, payload_len)) {
             dec->ring_pinned[rsl] = 0u;
             dec->deliv_head = (dec->deliv_head + 1u) % cap;
             dec->deliv_count -= 1u;
             continue;
         }
+        if (dec->opts.fixed_size != 0u && payload_len != static_cast<size_t>(dec->opts.packet_bytes)) {
+            dec->ring_pinned[rsl] = 0u;
+            dec->deliv_head = (dec->deliv_head + 1u) % cap;
+            dec->deliv_count -= 1u;
+            dec->stats.inconsistent_rejected += 1u;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
         dec->ring_actual_len[rsl] = static_cast<uint16_t>(1u + payload_len);
-        if (payload_len > 0u && (out_data == nullptr || out_cap < payload_len)) {
+        if (out_data == nullptr || out_cap < payload_len) {
             *out_seq = seq;
+            if (out_tier != nullptr) {
+                *out_tier = peek_tier;
+            }
             *out_bytes = payload_len;
             return SERVAL_STATUS_INVALID_SIZE;
         }
@@ -3675,31 +4165,36 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
     return SERVAL_STATUS_NEED_MORE_PACKETS;
 }
 
-serval_status_t uep_decoder_copy_stats(const UepDecoder* dec,
-                                       serval_uep_decoder_stats_t* out_stats) noexcept {
-    if (dec == nullptr || dec->magic != kUepDecMagicTag || out_stats == nullptr) {
+serval_status_t uep_decoder_add_repair_wire(UepDecoder* dec,
+                                            uint64_t newest_seq,
+                                            const uint8_t* wire_data,
+                                            size_t wire_bytes) noexcept {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag ||
+        wire_data == nullptr || newest_seq == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    ByteSpan sp_ws{}, sp_out{};
-    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
-        !make_span(out_stats, sizeof(*out_stats), sp_out) ||
-        spans_overlap(sp_ws, sp_out)) {
+    if (wire_bytes < kUepWireHeaderBytes) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+    const uint32_t hdr_ord31 = load_le32(wire_data + 16u);
+    if ((hdr_ord31 & 0x80000000u) != 0u) {
+        dec->stats.inconsistent_rejected += 1u;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+    return uep_decoder_add_repair(dec, static_cast<uint64_t>(hdr_ord31), newest_seq, wire_data, wire_bytes);
+}
+
+serval_status_t uep_decoder_flush(UepDecoder* dec) noexcept {
+    if (dec == nullptr || dec->magic != kUepDecMagicTag) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    const UepDecoderStats s = uep_decoder_get_stats(dec);
-    out_stats->early_out_zero_unknown = s.early_out_zero_unknown;
-    out_stats->dependent_repairs = s.dependent_repairs;
-    out_stats->inconsistent_rejected = s.inconsistent_rejected;
-    out_stats->poisoned_pivots_evicted = s.poisoned_pivots_evicted;
-    out_stats->late_packets_dropped = s.late_packets_dropped;
-    out_stats->delivery_overflows = s.delivery_overflows;
-    out_stats->projected_vars = s.projected_vars;
-    out_stats->schur_h_early_recoveries = s.schur_h_early_recoveries;
-    out_stats->total_recoveries = s.total_recoveries;
-    out_stats->active_vars = s.active_vars;
-    out_stats->active_pivots = s.active_pivots;
-    out_stats->pending_deliveries = s.pending_deliveries;
-    out_stats->reserved = 0u;
+    if (dec->deliv_count > 0u) {
+        return SERVAL_STATUS_NEED_DRAIN;
+    }
+    if (dec->pending_harvest) {
+        dec->pending_harvest = false;
+        (void)harvest_determined_variables(dec);
+    }
     return SERVAL_STATUS_OK;
 }
 

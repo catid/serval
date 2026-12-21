@@ -1,62 +1,57 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// Namespace coexistence check (#284 Part A #1): a translation unit that already owns an
-// unrelated `namespace cheetah` (here a mock with a conflicting `Workspace`) can include the
-// Serval umbrella headers when it opts out of the legacy alias via SERVAL_NO_CHEETAH_ALIAS.
-// The primary namespace is `serval`; `cheetah_rateless` stays a permanent alias.
+// Verifies clean unified namespace `serval`, zero legacy header leakage,
+// and peaceful coexistence with external user namespaces (`cheetah`, `v1`, `v2`).
 
-#define SERVAL_NO_CHEETAH_ALIAS 1
-
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <type_traits>
-
-namespace cheetah {
-struct Workspace {
-    int mock = 42;
-};
-inline int active_isa() noexcept { return -7; }
-}  // namespace cheetah
-
-#include "serval.hpp"
-#include "cheetah_rateless.hpp"
-
-static_assert(!std::is_same_v<cheetah::Workspace, serval::Workspace>,
-              "the user's own namespace cheetah must stay untouched");
-static_assert(std::is_same_v<cheetah_rateless::Workspace, serval::Workspace>);
-static_assert(std::is_same_v<cheetah_rateless::IsaLevel, serval::IsaLevel>);
-#if __has_include("cheetah_rateless/stream.hpp")
-static_assert(std::is_same_v<cheetah_rateless::StreamDecoder, serval::StreamDecoder>);
+#if __has_include("cheetah_rateless.hpp") || __has_include("cheetah_rateless/cheetah_rateless.hpp")
+# error "Legacy cheetah_rateless headers must not exist in unified Serval"
+#endif
+#if __has_include("serval/serval_c.h") || __has_include("serval/stream.hpp") || __has_include("serval/workspace.hpp")
+# error "Legacy separate v1/v2 headers must not exist in unified Serval"
 #endif
 
+namespace cheetah { struct CustomCodec { int x = 42; }; }
+namespace v1 { struct LegacyUserType { int y = 7; }; }
+namespace v2 { struct LegacyUserType2 { int z = 9; }; }
+
+#include "serval/serval.h"
+#include "serval/serval.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 int main() {
-    int failures = 0;
-    auto check = [&](bool ok, const char* what) {
-        if (!ok) {
-            std::fprintf(stderr, "FAIL: %s\n", what);
-            ++failures;
-        }
-    };
-
-    // The mock namespace still resolves to the user's own definitions.
-    cheetah::Workspace mock{};
-    check(mock.mock == 42, "mock cheetah::Workspace");
-    check(cheetah::active_isa() == -7, "mock cheetah::active_isa");
-
-    // Serval symbols are reachable through `serval::` and `cheetah_rateless::` and link cleanly.
-    serval::Workspace ws(4096u);
-    check(ws.capacity() >= 4096u, "serval::Workspace reserve");
-    check(ws.alloc_bytes(64u) != nullptr, "serval::Workspace alloc");
-    check(std::strcmp(serval::version_string(), cheetah_rateless::version_string()) == 0,
-          "version_string parity");
-    check(serval::active_isa() == cheetah_rateless::active_isa(), "active_isa parity");
-    check(serval::gf8_mul(0x57u, 0x83u) == 0x31u, "serval::gf8_mul (RS 0x11D field)");
-
-    if (failures != 0) {
+    cheetah::CustomCodec cc{};
+    v1::LegacyUserType u1{};
+    v2::LegacyUserType2 u2{};
+    if (cc.x != 42 || u1.y != 7 || u2.z != 9) {
         return 1;
     }
-    std::printf("NAMESPACE COEXISTENCE TEST PASSED (SERVAL_NO_CHEETAH_ALIAS + mock namespace cheetah)\n");
+
+    serval::Options opts;
+    opts.window_packets = 64u;
+    opts.max_packet_bytes = 64u;
+    serval::Encoder enc(opts);
+    serval::Decoder dec(opts);
+    if (!enc || !dec || enc.status() != SERVAL_OK || dec.status() != SERVAL_OK) {
+        std::fprintf(stderr, "Encoder/Decoder create failed\n");
+        return 1;
+    }
+
+    const uint8_t msg[19] = "serval-unified-abi";
+    if (enc.add_source(0u, serval::In(msg, sizeof(msg))) != SERVAL_OK) return 1;
+    uint8_t wire[128]{};
+    serval::Frame frame{};
+    if (enc.emit_repair(serval::Out(wire, sizeof(wire)), frame) != SERVAL_OK) return 1;
+    if (dec.add_repair(frame.end, serval::In(wire, frame.bytes)) != SERVAL_OK) return 1;
+    uint8_t rec[64]{};
+    serval::Packet pkt{};
+    if (dec.pop_recovered(serval::Out(rec, sizeof(rec)), pkt) != SERVAL_OK) return 1;
+    if (pkt.seq != 0u || pkt.bytes != sizeof(msg) || std::memcmp(rec, msg, sizeof(msg)) != 0) {
+        return 1;
+    }
+    std::printf("[PASS] test_namespace_coexistence\n");
     return 0;
 }

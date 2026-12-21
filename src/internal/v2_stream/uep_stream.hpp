@@ -40,14 +40,15 @@
 #include <cstdint>
 
 #include "internal/v2_common/v2_primitives.hpp"
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 
 namespace serval::v2::stream {
 
 inline constexpr uint64_t kUepEncMagicTag = 0x535632554550454EULL;  // "SV2UEPEN"
 inline constexpr uint64_t kUepDecMagicTag = 0x5356325545504445ULL;  // "SV2UEPDE"
 
-inline constexpr size_t kUepWireHeaderBytes = 16u;
+inline constexpr size_t kUepWireHeaderBytes = 20u;
+inline constexpr uint64_t kUepOrdForceGf32Tail = uint64_t{1u} << 59u;
 
 struct UepEncoder;
 struct UepDecoder;
@@ -81,13 +82,19 @@ struct UepDecoderStats {
 [[nodiscard]] uint32_t uep_test_cauchy_coeff_gf32(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
 [[nodiscard]] uint16_t uep_test_cauchy_coeff_gf16(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
 [[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq) noexcept;
-[[nodiscard]] uint8_t uep_test_sr_coeff_gf8(uint32_t sr_r, uint32_t row_label, uint32_t dist_from_newest) noexcept;
 [[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
-#if defined(CHEETAH_RATELESS_ENABLE_TEST_HOOKS)
+#if defined(SERVAL_ENABLE_TEST_HOOKS)
 void uep_test_get_pivot_meta(const UepDecoder* dec,
                              uint32_t row_r,
                              uint8_t& out_is_xor,
                              uint16_t& out_qsimd) noexcept;
+void uep_test_get_promo_state(const UepDecoder* dec,
+                              bool& out_promoted,
+                              uint32_t& out_fk,
+                              size_t& out_plane_stride,
+                              uint16_t& out_work_prev_qsimd,
+                              uint32_t& out_ring_cap) noexcept;
+uint16_t uep_test_get_ring_qsimd(const UepDecoder* dec, uint32_t rsl) noexcept;
 void uep_test_fused_dot_1dst_gf16(const serval::KernelTable& kt,
                                   uint8_t* dst_base,
                                   const uint8_t* const* srcs,
@@ -106,10 +113,10 @@ void uep_test_fused_dot_1dst_gf8(const serval::KernelTable& kt,
                                  bool all_ones_xor = false) noexcept;
 #endif
 
-[[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t uep_encoder_workspace_bytes(const InternalStreamOptions* opts,
                                                           size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t uep_encoder_create(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t uep_encoder_create(const InternalStreamOptions* opts,
                                                  void* workspace,
                                                  size_t workspace_bytes,
                                                  UepEncoder** out_enc) noexcept;
@@ -129,10 +136,10 @@ void uep_encoder_destroy(UepEncoder* enc) noexcept;
                                                       size_t out_cap,
                                                       size_t* out_written) noexcept;
 
-[[nodiscard]] serval_status_t uep_decoder_workspace_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t uep_decoder_workspace_bytes(const InternalStreamOptions* opts,
                                                           size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t uep_decoder_create(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t uep_decoder_create(const InternalStreamOptions* opts,
                                                  void* workspace,
                                                  size_t workspace_bytes,
                                                  UepDecoder** out_dec) noexcept;
@@ -159,16 +166,22 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
                                                         size_t out_cap,
                                                         size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t uep_pack_repair_ord_checked(uint32_t ord31,
-                                                          serval_uep_directive_t directive,
-                                                          uint8_t custom_span,
-                                                          uint16_t qwire_cap,
-                                                          uint64_t* out_repair_ord) noexcept;
+[[nodiscard]] serval_status_t uep_encoder_emit_request(UepEncoder* enc,
+                                                       const serval_request_t* req,
+                                                       uint8_t* out_wire,
+                                                       size_t out_cap,
+                                                       size_t* out_written) noexcept;
 
-[[nodiscard]] serval_status_t uep_repair_max_wire_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] uint64_t uep_encoder_source_count(const UepEncoder* enc) noexcept;
+
+[[nodiscard]] serval_status_t uep_decoder_add_repair_wire(UepDecoder* dec,
+                                                          uint64_t newest_seq,
+                                                          const uint8_t* wire_data,
+                                                          size_t wire_bytes) noexcept;
+
+[[nodiscard]] serval_status_t uep_decoder_flush(UepDecoder* dec) noexcept;
+
+[[nodiscard]] serval_status_t uep_repair_max_wire_bytes(const InternalStreamOptions* opts,
                                                         size_t* out_wire_bytes) noexcept;
-
-[[nodiscard]] serval_status_t uep_decoder_copy_stats(const UepDecoder* dec,
-                                                     serval_uep_decoder_stats_t* out_stats) noexcept;
 
 }  // namespace serval::v2::stream

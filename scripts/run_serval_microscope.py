@@ -117,6 +117,7 @@ COMPUTE_PROCESS_NAMES: Set[str] = {
     "ctest",
     "bench_ab",
     "bench_rateless",
+    "bench_serval",
     "bench_serval_v2",
     "bench_siamese",
     "bench_ccat",
@@ -1356,7 +1357,7 @@ GROUP_TO_V2_SUITE: Dict[str, str] = {
     "t32_tiny": "t32",
 }
 
-V2_LINE_RE = re.compile(r"^\s*bench_serval_v2(?:\s|$)")
+V2_LINE_RE = re.compile(r"^\s*bench_serval(?:_v2)?(?:\s|$)")
 
 
 def _parse_typed_value(raw: str, kind: str) -> Tuple[bool, Any]:
@@ -1404,7 +1405,7 @@ def parse_and_validate_v2_output(
         return None, f"expected exactly 1 bench_serval_v2 line, found {len(matching_lines)}"
 
     tokens = matching_lines[0].split()
-    if len(tokens) < 2 or tokens[0] != "bench_serval_v2":
+    if len(tokens) < 2 or tokens[0] not in ("bench_serval", "bench_serval_v2"):
         return None, f"malformed bench_serval_v2 header line: {matching_lines[0]!r}"
 
     raw_kv: Dict[str, str] = {}
@@ -1866,7 +1867,10 @@ def build_command_for_case(
     attempt_dir: pathlib.Path,
 ) -> List[str]:
     if case.tool == "bench_serval_v2":
-        return [str((build_dir / "bench_serval_v2").resolve()), *case.extra_args]
+        cand_b = build_dir / "bench_serval"
+        if not cand_b.is_file():
+            cand_b = build_dir / "bench_serval_v2"
+        return [str(cand_b.resolve()), *case.extra_args]
     if case.tool == "bench_rateless":
         return [
             str((build_dir / "bench_rateless").resolve()),

@@ -1,6 +1,5 @@
-// Package serval provides safe, idiomatic Go cgo bindings for Serval (SERVAL_1.0, 101 C99 exports):
-//   - v1 Mode 2: Zero-delay causal sliding-window streaming FEC (GF16/GF32, 1T/MT, compact framing)
-//   - v2 Stream: Linear-window R4/R4_D5/R6_ORTHO (M2-DEC), 67-byte tiny burst T32, and STREAM_UEP streaming FEC
+// Package serval provides safe, zero-allocation Go cgo bindings for the unified
+// Serval streaming erasure codec (SERVAL_1.0, exact 22 C99 exports).
 package serval
 
 //go:generate ./build_native.sh
@@ -10,48 +9,32 @@ package serval
 #cgo linux LDFLAGS: ${SRCDIR}/native/libserval.a -lstdc++ -lm -lpthread
 #cgo darwin LDFLAGS: ${SRCDIR}/native/libserval.a -lc++ -lm
 
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 #include "serval_go_bridge.h"
 */
 import "C"
 
-import (
-	"runtime"
-	"sync"
-)
+import "unsafe"
 
 const (
-	ABIVersion                uint32 = C.SERVAL_C_ABI_VERSION
-	MaxThreads                uint32 = C.SERVAL_MAX_THREADS
-	StreamMinWindow           uint32 = C.SERVAL_STREAM_MIN_WINDOW
-	StreamMaxWindow           uint32 = C.SERVAL_STREAM_MAX_WINDOW
-	StreamRepairHeaderBytes   int    = C.SERVAL_STREAM_REPAIR_HEADER_BYTES
-	StreamCompactMaxBytes     int    = C.SERVAL_STREAM_FRAME_COMPACT_MAX_BYTES
-	StreamShortMaxBytes       int    = C.SERVAL_STREAM_FRAME_SHORT_MAX_BYTES
-	StreamRelativeMaxBytes    int    = C.SERVAL_STREAM_FRAME_RELATIVE_MAX_BYTES
-	StreamRepairFlagGF32      uint16 = C.SERVAL_STREAM_REPAIR_FLAG_GF32
-	V2ISAAuto                 uint32 = C.SERVAL_V2_ISA_AUTO
+	Auto           uint32 = C.SERVAL_AUTO
+	AlignmentBytes int    = C.SERVAL_ALIGNMENT_BYTES
 )
 
 // Error represents a non-OK serval_status_t code.
 type Error int32
 
 const (
-	ErrNeedMorePackets      Error = C.SERVAL_STATUS_NEED_MORE_PACKETS
-	ErrDependentRepair      Error = C.SERVAL_STATUS_DEPENDENT_REPAIR
-	ErrNeedDrain            Error = C.SERVAL_STATUS_NEED_DRAIN
-	ErrInvalidArgument      Error = C.SERVAL_STATUS_INVALID_ARGUMENT
-	ErrInvalidSize          Error = C.SERVAL_STATUS_INVALID_SIZE
-	ErrBadAlignment         Error = C.SERVAL_STATUS_BAD_ALIGNMENT
-	ErrWorkspaceTooSmall    Error = C.SERVAL_STATUS_WORKSPACE_TOO_SMALL
-	ErrOutOfMemory          Error = C.SERVAL_STATUS_OUT_OF_MEMORY
-	ErrCapacityExceeded     Error = C.SERVAL_STATUS_CAPACITY_EXCEEDED
-	ErrDuplicatePacket      Error = C.SERVAL_STATUS_DUPLICATE_PACKET
-	ErrUnsupported          Error = C.SERVAL_STATUS_UNSUPPORTED
-	ErrInternalError        Error = C.SERVAL_STATUS_INTERNAL_ERROR
-	ErrInconsistentEquation Error = C.SERVAL_STATUS_INCONSISTENT_EQUATION
-	ErrExpiredUnrecoverable Error = C.SERVAL_STATUS_EXPIRED_UNRECOVERABLE
-	ErrAuthRequired         Error = C.SERVAL_STATUS_AUTH_REQUIRED
+	ErrEmpty        Error = C.SERVAL_EMPTY
+	ErrDrain        Error = C.SERVAL_DRAIN
+	ErrInvalid      Error = C.SERVAL_INVALID
+	ErrSize         Error = C.SERVAL_SIZE
+	ErrAlignment    Error = C.SERVAL_ALIGNMENT
+	ErrCapacity     Error = C.SERVAL_CAPACITY
+	ErrInconsistent Error = C.SERVAL_INCONSISTENT
+	ErrUnsupported  Error = C.SERVAL_UNSUPPORTED
+	ErrExhausted    Error = C.SERVAL_EXHAUSTED
+	ErrNoMemory     Error = C.SERVAL_NO_MEMORY
 )
 
 func (e Error) Error() string {
@@ -59,109 +42,177 @@ func (e Error) Error() string {
 }
 
 func checkStatus(rc C.serval_status_t) error {
-	if rc == C.SERVAL_STATUS_OK {
+	if rc == C.SERVAL_OK {
 		return nil
 	}
 	return Error(rc)
 }
 
-// Tier identifies a Galois field tier.
-type Tier uint32
-
-const (
-	TierInvalid Tier = C.SERVAL_TIER_INVALID
-	Tier8       Tier = C.SERVAL_TIER_8
-	Tier16      Tier = C.SERVAL_TIER_16
-	Tier32      Tier = C.SERVAL_TIER_32
-)
-
 // ISA identifies a Serval runtime SIMD instruction set.
 type ISA uint32
 
 const (
-	ISAScalar     ISA = C.SERVAL_ISA_SCALAR
-	ISANEON       ISA = C.SERVAL_ISA_NEON
-	ISASSSE3      ISA = C.SERVAL_ISA_SSSE3
-	ISAAVX128     ISA = C.SERVAL_ISA_AVX128
-	ISAAVX2       ISA = C.SERVAL_ISA_AVX2
-	ISAAVX2GFNI   ISA = C.SERVAL_ISA_AVX2_GFNI
-	ISAAVX512     ISA = C.SERVAL_ISA_AVX512
-	ISAAVX512GFNI ISA = C.SERVAL_ISA_AVX512_GFNI
+	ISAScalar     ISA = C.SERVAL_SCALAR
+	ISANEON       ISA = C.SERVAL_NEON
+	ISASSSE3      ISA = C.SERVAL_SSSE3
+	ISAAVX128     ISA = C.SERVAL_AVX128
+	ISAAVX2       ISA = C.SERVAL_AVX2
+	ISAAVX2GFNI   ISA = C.SERVAL_AVX2_GFNI
+	ISAAVX512     ISA = C.SERVAL_AVX512
+	ISAAVX512GFNI ISA = C.SERVAL_AVX512_GFNI
+	ISAAuto       ISA = ISA(C.SERVAL_AUTO)
 )
 
-func ABIVersionRuntime() uint32       { return uint32(C.serval_abi_version()) }
-func VersionString() string           { return C.GoString(C.serval_version_string()) }
+// Priority identifies packet importance when Options.EnablePriority is true.
+type Priority uint32
+
+const (
+	PriorityHigh   Priority = C.SERVAL_HIGH
+	PriorityMedium Priority = C.SERVAL_MED
+	PriorityLow    Priority = C.SERVAL_LOW
+)
+
+// Scope selects repair emission scope or deterministic tail mode.
+type Scope uint32
+
+const (
+	ScopeNormal     Scope = C.SERVAL_NORMAL
+	ScopeHighOnly   Scope = C.SERVAL_HIGH_ONLY
+	ScopeHighMedium Scope = C.SERVAL_HIGH_MED
+	ScopeAll        Scope = C.SERVAL_ALL
+	ScopeTail       Scope = C.SERVAL_TAIL
+)
+
+// Outcome describes a non-error decoder ingestion or flush outcome.
+type Outcome int32
+
+const (
+	OutcomeAccepted  Outcome = C.SERVAL_OK
+	OutcomeEmpty     Outcome = C.SERVAL_EMPTY
+	OutcomeDrain     Outcome = C.SERVAL_DRAIN
+	OutcomeDeferred  Outcome = C.SERVAL_DEFERRED
+	OutcomeDuplicate Outcome = C.SERVAL_DUPLICATE
+	OutcomeDependent Outcome = C.SERVAL_DEPENDENT
+	OutcomeExpired   Outcome = C.SERVAL_EXPIRED
+)
+
+func Version() string                 { return C.GoString(C.serval_version()) }
 func StatusString(code int32) string  { return C.GoString(C.serval_status_string(C.serval_status_t(code))) }
-func TierName(t Tier) string          { return C.GoString(C.serval_tier_name(C.serval_tier_t(t))) }
-func ISAName(i ISA) string            { return C.GoString(C.serval_isa_name(C.serval_isa_t(i))) }
 func ActiveISA() ISA                  { return ISA(C.serval_active_isa()) }
-func HostMaxISA() ISA                 { return ISA(C.serval_host_max_isa()) }
-func ActiveISAName() string           { return C.GoString(C.serval_active_isa_name()) }
-func HostMaxISAName() string          { return C.GoString(C.serval_host_max_isa_name()) }
-func ISASupported(i ISA) bool         { return C.serval_isa_supported(C.serval_isa_t(i)) != 0 }
-func SetForcedISA(i ISA) error        { return checkStatus(C.serval_set_forced_isa(C.serval_isa_t(i))) }
-func ClearForcedISA()                 { C.serval_clear_forced_isa() }
-func HasForcedISA() bool              { return C.serval_has_forced_isa() != 0 }
+func ISASupported(isa ISA) bool       { return C.serval_isa_supported(C.serval_isa_t(isa)) != 0 }
 
-type threadPoolState struct {
-	mu  sync.RWMutex
-	raw *C.serval_thread_pool_t
+// Options configures a unified Serval Encoder or Decoder.
+type Options struct {
+	Epoch             uint64
+	WindowPackets     uint32
+	MaxPacketBytes    uint32
+	MaxActiveErasures uint32
+	ReorderPackets    uint32
+	PendingRepairs    uint32
+	ISA               ISA
+	EnablePriority    bool
+	FixedSize         bool
+	CodeSeed          [32]byte
 }
 
-func (st *threadPoolState) close() error {
-	if st == nil {
-		return nil
+func DefaultOptions() Options {
+	return Options{
+		Epoch:          0,
+		WindowPackets:  128,
+		MaxPacketBytes: 1408,
+		ReorderPackets: Auto,
+		PendingRepairs: Auto,
+		ISA:            ISAAuto,
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.raw == nil {
-		return nil
-	}
-	rc := C.serval_thread_pool_destroy(st.raw)
-	if rc == C.SERVAL_STATUS_OK {
-		runtime.SetFinalizer(st, nil)
-		st.raw = nil
-	}
-	return checkStatus(rc)
 }
 
-// ThreadPool is a reusable, intrusively reference-counted worker pool safe across goroutines.
-// Native ownership, synchronization, and GC finalization live in a shared heap state so
-// shallow value copies never double-free or race on Close.
-type ThreadPool struct {
-	st *threadPoolState
+func (o Options) toC() C.serval_options_t {
+	var c C.serval_options_t
+	C.serval_options_default(&c)
+	c.epoch = C.uint64_t(o.Epoch)
+	c.window_packets = C.uint32_t(o.WindowPackets)
+	c.max_packet_bytes = C.uint32_t(o.MaxPacketBytes)
+	c.max_active_erasures = C.uint32_t(o.MaxActiveErasures)
+	c.reorder_packets = C.uint32_t(o.ReorderPackets)
+	c.pending_repairs = C.uint32_t(o.PendingRepairs)
+	c.isa = C.serval_isa_t(o.ISA)
+	if o.EnablePriority {
+		c.enable_priority = 1
+	} else {
+		c.enable_priority = 0
+	}
+	if o.FixedSize {
+		c.fixed_size = 1
+	} else {
+		c.fixed_size = 0
+	}
+	C.memcpy(unsafe.Pointer(&c.code_seed[0]), unsafe.Pointer(&o.CodeSeed[0]), 32)
+	return c
 }
 
-// NewThreadPool creates a shared thread pool (0/1 = 1T; 2..128 = MT).
-func NewThreadPool(numThreads uint32) (*ThreadPool, error) {
-	var raw *C.serval_thread_pool_t
-	if err := checkStatus(C.serval_thread_pool_create(C.uint32_t(numThreads), &raw)); err != nil {
-		return nil, err
+func (o Options) RepairMaxBytes() (int, error) {
+	co := o.toC()
+	var n C.size_t
+	if err := checkStatus(C.serval_repair_max_bytes(&co, &n)); err != nil {
+		return 0, err
 	}
-	st := &threadPoolState{raw: raw}
-	runtime.SetFinalizer(st, (*threadPoolState).close)
-	return &ThreadPool{st: st}, nil
+	return int(n), nil
 }
 
-// Close releases this reference to the thread pool. Attached handles retain their own reference.
-func (p *ThreadPool) Close() error {
-	if p == nil || p.st == nil {
-		return nil
+func (o Options) EncoderWorkspaceBytes() (int, error) {
+	co := o.toC()
+	var n C.size_t
+	if err := checkStatus(C.serval_encoder_workspace_bytes(&co, &n)); err != nil {
+		return 0, err
 	}
-	return p.st.close()
+	return int(n), nil
 }
 
-func (p *ThreadPool) NumThreads() uint32 {
-	if p == nil || p.st == nil {
-		return 0
+func (o Options) DecoderWorkspaceBytes() (int, error) {
+	co := o.toC()
+	var n C.size_t
+	if err := checkStatus(C.serval_decoder_workspace_bytes(&co, &n)); err != nil {
+		return 0, err
 	}
-	st := p.st
-	st.mu.RLock()
-	defer st.mu.RUnlock()
-	if st.raw == nil {
-		return 0
+	return int(n), nil
+}
+
+type Request struct {
+	Scope          Scope
+	Span           uint32
+	MaxSourceBytes uint32
+}
+
+func (r Request) toC() C.serval_request_t {
+	return C.serval_request_t{
+		scope:            C.uint32_t(r.Scope),
+		span:             C.uint32_t(r.Span),
+		max_source_bytes: C.uint32_t(r.MaxSourceBytes),
 	}
-	n := uint32(C.serval_thread_pool_num_threads(st.raw))
-	runtime.KeepAlive(st)
-	return n
+}
+
+// Frame matches C.serval_frame_t layout so slices pass zero-copy across cgo.
+type Frame struct {
+	End   uint64
+	Bytes uintptr
+}
+
+var _ [unsafe.Sizeof(C.serval_frame_t{})]byte = [unsafe.Sizeof(Frame{})]byte{}
+
+type Packet struct {
+	Seq      uint64
+	Bytes    int
+	Priority Priority
+}
+
+type Stats struct {
+	Recovered    uint64
+	Dependent    uint64
+	Inconsistent uint64
+	Expired      uint64
+	Projected    uint64
+	Pivots       uint32
+	Variables    uint32
+	Deferred     uint32
+	Queued       uint32
 }

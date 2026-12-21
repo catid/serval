@@ -1,47 +1,101 @@
-# ServalV2Bounds — Lean 4 Formalization of Serval v2 Erasure-Coding Bounds & Nonsingularity Theorems
+# Serval Streaming Erasure-Coding Bounds & Nonsingularity Proofs (`ServalV2Bounds`)
 
-Machine-checked Lean 4 (`leanprover/lean4:v4.35.0-rc2` + Mathlib) formalization of three foundational algebraic and combinatorial theorem families governing the `Serval v2` fountain and sliding-window erasure-coding design draft (building on the public [`Serval`](https://github.com/catid/serval) v1 repository), structured for the [Palomar](https://palomar-registry.org/) formalization registry ([submission form](https://submit.palomar-registry.org/)).
+Machine-checked **Lean 4** (`leanprover/lean4:v4.35.0-rc2` + **Mathlib**) formalization of **`31` machine-checked theorems** across four algebraic and combinatorial pillars developed alongside [**Serval (`catid/serval`)**](https://github.com/catid/serval), a unified causal sliding-window streaming erasure-coding library, and prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
 
-## Principal Results (`27` Advertised Theorems, `0` `sorry`s Outside `Challenge.lean`, `0` Definition Holes)
+## Mathematical Scope, Hypotheses & Design-Model Correspondence
 
-1. **Constant-Read Low-RAM Rateless MDS Impossibility (`ServalV2Bounds/RatelessMdsBound.lean`, `8` theorems):**
-   - `rateless_constant_read_mds_bound` & `rateless_constant_read_mds_div_bound`: Any linear encoder over an arbitrary field `F` storing `M` packet-sized cells (`1 ≤ K`, `K - 1 ≤ M`) whose `R` repair linear functionals each read at most `d` predetermined cells and allow exact `K`-symbol recovery from every `(K + t)`-subset of repairs satisfies (giving a finite upper bound on `R` whenever `d ≤ K - 1`):
+### Pillar 1 — Constant-Read Low-RAM Rateless MDS Impossibility (`ServalV2Bounds/RatelessMdsBound.lean`, `8` theorems)
+
+For any code storing $`M`$ packet-sized state cells ($`1 \le K`$, $`K - 1 \le M`$) where each of $`R`$ emitted repair symbols reads a **fixed, non-adaptive** cell subset `supp r` of cardinality at most $`d`$ and **every $`(K + t)`$-element subset** of received repair symbols is injective on the $`K`$-symbol source message, double-counting proves
 
 ```math
-R \binom{K - 1}{d} \le (K + t - 1) \binom{M}{d}.
+R \cdot \binom{K - 1}{d} \le (K + t - 1) \cdot \binom{M}{d}
 ```
 
-   - `rateless_constant_read_nonlinear_mds_bound`: Information-theoretic generalization to arbitrary (possibly nonlinear) encoders and repair maps over any finite alphabet `α` with `|α| > 1`.
-   - `rateless_mds_ceiling_k1024_m1144_d6`, `rateless_mds_ceiling_k4096_m4499_d5`, `rateless_mds_ceiling_k16384_m18054_d5`, `rateless_mds_ceiling_k65536_m74434_d5`: Exact integer `+0` (`t = 0`) linear-code upper bounds **`R ≤ 2003`**, **`R ≤ 6556`**, **`R ≤ 26626`**, and **`R ≤ 123871`**, plus `rateless_constant_read_mds_tight_witness` (`GF(2)` equality-attaining witness).
+for both linear encoders/repair functionals over arbitrary fields $`F`$ (`rateless_constant_read_mds_bound`) and arbitrary (possibly nonlinear) encoders/repair maps over any finite alphabet $`\alpha`$ with $`\lvert\alpha\rvert \gt 1`$ (`rateless_constant_read_nonlinear_mds_bound`). For linear codes with $`d \le K - 1`$, `rateless_constant_read_mds_div_bound` derives the explicit natural-number floor-division ceiling on $`R`$ (the same integer division bound follows arithmetically from the nonlinear inequality whenever $`d \le K - 1`$), yielding exact $`+0`$-overhead ($`t = 0`$) integer ceilings (`2003`, `6556`, `26626`, `123871`) on four historical `PC6`/`PC5` stored-cell anchor parameter tuples, while `rateless_constant_read_mds_tight_witness` exhibits a **non-identity** invertible $`\mathbb{F}_2`$ shear encoder ($`\mathrm{enc}(x) = (x_0 + x_1, x_1) \ne \mathrm{id}`$) with $`K = 2, M = 2, R = 4 \gt M, d = 1, t = 1`$ attaining exact equality.
 
-2. **Degree-`D` Matrix-Pencil Non-Vanishing & `PC6`/`PC5` Repair-Pencil Recovery (`ServalV2Bounds/MatrixPencil.lean`, `11` theorems):**
-   - `matrix_pencil_det_eq_zero_iff` & `matrix_pencil_det_eq_zero_iff_of_irreducible`: Evaluating an `m × m` matrix pencil `A + X B` over a field `F` at `θ ∈ L` in a field extension `L/F` with `m < deg minpoly_F(θ)`—or in any nontrivial commutative `F`-algebra `L` at a root `θ ∈ L` of an irreducible polynomial `p ∈ F[X]` with `m < deg p`—satisfies `det(A + θ B) = 0 ↔ det(A + X B) = 0`.
-   - `rectangular_matrix_pencil_full_col_rank_iff`: Maximal-minor full-column-rank preservation for `r × f` rectangular pencils over field extensions `L/F` when `f < deg minpoly_F(θ)`.
-   - `krylov_reduced_pencil_det_ne_zero`: Unconditional nonsingularity `det(θ I_f + T) ≠ 0` over any nontrivial commutative `F`-algebra `L` for a root `θ ∈ L` of an irreducible polynomial `p ∈ F[X]` and every `T ∈ F^{f × f}` whenever `f < deg p`.
-   - `pc6_binary_pencil_48_deg64_nonsingular_iff` & `nonvacuous_pc6_binary_pencil_48_deg64`: Binary `GF(2)` specialization (`f ≤ 48`, `D = 64`) and explicit finite-field `GF(2^64)` (`|L| = 2^64`) witness.
-   - `pc_two_stage_unique_recovery_iff` & `pc_singular_b_krylov_schedule_rank_and_recovery`: Scalar-extension lifting of any Stage-1 `GF(2)` sparse-nullspace basis `G_free ∈ GF(2)^{(K + s + 48) × f}` (`f ≤ 48`) to `L^{K + s + 48}`, proving exact equivalence between triviality of the joint homogeneous `(H_pre, pkt, A + θ B)` kernel over `L` and full `GF(2)[X]` column rank of the `48 × f` repair pencil `(A G_free) + X (B G_free)` (implying conditional pairwise uniqueness `D₁ = D₂ ∧ src₁ = src₂` of valid intermediate codewords and `K`-symbol source blocks), and proving that any sufficient `GF(2)` block-upper-triangular recursive singular-`B'` + Krylov-core reduction certificate (`num_rec ≤ f`, matching the output shape of `compile_pencil_schedule`) certifies that rank condition and conditional pairwise recovery.
-   - `pc6_k1024_latin67_repair_pencil_rank_and_recovery`, `pc5_k4096_latin87_repair_pencil_rank_and_recovery`, & `pc5_k16384_triple80_repair_pencil_rank_and_recovery`: Explicit deterministic 3-bucket 2D Latin-67 (`PC6`, `K = 1024, s = 72, h = 48`), 2D Latin-87 (`PC5`, `K = 4096, s = 355, h = 48`), and 3D Triple-80 (`PC5`, `K = 16384, s = 1622, h = 48`) code constructions (with pairwise distinct `K + 48` systematic and repair packet rows) proving total unique systematic encoding (`∀ src, ∃! D`) and—for each prescribed `+0`-overhead prefix-replacement schedule (`0 ≤ r ≤ 48`, erasing systematic packet IDs `0 .. r - 1` and receiving repair packet IDs `K .. K + r - 1`)—nonzero polynomial determinant `det((A G_free) + X (B G_free)) ≠ 0` in `GF(2)[X]` (with both `A G_free` and `B G_free` individually singular at `r = 48`) and unique `+0`-overhead recovery (`D₁ = D₂ ∧ src₁ = src₂`).
+### Pillar 2 — Degree-$`D`$ Matrix-Pencil Non-Vanishing & Historical `PC6`/`PC5` Block-Pencil Models (`ServalV2Bounds/MatrixPencil.lean`, `11` theorems)
 
-3. **Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity (`ServalV2Bounds/ShiftedCauchy.lean`, `8` theorems):**
-   - `masked_shifted_cauchy_clearing_identity`, `masked_shifted_cauchy_det_ne_zero_of_lt_natDegree`, `masked_shifted_cauchy_det_ne_zero_of_trace_mismatch`: Exact denominator clearing for `G_{i,j} = (T + x_i + y_j)⁻¹` (`M_{i,j} = true`) over field extensions `L/K` with `[K(T) : K] = D ≥ 2`, proving nonsingularity both when `P_M ≠ 0` and `deg P_M < D` and at critical degree `deg P_M = D` under trace mismatch `P_M.coeff (D - 1) ≠ P_M.coeff D * (minpoly K T).coeff (D - 1)`.
-   - `t32_band_three_hole_cleared_poly` & `t32_causal_staircase_nonsingular`: In characteristic `2`, proves the monic degree-`4` cubic-trace formula `x_0 + x_2 + y_0 + y_2` on the tridiagonal 3-hole staircase and nonsingularity across all `30` causal staircase masks (`e ∈ {1, 2, 3}`, `[K(T) : K] = 4`) whenever the separately injective row and column label families `x, y : Fin e → K` lie in an additive subgroup `W < K` with `(minpoly K T).coeff 3 ∉ W`.
-   - `t64_four_hole_critical_deg8_cleared_polys`, `t64_four_hole_critical_deg8_nonsingular`, & `nonvacuous_t32_and_t64_trace_mismatch`: In characteristic `2`, proves exact symbolic leading/sub-leading polynomial formulas and nonsingularity for all three critical degree-`8` four-hole `T64` masks (`e = 4`, `[K(T) : K] = 8`, separately injective `x, y : Fin 4 → K` in `W < K` with `(minpoly K T).coeff 7 ∉ W`), plus normal-basis `GF(2^8)` (`|K| = 256`) non-vacuity witnesses for both `D = 4` and `D = 8`.
+Evaluating an $`m \times m`$ matrix pencil $`A + X B`$ over $`F`$ at an algebraic element $`\theta \in L`$ of minimal-polynomial degree $`D \gt m`$ in a field extension $`L / F`$ (`matrix_pencil_det_eq_zero_iff`), or at a root $`\theta`$ in any nontrivial commutative $`F`$-algebra $`L`$ of an irreducible polynomial $`p \in F[X]`$ with $`m \lt \deg p`$ (`matrix_pencil_det_eq_zero_iff_of_irreducible`), satisfies
 
-## Repository Layout & Local Verification
+```math
+\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \quad \text{in } F[X].
+```
 
-- `Challenge.lean`: Self-contained statement surface importing only `Mathlib.*`.
-- `Solution.lean`: Re-exports the completed zero-`sorry` proofs in `ServalV2Bounds/`.
-- `comparator.json`: Lists all `27` advertised theorems (`definition_names: []`, standard axioms `["propext", "Quot.sound", "Classical.choice"]`).
-- `formalization.yaml`: Palomar `v0.4` formalization metadata.
+Over field extensions $`L / F`$, rectangular $`r \times f`$ column injectivity of $`A' + \theta B'`$ is equivalent to existence of a nonzero $`f \times f`$ polynomial minor in $`F[X]`$ whenever $`f \lt \deg \mathrm{minpoly}_F(\theta)`$ (`rectangular_matrix_pencil_full_col_rank_iff`), and every Krylov companion core $`\theta I_f + T`$ is nonsingular when $`\theta`$ is a root of an irreducible $`p \in F[X]`$ with $`f \lt \deg p`$ (`krylov_reduced_pencil_det_ne_zero`). Specializing to historical `PC6`/`PC5` binary block-pencil design models (absent from the active unified streaming C++ runtime), given a genuine Stage-1 $`\mathbb{F}_2`$ sparse-nullspace basis $`G_{\mathrm{free}} \in \mathbb{F}_2^{n \times f}`$ (`IsPcBinaryNullspaceBasis`, $`f \le 48`$) and a root $`\theta \in L`$ of an irreducible degree-`64` polynomial $`p \in \mathbb{F}_2[X]`$, `pc_two_stage_unique_recovery_iff` proves equivalence between triviality of the joint homogeneous kernel over $`L`$ and full $`\mathbb{F}_2[X]`$ column rank of $`(A G_{\mathrm{free}}) + X (B G_{\mathrm{free}})`$ (implying conditional pairwise codeword and source uniqueness $`D_1 = D_2 \land \mathrm{src}_1 = \mathrm{src}_2`$ on consistent observations), while `pc_singular_b_krylov_schedule_rank_and_recovery` certifies that nonzero maximal $`\mathbb{F}_2[X]`$ minor and conditional pairwise uniqueness under `IsPcBinaryNullspaceBasis` from any invertible block-upper-triangular reduction certificate `IsPcSingularBKrylovSchedule` (`L_sel`, $`R_{\mathrm{col}} \in \mathrm{GL}_f(\mathbb{F}_2)`$, $`\mathrm{num\_rec} \le f`$ degree-0 $`A`$-pivots above invertible $`B_{\mathrm{core}}`$, modeling the historical `compile_pencil_schedule` output shape). Complementing those conditional theorems, three explicit deterministic 3-bucket constructions — 2D Latin-67 (`PC6`, $`K = 1024`$), 2D Latin-87 (`PC5`, $`K = 4096`$), and 3D Triple-80 (`PC5`, $`K = 16384`$) — prove **total unique systematic encoding** ($`\forall \mathrm{src}, \exists! D`$) and nonzero repair-pencil determinant with unique $`+0`$-overhead recovery across all `49` prescribed prefix-replacement schedules ($`0 \le r \le 48`$).
 
-Run all local source, metadata, build, documentation, and multi-kernel (`con-ron`, `NanoDa`, and Lean default kernel, complementing Palomar's server-side verifier) verification gates:
+### Pillar 3 — Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity (`ServalV2Bounds/ShiftedCauchy.lean`, `8` theorems)
+
+Clears denominators in masked shifted-Cauchy matrices $`G_{i,j} = (T + x_i + y_j)^{-1}`$ ($`M_{i,j} = \mathrm{true}`$) over field extensions $`[K(T) : K] = D \ge 2`$ to obtain $`P_M \in K[X]`$ with $`\det G \ne 0 \iff P_M(T) \ne 0`$, establishes both the sub-degree ($`P_M \ne 0`$, $`\deg P_M \lt D`$) and critical-degree ($`\deg P_M = D`$) trace-mismatch criteria, and proves characteristic-2 body-matrix nonsingularity across all `30` causal sliding-window staircase masks of shipped streaming mode `T32` ($`1 \le e \le 3`$, $`D = 4`$) and all `3` critical degree-8 four-hole causal masks of the historical `T64` ($`e = 4`$, $`D = 8`$) design model whenever **separately injective** row and column label families $`x, y`$ lie in an additive subgroup $`W \subsetneq K`$ avoiding $`(\mathrm{minpoly}_K T).\mathrm{coeff}(D - 1)`$, backed by normal-basis finite-field witnesses over $`\mathbb{F}_{2^8}`$.
+
+### Pillar 4 — Hybrid Rolling + Sticky-Tail Cauchy Overflow Singularity & Conditional Window Recovery (`ServalV2Bounds/HybridRollingCauchy.lean`, `4` theorems)
+
+Formalizes the hybrid rolling-window + top-bit-separated $`\mathbb{F}_{2^{32}}`$ Cauchy overflow mathematics of unified streaming Serval:
+
+#### 4.1 Naive Mixed Rolling+Cauchy 2-Erasure Singularity (`naive_mixed_rolling_cauchy_two_erasure_singularity`)
+
+In characteristic 2, whenever both Cauchy denominators are nonzero ($`x + y_0 \ne 0`$ and $`x + y_1 \ne 0`$), combining one rolling parity row $`(a, b)`$ with one Cauchy overflow row $`((x + y_0)^{-1}, (x + y_1)^{-1})`$ yields a singular $`2 \times 2`$ matrix if and only if the Möbius pole relation
+
+```math
+(a + b)\,x = a\,y_0 + b\,y_1
+```
+
+holds. Moreover, for any additive subgroup $`H \subsetneq L`$, coset shift $`\tau \notin H`$, $`r \in H`$, and **distinct** missing source coordinates $`y_0 \ne y_1`$ in $`H`$ ($`x = \tau + r`$), there **exist** nonzero distinct rolling weights $`a, b \in L`$ ($`a \ne 0, b \ne 0, a \ne b`$) and distinct 2-packet erasures $`d_1 \ne d_2`$ producing identical mixed parity syndromes — proving that top-bit domain separation alone does not prevent mixed $`2 \times 2`$ rank collapse — together with pure kernel definitional reduction (`rfl`, zero `native_decide`) of the concrete $`\mathbb{F}_{2^{32}}`$ (`0x11D` / `u^2 + u + 0x20` / `v^2 + v + 0x2000`) witness at $`s_0 = 4121`$, $`s_1 = 12791`$, $`x_{60} = \mathtt{0x8000003c}`$, $`a = \mathtt{0xc7d49780}`$, $`b = \mathtt{0x8ecb4d74}`$ (inverses $`c = \mathtt{0xc398e5b6}`$, $`d = \mathtt{0x9af17028}`$).
+
+#### 4.2 Cleared-Denominator Annihilation Ceiling (`mixed_rolling_nullvector_cauchy_bad_label_bound`)
+
+For any fixed nonzero vector $`z \in L^e`$ ($`z \ne 0`$) and injective missing-source coordinates $`y_0, \dots, y_{e-1}`$ over a characteristic-2 field $`L`$, the cleared orthogonality polynomial
+
+```math
+P_z(X) = \sum_{j=0}^{e-1} z_j \prod_{k \ne j} (X + y_k) \in L[X]
+```
+
+is nonzero of degree at most $`e - 1`$, proving that at most $`e - 1`$ Cauchy row labels $`x \in L`$ with $`\forall j,\; x + y_j \ne 0`$ can annihilate $`z`$ ($`\sum_j z_j (x + y_j)^{-1} = 0`$). When $`z`$ is a nonzero right-nullvector of prior rolling rows, bounding labels that fail to advance row-space rank follows as an immediate linear-algebraic corollary.
+
+#### 4.3 Sticky-Tail Transition Invariants & Conditional Full-Window Uniqueness (`sticky_tail_frozen_cursor_cauchy_mds_recovery`)
+
+Separates the sticky-latch transition model from the algebraic Cauchy recovery guarantee: (i) on `HybridStickyState`, an explicit $`m`$-step requested-tail burst (`hybridStickyTailBurst`) freezes `rolling_next`, advances `cauchy_next` by $`m`$, and for $`m \ge 1`$ sets `tail_mode = true`, makes one subsequent non-explicit `hybridEmitStep` emit Cauchy ordinal `cauchy_next + m` without advancing `rolling_next`, and resets `tail_mode = false` on `hybridAddSourceStep` (modeling the sticky-latch transitions rather than arbitrary C++ event-trace refinement or ordinary budget-exhaustion latch entry); (ii) every square $`e \times e`$ top-bit Cauchy matrix ($`\tau \notin H`$, injective row offsets and source coordinates in $`H`$) has nonzero denominators and $`\det \ne 0`$; and (iii) for any active window of size $`w`$, erasure set $`\lvert E \rvert \le m`$, and injective `rowOff : Fin m → L` and `srcCoord : Fin w → L` in $`H`$, any two candidate windows $`u_1, u_2`$ that **agree on all surviving source symbols outside $`E`$** ($`\forall j \notin E,\; u_1(j) = u_2(j)`$) and produce **matching Cauchy repair observations** satisfy $`u_1 = u_2`$ (injectivity on consistent observations).
+
+#### 4.4 Symbolic $`\mathbb{F}_{2^{32}}`$ Witness (`nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail`)
+
+Constructs $`L = \mathbb{F}_{2^{32}}`$ ($`\lvert L \rvert = 2^{32}`$) with an index-2 additive hyperplane $`H`$ ($`\lvert H \rvert = 2^{31}`$), $`\tau \notin H`$, `16` injective overflow row offsets, and `16384` injective window coordinates simultaneously instantiating the 2-erasure mixed singularity ($`s_0 = 4121, s_1 = 12791`$) and conditional 16-erasure sticky-tail window uniqueness.
+
+---
+
+## Repository Layout & Palomar Verification Architecture
+
+| File | Role |
+| :--- | :--- |
+| `Challenge.lean` | Self-contained statement surface (`<= 1,000` lines, `<= 102,400` B, `0` definition `sorry`s, `31` theorem stubs) importing only `Mathlib.*` |
+| `Solution.lean` | Re-export module supplying complete symbolic proofs for all `31` declarations in `Challenge.lean` |
+| `AxiomAudit.lean` | Compile-time meta-level verifier checking `31/31` `Challenge == Solution` `isDefEq`, JSON/YAML alignment, full theorem-body scan via `ci.value? (allowOpaque := true)`, transitive axioms $`\subseteq \{\mathtt{propext}, \mathtt{Quot.sound}, \mathtt{Classical.choice}\}`$, `0` `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler`, and witness declaration/symbol structure validation |
+| `comparator.json` | Machine-readable specification listing all `31` theorem names and permitted standard Lean axioms |
+| `formalization.yaml` | Palomar `v0.4` metadata manifest (`Apache-2.0`, `31` aligned theorem entries) |
+| `ServalV2Bounds/RatelessMdsBound.lean` | Section 1 proofs (`8` theorems: linear & nonlinear constant-read rateless MDS ceilings + non-identity $`\mathbb{F}_2`$ witness) |
+| `ServalV2Bounds/MatrixPencil.lean` | Section 2 proofs (`11` theorems: degree-$`D`$ matrix pencils, Krylov cores, two-stage lifting, and historical `PC6`/`PC5` Latin-67 / Latin-87 / Triple-80 models) |
+| `ServalV2Bounds/ShiftedCauchy.lean` | Section 3 proofs (`8` theorems: masked shifted-Cauchy clearing, `T32` 30-mask & historical `T64` critical 4-hole trace-mismatch nonsingularity + $`\mathbb{F}_{2^8}`$ witness) |
+| `ServalV2Bounds/HybridRollingCauchy.lean` | Section 4 proofs (`4` theorems: mixed rolling+Cauchy 2-erasure singularity & `0x11D`/`0x20`/`0x2000` $`\mathbb{F}_{2^{32}}`$ counterexample, degree-$`(e - 1)`$ annihilation bound, sticky-tail transition & conditional window uniqueness + $`\mathbb{F}_{2^{32}}`$ witness) |
+
+---
+
+## Building & Multi-Kernel Verification
 
 ```bash
-python3 scripts/check-lean-sources.py
+# 1. Non-executing Palomar source & header hygiene check
+python3 -B scripts/check-lean-sources.py
+
+# 2. Run Palomar template validator (Apache-2.0, required sections & zero TEMPLATE sentinels; subset of full v0.4 schema)
+ruby scripts/validate-formalization.rb formalization.yaml
 ruby test/validate_formalization_test.rb
-ruby scripts/validate-formalization.rb
-ulimit -n 65536 && lake exe cache get
-ulimit -n 65536 && lake build
-ulimit -n 65536 && (cd docbuild && lake build ServalV2Bounds:docs)
-ulimit -n 65536 && ./scripts/verify-comparator.sh
+
+# 3. Full strict build (-DwarningAsError=true across ServalV2Bounds, Solution, and AxiomAudit)
+lake build Challenge ServalV2Bounds Solution AxiomAudit
+
+# 4. Fresh Lean kernel replay via leanchecker
+lake env leanchecker ServalV2Bounds
+lake env leanchecker Solution
+lake env leanchecker AxiomAudit
+
+# 5. Three-kernel comparator replay (Lean default kernel + nanoda + con-ron)
+./scripts/verify-comparator.sh
 ```

@@ -22,7 +22,7 @@
 #include <cstdint>
 
 #include "internal/v2_common/v2_primitives.hpp"
-#include "serval/serval_c.h"
+#include "serval/serval.h"
 
 namespace serval::v2::stream {
 
@@ -62,10 +62,10 @@ struct T32DecStats {
                                    size_t& out_len) noexcept;
 
 // T32 Encoder API
-[[nodiscard]] serval_status_t t32_encoder_workspace_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t t32_encoder_workspace_bytes(const InternalStreamOptions* opts,
                                                           size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t t32_encoder_create(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t t32_encoder_create(const InternalStreamOptions* opts,
                                                  void* workspace,
                                                  size_t workspace_bytes,
                                                  T32Encoder** out_enc) noexcept;
@@ -84,11 +84,18 @@ void t32_encoder_destroy(T32Encoder* enc) noexcept;
                                                       size_t out_cap,
                                                       size_t* out_written) noexcept;
 
+[[nodiscard]] serval_status_t t32_encoder_emit_next_repair(T32Encoder* enc,
+                                                           uint8_t* out_wire,
+                                                           size_t out_cap,
+                                                           size_t* out_written) noexcept;
+
+[[nodiscard]] uint64_t t32_encoder_source_count(const T32Encoder* enc) noexcept;
+
 // T32 Decoder API
-[[nodiscard]] serval_status_t t32_decoder_workspace_bytes(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t t32_decoder_workspace_bytes(const InternalStreamOptions* opts,
                                                           size_t* out_bytes) noexcept;
 
-[[nodiscard]] serval_status_t t32_decoder_create(const serval_v2_options_t* opts,
+[[nodiscard]] serval_status_t t32_decoder_create(const InternalStreamOptions* opts,
                                                  void* workspace,
                                                  size_t workspace_bytes,
                                                  T32Decoder** out_dec) noexcept;
@@ -118,6 +125,13 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 
 // Existentially project any active variable strictly older than ring horizon (`seq < high_end - ring_cap`)
 // out of BOTH the GF(2^32) body RREF and the GF(2) flag RREF, returning projected count.
+[[nodiscard]] serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
+                                                          uint64_t newest_seq,
+                                                          const uint8_t* wire_data,
+                                                          size_t wire_bytes) noexcept;
+
+[[nodiscard]] serval_status_t t32_decoder_flush(T32Decoder* dec) noexcept;
+
 [[nodiscard]] uint32_t t32_decoder_project_expired(T32Decoder* dec) noexcept;
 
 }  // namespace serval::v2::stream
