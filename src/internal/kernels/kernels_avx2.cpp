@@ -2,9 +2,9 @@
 // BSD-3-Clause License — see License.md.
 //
 // Pure AVX2 (vpshufb split-nibble LUT, NO GFNI, NO AVX-512/EVEX) compute
-// kernels for cheetah-rateless.
+// kernels for Serval.
 //
-// Compiled strictly with: -mavx2 -mssse3 -mpclmul -mno-gfni -mno-avx512*
+// Compiled strictly with: -mavx2 -mssse3 -mno-pclmul -mno-vpclmulqdq -mno-gfni -mno-avx512*
 //
 // Microarchitecture & ISA-isolation guarantees:
 //   - All helpers, tables, and templates live inside an anonymous namespace

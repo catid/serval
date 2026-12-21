@@ -5,12 +5,30 @@
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
  *
- * Unified Single-Codec Serval Streaming FEC C99 / C11 / C++20 ABI:
- *   - Hybrid Rolling R4 + Deterministic GF(2^32) Cauchy Overflow + M2-DEC
+ * Unified Single-Codec Serval Streaming FEC C99 / C11 / C++20 ABI (21 exports, SERVAL_1.0):
+ *   - Hybrid Rolling R4 (9 power-of-two profile windows 64..16384) + GF(2^32) Cauchy + M2-DEC
  *   - Built-in 3-Tier Priority UEP (Normalized GF(2^8) / GF(2^16) Cauchy + GF(2^32) Tail Promotion)
- *   - Automatic 67-Byte Tiny Framing (<= 64 B payloads, W <= 128, continuous label renewal)
- *   - Clean-slate 22-function SERVAL_1.0 ABI surface (libserval.so.1; pre-unification API archived
- *     at archive/serval-v1 with zero binary backward-compatibility coupling), zero hot-path heap allocations.
+ *   - Automatic 67-Byte Self-Describing Tiny Framing (<= 64 B payloads, W <= 128)
+ *
+ * Contract & Security Notes:
+ *   1. Status Sign Rule: Every status >= 0 (SERVAL_OK, SERVAL_DEFERRED, SERVAL_DUPLICATE,
+ *      SERVAL_DEPENDENT, SERVAL_EXPIRED) indicates that an input packet WAS accepted/processed
+ *      and MUST NOT be retried. Every status < 0 (including SERVAL_EMPTY and SERVAL_DRAIN)
+ *      indicates that no packet was produced/popped or the input packet was NOT consumed.
+ *   2. Backpressure & Callback Delivery: When serval_decoder_limits_t::on_recovered is non-NULL,
+ *      solved packets are delivered synchronously to the callback and SERVAL_DRAIN never occurs.
+ *      When on_recovered is NULL, recovered packets accumulate in the bounded internal ring; if
+ *      the ring fills, add_source / add_repair returns SERVAL_DRAIN (< 0) without consuming the
+ *      input packet — drain via serval_decoder_pop_recovered() and retry the unconsumed packet.
+ *   3. Self-Describing Repair Frames & Non-Cryptographic Integrity: Repair frames carry their own
+ *      causal window endpoint metadata (8 B tagged header in General, 67 B total in Tiny, 20 B
+ *      CRC-16/CCITT header in Priority). Header checks and CRC-16 guard against accidental
+ *      corruption and misframing only; run over an authenticated transport (DTLS / QUIC / SRTP /
+ *      WireGuard AEAD) on untrusted networks.
+ *   4. Zero Hot-Path Allocations & Workspace Sizing: Call serval_plan() once to resolve all
+ *      defaults and query exact 64-byte-aligned workspace sizes. Note that General M2-DEC scales
+ *      quadratically in max_active_erasures U (O(U * V * 4 + (W + U) * S) bytes; e.g., U = 256
+ *      uses ~1.1 MiB at W = 128, S = 1408, whereas extreme U = 16,384 uses ~1.1-2.2 GiB).
  */
 
 #include <stddef.h>
@@ -45,43 +63,68 @@
 extern "C" {
 #endif
 
+/* Status codes: >= 0 means accepted/consumed; < 0 means not consumed or error. */
 typedef int32_t serval_status_t;
 
 enum {
-    SERVAL_OK           = 0,
-    SERVAL_EMPTY        = 1,
-    SERVAL_DRAIN        = 2,
-    SERVAL_DEFERRED     = 3,
-    SERVAL_DUPLICATE    = 4,
-    SERVAL_DEPENDENT    = 5,
-    SERVAL_EXPIRED      = 6,
+    SERVAL_OK           = 0,   /* Operation succeeded / packet consumed or popped */
+    SERVAL_DEFERRED     = 1,   /* Future-horizon repair accepted into pending buffer */
+    SERVAL_DUPLICATE    = 2,   /* Already-known packet accepted and ignored */
+    SERVAL_DEPENDENT    = 3,   /* Linearly dependent repair accepted and discarded */
+    SERVAL_EXPIRED      = 4,   /* Packet behind retention horizon accepted and ignored */
 
-    SERVAL_INVALID      = -1,
-    SERVAL_SIZE         = -2,
-    SERVAL_ALIGNMENT    = -3,
-    SERVAL_CAPACITY     = -4,
-    SERVAL_INCONSISTENT = -5,
-    SERVAL_UNSUPPORTED  = -6,
-    SERVAL_EXHAUSTED    = -7,
-    SERVAL_NO_MEMORY    = -8
+    SERVAL_INVALID      = -1,  /* Null/overlapping pointer, bad handle, or invalid parameter */
+    SERVAL_SIZE         = -2,  /* Buffer capacity too small or payload length out of range */
+    SERVAL_ALIGNMENT    = -3,  /* Workspace pointer is not 64-byte aligned */
+    SERVAL_CAPACITY     = -4,  /* Active erasure / variable tableau capacity exceeded */
+    SERVAL_INCONSISTENT = -5,  /* Corrupt/mismatched repair header, CRC-16, or contradiction */
+    SERVAL_UNSUPPORTED  = -6,  /* Requested SIMD ISA or scope filter unsupported */
+    SERVAL_EXHAUSTED    = -7,  /* Per-endpoint repair label budget exhausted */
+    SERVAL_NO_MEMORY    = -8,  /* Owning wrapper workspace allocation failed */
+    SERVAL_EMPTY        = -9,  /* No source packets to encode, or no recovered packet queued */
+    SERVAL_DRAIN        = -10  /* Delivery queue full (packet NOT consumed; pop and retry) */
 };
 
+/* SIMD ISA tier selector: 0 (SERVAL_AUTO) auto-detects the fastest supported host tier. */
 typedef uint32_t serval_isa_t;
 
 enum {
-    SERVAL_SCALAR      = 0,
-    SERVAL_NEON        = 1,
-    SERVAL_SSSE3       = 2,
-    SERVAL_AVX128      = 3,
-    SERVAL_AVX2        = 4,
-    SERVAL_AVX2_GFNI   = 5,
-    SERVAL_AVX512      = 6,
-    SERVAL_AVX512_GFNI = 7
+    SERVAL_AUTO        = 0,
+    SERVAL_SCALAR      = 1,
+    SERVAL_NEON        = 2,
+    SERVAL_SSSE3       = 3,
+    SERVAL_AVX128      = 4,
+    SERVAL_AVX2        = 5,
+    SERVAL_AVX2_GFNI   = 6,
+    SERVAL_AVX512      = 7,
+    SERVAL_AVX512_GFNI = 8
 };
 
-#define SERVAL_AUTO UINT32_MAX
+/* Explicit-zero override for limits fields where 0 means mode-specific default. */
+#define SERVAL_NONE UINT32_MAX
 #define SERVAL_ALIGNMENT_BYTES 64u
 
+/* Peer-shared wire coding mode: 0 (SERVAL_MODE_AUTO) selects TINY for (S<=64, W<=128) else GENERAL. */
+typedef uint32_t serval_mode_t;
+
+enum {
+    SERVAL_MODE_AUTO        = 0,
+    SERVAL_MODE_GENERAL     = 1,
+    SERVAL_MODE_TINY        = 2,
+    SERVAL_MODE_PRIORITY    = 3,
+    SERVAL_MODE_PRIORITY_8  = 4,
+    SERVAL_MODE_PRIORITY_16 = 5
+};
+
+/* Source payload framing contract: 0 (SERVAL_VARLEN) allows [0, max_packet_bytes] per packet. */
+typedef uint32_t serval_framing_t;
+
+enum {
+    SERVAL_VARLEN     = 0,
+    SERVAL_FIXED_SIZE = 1
+};
+
+/* Packet importance tier (0 = highest priority, default for all modes). */
 typedef uint32_t serval_priority_t;
 
 enum {
@@ -90,6 +133,7 @@ enum {
     SERVAL_LOW  = 2
 };
 
+/* Repair emission scope & tail selector (0 = ordinary scheduled emission). */
 typedef uint32_t serval_scope_t;
 
 enum {
@@ -100,41 +144,81 @@ enum {
     SERVAL_TAIL      = 4
 };
 
+/* Read-only scatter-gather byte slice for batch repair ingestion. */
 typedef struct {
-    uint64_t epoch;
+    const uint8_t *data;
+    size_t bytes;
+} serval_span_t;
 
-    uint32_t window_packets;
-    uint32_t max_packet_bytes;
-    uint32_t max_active_erasures;
-
-    uint32_t reorder_packets;
-    uint32_t pending_repairs;
-
-    serval_isa_t isa;
-
-    uint32_t enable_priority;
-    uint32_t fixed_size;
-
-    uint8_t code_seed[32];
-} serval_options_t;
-
+/* Writable scatter-gather byte slice for batch repair emission. */
 typedef struct {
-    uint32_t scope;
+    uint8_t *data;
+    size_t bytes;
+} serval_mut_span_t;
+
+/* Emitted repair metadata (end = newest_seq + 1; wire payload itself is self-describing). */
+typedef struct {
+    uint64_t end;
+    uint32_t bytes;
+    uint32_t flags;
+} serval_frame_t;
+
+/* Recovered source packet metadata returned by peek/pop or on_recovered callback. */
+typedef struct {
+    uint64_t seq;
+    uint32_t bytes;
+    serval_priority_t priority;
+} serval_packet_t;
+
+/* Optional repair emission filter (pass NULL for default SERVAL_NORMAL full-window emission). */
+typedef struct {
+    serval_scope_t scope;
     uint32_t span;
     uint32_t max_source_bytes;
 } serval_request_t;
 
-typedef struct {
-    uint64_t end;
-    size_t bytes;
-} serval_frame_t;
+/* Optional immediate zero-copy callback invoked as each erased source packet is recovered. */
+typedef void (SERVAL_CALL *serval_recovered_fn)(
+    void *user_context,
+    serval_packet_t packet,
+    const uint8_t *payload);
 
+/* Peer-shared stream wire contract ({0}-initializing selects W=128, S=1408, AUTO, VARLEN). */
 typedef struct {
-    uint64_t seq;
-    size_t bytes;
-    serval_priority_t priority;
-} serval_packet_t;
+    uint64_t epoch;
+    uint32_t window_packets;
+    uint32_t max_packet_bytes;
+    serval_mode_t mode;
+    serval_framing_t framing;
+    uint8_t code_seed[32];
+} serval_stream_params_t;
 
+/* Local receiver resource limits, SIMD override, and optional immediate delivery callback. */
+typedef struct {
+    uint32_t max_active_erasures;
+    uint32_t reorder_packets;
+    uint32_t pending_repairs;
+    serval_isa_t isa;
+    serval_recovered_fn on_recovered;
+    void *user_context;
+} serval_decoder_limits_t;
+
+/* Resolved configuration and exact 64-byte-aligned workspace sizes returned by serval_plan(). */
+typedef struct {
+    size_t encoder_workspace_bytes;
+    size_t decoder_workspace_bytes;
+    size_t max_repair_bytes;
+    uint32_t window_packets;
+    uint32_t max_packet_bytes;
+    serval_mode_t resolved_mode;
+    serval_framing_t framing;
+    uint32_t max_active_erasures;
+    uint32_t reorder_packets;
+    uint32_t pending_repairs;
+    serval_isa_t resolved_isa;
+} serval_plan_t;
+
+/* Cumulative decoder telemetry counters and live solver occupancy. */
 typedef struct {
     uint64_t recovered;
     uint64_t dependent;
@@ -150,135 +234,198 @@ typedef struct {
 
 typedef char serval_c99_sizeof_status[(sizeof(serval_status_t) == 4u) ? 1 : -1];
 typedef char serval_c99_sizeof_isa[(sizeof(serval_isa_t) == 4u) ? 1 : -1];
+typedef char serval_c99_sizeof_mode[(sizeof(serval_mode_t) == 4u) ? 1 : -1];
+typedef char serval_c99_sizeof_framing[(sizeof(serval_framing_t) == 4u) ? 1 : -1];
 typedef char serval_c99_sizeof_priority[(sizeof(serval_priority_t) == 4u) ? 1 : -1];
-typedef char serval_c99_sizeof_options[(sizeof(serval_options_t) == 72u) ? 1 : -1];
+typedef char serval_c99_sizeof_scope[(sizeof(serval_scope_t) == 4u) ? 1 : -1];
+typedef char serval_c99_sizeof_frame[(sizeof(serval_frame_t) == 16u) ? 1 : -1];
+typedef char serval_c99_sizeof_packet[(sizeof(serval_packet_t) == 16u) ? 1 : -1];
 typedef char serval_c99_sizeof_request[(sizeof(serval_request_t) == 12u) ? 1 : -1];
+typedef char serval_c99_sizeof_stream_params[(sizeof(serval_stream_params_t) == 56u) ? 1 : -1];
 typedef char serval_c99_sizeof_stats[(sizeof(serval_stats_t) == 56u) ? 1 : -1];
 
 typedef struct serval_encoder serval_encoder_t;
 typedef struct serval_decoder serval_decoder_t;
 
-static inline SERVAL_MAYBE_UNUSED void serval_options_default(serval_options_t *opts) {
-    if (opts == NULL) {
+static inline SERVAL_MAYBE_UNUSED void serval_stream_params_default(serval_stream_params_t *params) {
+    if (params == NULL) {
         return;
     }
-    memset(opts, 0, sizeof(*opts));
-    opts->window_packets = 128u;
-    opts->max_packet_bytes = 1408u;
-    opts->reorder_packets = SERVAL_AUTO;
-    opts->pending_repairs = SERVAL_AUTO;
-    opts->isa = SERVAL_AUTO;
+    memset(params, 0, sizeof(*params));
+    params->window_packets = 128u;
+    params->max_packet_bytes = 1408u;
+}
+
+static inline SERVAL_MAYBE_UNUSED void serval_decoder_limits_default(serval_decoder_limits_t *limits) {
+    if (limits == NULL) {
+        return;
+    }
+    memset(limits, 0, sizeof(*limits));
 }
 
 /* Introspection (4) */
 
+/* Return semantic library version string ("1.0.0"). */
 SERVAL_API const char *SERVAL_CALL serval_version(void);
 
+/* Return human-readable constant name for any serval_status_t value. */
 SERVAL_API const char *SERVAL_CALL serval_status_string(serval_status_t status);
 
+/* Return the auto-detected best SIMD ISA tier supported by the current host CPU (1..8). */
 SERVAL_API serval_isa_t SERVAL_CALL serval_active_isa(void);
 
+/* Return 1 if `isa` (including SERVAL_AUTO) is supported on the current host CPU, else 0. */
 SERVAL_API int32_t SERVAL_CALL serval_isa_supported(serval_isa_t isa);
 
-/* Configuration & Sizing (3) */
+/* Configuration & Sizing (1) */
 
-SERVAL_API serval_status_t SERVAL_CALL serval_encoder_workspace_bytes(
-    const serval_options_t *opts,
-    size_t *out_bytes);
-
-SERVAL_API serval_status_t SERVAL_CALL serval_decoder_workspace_bytes(
-    const serval_options_t *opts,
-    size_t *out_bytes);
-
-SERVAL_API serval_status_t SERVAL_CALL serval_repair_max_bytes(
-    const serval_options_t *opts,
-    size_t *out_bytes);
+/*
+ * Validate `params` and optional `limits` (NULL uses mode defaults), resolving all 0/AUTO fields
+ * and computing exact 64-byte-aligned encoder/decoder workspace byte counts and max repair size.
+ */
+SERVAL_API serval_status_t SERVAL_CALL serval_plan(
+    const serval_stream_params_t *params,
+    const serval_decoder_limits_t *limits,
+    serval_plan_t *out_plan);
 
 /* Encoder (6) */
 
+/*
+ * Initialize an encoder in caller-provided 64-byte-aligned `workspace` (`>= plan.encoder_workspace_bytes`).
+ * Always sets `*out_enc = NULL` on error (when `out_enc` is a valid non-overlapping pointer).
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_create(
-    const serval_options_t *opts,
+    const serval_stream_params_t *params,
+    serval_isa_t isa,
     void *workspace,
     size_t workspace_bytes,
     serval_encoder_t **out_enc);
 
+/* Invalidate `enc` in O(1) without freeing caller-owned workspace (NULL is a safe no-op). */
 SERVAL_API void SERVAL_CALL serval_encoder_destroy(
     serval_encoder_t *enc);
 
+/* Reset `enc` to sequence 0 for a new `epoch` while reusing its workspace. */
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_reset(
     serval_encoder_t *enc,
     uint64_t epoch);
 
+/*
+ * Append the next contiguous source packet to `enc` and optionally write its assigned 0-based
+ * monotonic sequence number to `*out_seq` (if non-NULL). Non-priority modes require SERVAL_HIGH (0).
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
     serval_encoder_t *enc,
-    uint64_t seq,
-    serval_priority_t priority,
     const uint8_t *data,
-    size_t bytes);
+    size_t bytes,
+    serval_priority_t priority,
+    uint64_t *out_seq);
 
+/*
+ * Emit one self-describing repair packet into `dst[0..capacity)`.
+ * Pass `request == NULL` for default SERVAL_NORMAL emission. Returns SERVAL_EMPTY (< 0) if no
+ * sources have been added, or SERVAL_SIZE (< 0, populating `out_frame->bytes`) if `capacity` is too small.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
     serval_encoder_t *enc,
-    serval_request_t request,
+    const serval_request_t *request,
     uint8_t *dst,
     size_t capacity,
     serval_frame_t *out_frame);
 
+/*
+ * Emit up to `count` self-describing repair packets into scatter-gather `dst_spans[0..count)`
+ * (using multi-row GEMM batching on Cauchy/tail bursts). `out_frames` may be NULL if metadata is unneeded.
+ * Writes the number of emitted frames (`0..count`) to `*out_emitted`.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
     serval_encoder_t *enc,
-    serval_request_t request,
-    uint8_t *dst,
-    size_t capacity,
-    size_t stride,
-    serval_frame_t *out_frames,
+    const serval_request_t *request,
+    const serval_mut_span_t *dst_spans,
     size_t count,
-    size_t *out_done);
+    serval_frame_t *out_frames,
+    size_t *out_emitted);
 
-/* Decoder (9) */
+/* Decoder (10) */
 
+/*
+ * Initialize a decoder in caller-provided 64-byte-aligned `workspace` (`>= plan.decoder_workspace_bytes`).
+ * `limits` may be NULL for mode defaults. Always sets `*out_dec = NULL` on error.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
-    const serval_options_t *opts,
+    const serval_stream_params_t *params,
+    const serval_decoder_limits_t *limits,
     void *workspace,
     size_t workspace_bytes,
     serval_decoder_t **out_dec);
 
+/* Invalidate `dec` in O(1) without freeing caller-owned workspace (NULL is a safe no-op). */
 SERVAL_API void SERVAL_CALL serval_decoder_destroy(
     serval_decoder_t *dec);
 
+/* Reset `dec` to clean initial state for `epoch` in O(active high-water) time. */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_reset(
     serval_decoder_t *dec,
     uint64_t epoch);
 
+/*
+ * Ingest a received systematic source packet `seq`. Supports late-joining and arbitrary forward
+ * loss gaps. Returns >= 0 if consumed, or SERVAL_DRAIN (< 0) if the delivery queue is full.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
     serval_decoder_t *dec,
     uint64_t seq,
-    serval_priority_t priority,
     const uint8_t *data,
-    size_t bytes);
+    size_t bytes,
+    serval_priority_t priority);
 
+/*
+ * Ingest a self-describing repair packet `wire[0..bytes)`.
+ * Returns >= 0 (SERVAL_OK / DEFERRED / DUPLICATE / DEPENDENT / EXPIRED) if consumed, or < 0
+ * (including SERVAL_DRAIN when the delivery queue is full) if NOT consumed.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     serval_decoder_t *dec,
-    uint64_t end,
     const uint8_t *wire,
     size_t bytes);
 
+/*
+ * Ingest up to `count` self-describing repair packets from scatter-gather `repairs[0..count)`.
+ * `out_statuses` is optional (may be NULL). Stops at the first negative status (< 0), storing
+ * the exact consumed prefix count (`0..count`) in `*out_consumed`.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
     serval_decoder_t *dec,
-    const uint8_t *src,
-    size_t capacity,
-    size_t stride,
-    const serval_frame_t *frames,
+    const serval_span_t *repairs,
     size_t count,
-    size_t *out_done);
+    serval_status_t *out_statuses,
+    size_t *out_consumed);
 
+/*
+ * Inspect the next queued recovered packet's `{seq, bytes, priority}` without consuming it.
+ * Returns SERVAL_OK (0) if a packet is ready, or SERVAL_EMPTY (-9) if the queue is empty.
+ */
+SERVAL_API serval_status_t SERVAL_CALL serval_decoder_peek_recovered(
+    const serval_decoder_t *dec,
+    serval_packet_t *out_packet);
+
+/*
+ * Copy and pop the next queued recovered packet into `dst[0..capacity)`.
+ * Zero-byte packets succeed even when `dst == NULL && capacity == 0`. If `capacity < out_packet->bytes`,
+ * writes `*out_packet` without popping and returns SERVAL_SIZE (-2). Returns SERVAL_EMPTY (-9) when empty.
+ */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
     serval_decoder_t *dec,
     uint8_t *dst,
     size_t capacity,
     serval_packet_t *out_packet);
 
+/* Replay any eligible deferred repairs and harvest solved packets while respecting reorder_packets.
+ * Returns SERVAL_DRAIN (-10) if recovered packets are already queued waiting to be popped. */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_flush(
     serval_decoder_t *dec);
 
+/* Snapshot cumulative recovery/rejection counters and current solver occupancy into `*out_stats`. */
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_stats(
     const serval_decoder_t *dec,
     serval_stats_t *out_stats);

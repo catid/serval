@@ -1,6 +1,6 @@
 # Serval Streaming Competitor Benchmark & Reproducibility Harness
 
-Isolated, fair-benchmarking harness comparing `serval` (`cheetah-rateless`) against state-of-the-art Causal Sliding-Window Streaming FEC baselines.
+Isolated, fair-benchmarking harness comparing `serval` (`Serval`) against state-of-the-art Causal Sliding-Window Streaming FEC baselines.
 
 ## Streaming Competitors Included
 

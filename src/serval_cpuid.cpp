@@ -123,7 +123,6 @@ uint32_t probe_host_caps() noexcept {
     if (!do_cpuid(1u, 0u)) {
         return caps;
     }
-    const bool has_pclmul  = ((ecx >> 1u)  & 1u) != 0u;
     const bool has_ssse3   = ((ecx >> 9u)  & 1u) != 0u;
     const bool has_fma     = ((ecx >> 12u) & 1u) != 0u;
     const bool has_sse41   = ((ecx >> 19u) & 1u) != 0u;
@@ -133,11 +132,11 @@ uint32_t probe_host_caps() noexcept {
     const bool has_avx     = ((ecx >> 28u) & 1u) != 0u;
     const bool has_f16c    = ((ecx >> 29u) & 1u) != 0u;
 
-    if (has_ssse3 && has_pclmul) {
+    if (has_ssse3) {
         caps |= kCapSsse3;
     }
 
-    if (!has_ssse3 || !has_pclmul || !has_sse41 || !has_sse42 || !has_popcnt ||
+    if (!has_ssse3 || !has_sse41 || !has_sse42 || !has_popcnt ||
         !has_osxsave || !has_avx) {
         return caps;
     }
@@ -172,12 +171,11 @@ uint32_t probe_host_caps() noexcept {
     const bool has_avx512bw   = ((ebx >> 30u) & 1u) != 0u;
     const bool has_avx512vl   = ((ebx >> 31u) & 1u) != 0u;
     const bool has_gfni       = ((ecx >> 8u)  & 1u) != 0u;
-    const bool has_vpclmulqdq = ((ecx >> 10u) & 1u) != 0u;
 
     // Require FMA + BMI1 + BMI2 alongside AVX2 (matches MSVC /arch:AVX2 & all real AVX2 CPUs).
     if (has_avx2 && has_fma && has_bmi1 && has_bmi2) {
         caps |= kCapAvx2;
-        if (has_gfni && has_vpclmulqdq) {
+        if (has_gfni) {
             caps |= kCapAvx2Gfni;
         }
         // Confirm OS saves XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), and Hi16_ZMM (7).
@@ -185,7 +183,7 @@ uint32_t probe_host_caps() noexcept {
         if (os_avx512 && has_f16c &&
             has_avx512f && has_avx512cd && has_avx512bw && has_avx512vl && has_avx512dq) {
             caps |= kCapAvx512;
-            if (has_gfni && has_vpclmulqdq) {
+            if (has_gfni) {
                 caps |= kCapAvx512Gfni;
             }
         }

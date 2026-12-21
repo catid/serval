@@ -10,29 +10,30 @@ import (
 func main() {
 	fmt.Printf("Serval %s (active ISA: %d)\n", serval.Version(), serval.ActiveISA())
 
-	opts := serval.DefaultOptions()
-	opts.WindowPackets = 64
-	opts.MaxPacketBytes = 256
-	maxWire, err := opts.RepairMaxBytes()
+	params := serval.DefaultStreamParams()
+	params.WindowPackets = 64
+	params.MaxPacketBytes = 256
+	maxWire, err := params.MaxRepairBytes()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	enc, err := serval.NewEncoder(opts)
+	enc, err := serval.NewEncoder(params)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer enc.Close()
 
-	dec, err := serval.NewDecoder(opts)
+	dec, err := serval.NewDecoder(params, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer dec.Close()
 
-	for seq := uint64(0); seq < 6; seq++ {
-		msg := []byte(fmt.Sprintf("go-packet-%d", seq))
-		if err := enc.AddSource(seq, msg, serval.PriorityHigh); err != nil {
+	for i := 0; i < 6; i++ {
+		msg := []byte(fmt.Sprintf("go-packet-%d", i))
+		seq, err := enc.AddSource(msg, serval.PriorityHigh)
+		if err != nil {
 			log.Fatal(err)
 		}
 		if seq != 1 && seq != 4 {
@@ -48,7 +49,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if _, err := dec.AddRepair(fr.End, wire[:fr.Bytes]); err != nil {
+		if _, err := dec.AddRepair(wire[:fr.Bytes]); err != nil {
 			log.Fatal(err)
 		}
 	}

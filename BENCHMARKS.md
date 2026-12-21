@@ -48,7 +48,7 @@ External competitor revisions recorded in [`results/competitors/environment.txt`
    - `M2-DEC` (`suite = m2`): `total_timed_source_packets * 1,408 B / decoder_ns` across all timed source packets (`4W` sources per warm pass, `W + 128` sources per stream per cold pass; multithreaded runs sum the maximum worker decoder time per synchronized pass).
    - `serval_uep_sfu_bench` (`r4_stage1_sfu_multistream.csv`, `r4_stage3_multi_isa_sr_ab.csv`): Priority media workloads divide the `20,570 B` of original media per `24`-packet VBR cohort (**mean `857.08 B`**, max `1,200 B`) by elapsed seconds (`wire_GBps` is reported separately). The `General 1,204 B Slot` (`FullSlot1204`) baseline rows measure **`1,204 B` coded-slot throughput** (`fixed_size = 1`, including 4-byte length/padding).
 3. **Warm (`1` Stream/Core) vs. Cold (`32` Streams/Core) Working Sets:** `L1_L2_warm` measures steady-state `1`-stream/core throughput (`16` streams at `16` cores); `Cold_SFU_32x` rotates `32` independent stream workspaces per physical thread (`512` concurrent streams at `16` cores) to measure L3/DRAM multi-room SFU capacity.
-4. **Equal Chronological Wire Cap for Video (`<= 1.25x`):** In `1080p60` video evaluations, every codec arm operates under the identical cumulative chronological wire ceiling `1.25x`, charging every source framing byte, repair header byte, `16 B` RTCP NACK packet, and retransmission packet against the budget.
+4. **Equal Chronological Wire Cap for Video (`<= 1.25x`):** In `1080p60` video evaluations, every codec arm operates under the identical cumulative chronological wire ceiling `1.25x`, charging every source framing byte, repair header byte, `16 B` reverse-path RTCP `NACK` and `PLI` control packets, and retransmission packet against the budget.
 
 ### 1.4 Reproducibility Commands
 
@@ -181,6 +181,8 @@ Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (
 
 ### 3.3 `99%` Independent Source Loss + Catch-Up Repairs, 32-Stream Cold Cache & 8-Core Scaling (`AVX-512+GFNI`, `S = 1,408 B`)
 
+*Metric interpretation (`L99` `add_rep_p50_ns` vs. end-to-end goodput):* Under `99%` independent source loss (`L99`), `99%` of source packets are dropped before reaching `add_source` (so known-source DFT/moment cache patching touches only the `~1%` surviving sources) and the harness delivers `~0.99 W` catch-up repairs per window. Consequently, per-repair `add_rep_p50_ns` (`521 ns` at `W = 128`) is lower than at `5%` loss (`1,282 ns`, which patches `95%` surviving sources into the rolling cache), whereas end-to-end goodput (`total_timed_source_packets * 1,408 B / decoder_ns = 2.18 GB/s`) is lower than at `5%` loss (`8.30 GB/s`) because `~20x` as many repairs (`~99%` vs. `~5%` of source volume) traverse RREF elimination per window.
+
 | Suite & Workload (`AVX-512+GFNI`, `S = 1,408 B`) | Window `W` | Threads | Cache Regime | Goodput | Source / Repair `p50` (`ns`) | Dec Caller Workspace |
 |:---|---:|---:|:---|---:|---:|---:|
 | `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `128` | `1T` | `L1_L2_warm` | **`2.18 GB/s`** | `30 / 521` | `0.88 MiB` |
@@ -201,7 +203,7 @@ Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (
 
 ## 4. Automatic `67`-Byte Tiny-Packet Variable-Length Framing
 
-When `enable_priority == 0`, `1 <= max_packet_bytes <= 64`, and `1 <= window_packets <= 128`, Serval routes automatically to `67`-byte shifted-Cauchy framing (`2 B` header + `64 B` `GF(2^32)` body + `1 B` `0x11D` `GF(2^8)` length-flag marker, restoring exact `0..64 B` unpadded lengths) with continuous per-endpoint label renewal.
+In `SERVAL_MODE_TINY` (auto-selected under `SERVAL_MODE_AUTO` when `1 <= max_packet_bytes <= 64` and `1 <= window_packets <= 128`), Serval routes automatically to self-describing `67`-byte shifted-Cauchy framing (`2 B` header + `64 B` `GF(2^32)` body + `1 B` `0x11D` `GF(2^8)` length-flag marker, restoring exact `0..64 B` unpadded lengths) with continuous per-endpoint label renewal.
 
 ### 4.1 6-Backend Tiny-Packet Emit & Per-Repair Burst-Ingestion Latency (`W = 64`, `0..64 B` Variable Payloads, 1 Core)
 

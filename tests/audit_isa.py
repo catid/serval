@@ -422,7 +422,7 @@ def is_sse4_pextrw(raw: List[int]) -> bool:
 # Manifest Extraction (CMakeLists.txt + cmake/*.cmake + serval.h + serval.map)
 # ---------------------------------------------------------------------------
 
-EXPECTED_SERVAL_ABI_COUNT = 22
+EXPECTED_SERVAL_ABI_COUNT = 21
 FORBIDDEN_LEGACY_EXPORT_RE = re.compile(
     r"^(?:serval_stream_|serval_v2_|serval_abi_version$|serval_thread_pool_)"
 )
@@ -735,7 +735,7 @@ def parse_header_c_exports(header_path: Path) -> List[str]:
 
 
 def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
-    """Parse exact 22-symbol `_serval_exported_symbols` in cmake/c_api.cmake, rejecting legacy
+    """Parse exact 21-symbol `_serval_exported_symbols` in cmake/c_api.cmake, rejecting legacy
     v1/v2 symbol lists, variable indirection, unknown tokens, or duplicate entries."""
     if not cmake_path.is_file():
         raise RuntimeError(f"Missing CMake C ABI manifest: {cmake_path}")
@@ -1288,7 +1288,7 @@ def audit_shared_library(
                                     f"is not in toolchain CRT allowlist {sorted(hex(x) for x in crt_addrs)}"
                                 )
 
-    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 22 exports)
+    # Enforce named SERVAL_1.0 ELF symbol versioning (.gnu.version_d + @@SERVAL_1.0 on all 21 exports)
     if so_path.is_file() and so_path.read_bytes()[:4] == b"\x7fELF":
         ver_info = run_cmd(["readelf", "-V", "-W", str(so_path)])
         has_serval_verdef, verdef_sec_count, bad_verdefs = parse_verdef_readelf_output(ver_info)
@@ -1899,13 +1899,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise RuntimeError(f"self-test unstripped constructor .so was not caught: {e_ctor}")
                 if not any(".init_array" in x for x in e_strip):
                     raise RuntimeError(f"self-test stripped constructor .so failed open: {e_strip}")
-                # Verify live 22-symbol SERVAL_1.0 manifest parity + fail-closed negative manifest tests
+                # Verify live 21-symbol SERVAL_1.0 manifest parity + fail-closed negative manifest tests
                 src_root = args.source_dir.resolve()
                 live_hdr = parse_header_c_exports(src_root / "include" / "serval" / "serval.h")
                 live_cm = parse_cmake_c_manifest(src_root / "cmake" / "c_api.cmake")
                 live_mp = parse_version_script_manifest(src_root / "src" / "serval.map")
                 if not (len(live_hdr) == EXPECTED_SERVAL_ABI_COUNT and live_hdr == live_cm == live_mp):
-                    raise RuntimeError(f"Live 22-symbol SERVAL_1.0 manifest mismatch: {len(live_hdr)}/{len(live_cm)}/{len(live_mp)}")
+                    raise RuntimeError(f"Live 21-symbol SERVAL_1.0 manifest mismatch: {len(live_hdr)}/{len(live_cm)}/{len(live_mp)}")
 
                 def _expect_rt_err(lbl: str, fn) -> None:
                     try:
@@ -1984,7 +1984,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 bad_map.write_text(f"SERVAL_1.0 {{ global: {good_map_body} }};\n")
                 _expect_rt_err("missing_local_wildcard", lambda: parse_version_script_manifest(bad_map))
 
-            print("PASS: audit_isa.py --self-test (CRT-only .so, .init_array fail-closed, and 22-symbol SERVAL_1.0 header/CMake/map negative gates verified).")
+            print("PASS: audit_isa.py --self-test (CRT-only .so, .init_array fail-closed, and 21-symbol SERVAL_1.0 header/CMake/map negative gates verified).")
             return 0
         if args.build_dir is None:
             if not args.arm64_obj and not args.arm64_sha3_obj:

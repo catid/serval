@@ -1,40 +1,22 @@
-#pragma once
-
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// Serval v2 Variable-Length & Causal Multi-Tier UEP Streaming Profile
-// (SERVAL_WIRE_V2_STREAM_UEP = 101u, default-ON first-class C99/C++20 profile):
-//   - Always-Tiered Variable-Length Datagrams (`SERVAL_V2_LAW_DEFAULT` -> `GF8_NORM_CAUCHY`):
-//       * Arbitrary `packet_bytes` (`S_max in [1 .. 16383]`, relaxing `S % 4 == 0`).
-//       * `add_source` accepts `tier in [0..2]` and `data_bytes in [0 .. S_max]`;
-//         `pop_recovered` restores exact original `(seq, tier, payload, actual_bytes)`.
-//       * Internal 64B-aligned planar stride (`P % 64 == 0`), 64B-clamped active
-//         row watermarks, and unpadded wire repairs.
-//   - Causal Multi-Tier Expanding-Generator-Submatrix UEP Laws:
-//       * `SERVAL_V2_LAW_UEP_2TIER_EGS` (10u) / `SERVAL_V2_LAW_UEP_3TIER_EGS` (11u):
-//         GF(2^32) bijective + dyadic-paired Cauchy coordinates across 2^31 repairs.
-//       * `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY` (12u):
-//         GF(2^8) (0x11D) Row-0-XOR Normalized Cauchy (`W <= 240`, `R <= 15` per
-//         frozen support) paired with a genuine 2-Stage Incremental H-First Schur Decoder.
-//       * `SERVAL_V2_LAW_UEP_GF16_CAUCHY` (13u):
-//         GF(2^16) 2-plane Cauchy UEP (`W <= 256`).
-//       * `SERVAL_V2_LAW_UEP_GF8_SR_COHORT` (14u):
-//         GF(2^8) (0x11D) self-reciprocal cyclic RS cohort profile (`g_4 = [01,38,CF,38,01]`,
-//         `g_6 = [01,25,6C,8E,6C,25,01]`, `W <= 240`).
-//         Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
-//         Correspondence with Jeff Reid <jeffareid@jeffareid.net>
-//   - Repair-time 3-bit tier & scope directive (`(repair_ord >> 56) & 0x7`):
-//       `0 = law default`, `1 = H-only`, `2 = H+M`, `3 = Full`,
-//       `4 = scoped single latest H run`,
-//       `5 = scoped H (custom_span in bits 48..55, qwire_cap in bits 32..47)`,
-//       `6 = scoped H+M (custom_span in bits 48..55, qwire_cap in bits 32..47)`,
-//       `7 = scoped Full (custom_span in bits 48..55, qwire_cap in bits 32..47)`.
-//   - 16-byte CRC-16/CCITT error-checked wire header carrying mode+law family, `epoch8`,
-//     `q_wire16`, `win_span`, and canonical `All` / `Mask64` / `Runs4` / `AnchorMask48`
-//     active support descriptors.
+// Serval Variable-Length & Causal Multi-Tier Priority UEP Streaming Engine:
+//   - Zero-padding variable-length datagrams (`S_max in [1 .. 16383]`, payloads `0 .. S_max`)
+//     with `tier in [0..2]` (`SERVAL_HIGH`, `SERVAL_MED`, `SERVAL_LOW`), internal 64B-aligned
+//     planar strides, and active per-support wire watermarks.
+//   - Finite-field generator families:
+//       * `SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY`: Row-0-XOR Normalized Cauchy over GF(2^8) (0x11D)
+//         using a 64 x 192 split for `W <= 128` (`W + 2Q <= 192`) and 15 x 240 for `129 <= W <= 224`
+//         (`W + 2Q <= 240`), rotating non-zero row cursor across endpoints, 2-stage H-first Schur
+//         RREF decoding, and automatic lossless GF(2^8) -> GF(2^32) tail/overflow promotion.
+//       * `SERVAL_V2_LAW_UEP_GF16_CAUCHY`: 2-plane GF(2^16) Cauchy (`W <= 256`, 32,768 rows/endpoint).
+//       * `SERVAL_V2_LAW_UEP_2TIER_EGS` / `SERVAL_V2_LAW_UEP_3TIER_EGS`: 4-plane GF(2^32) EGS Cauchy.
+//   - Self-describing 20-byte CRC-16/CCITT-protected wire header (`kUepWireHeaderBytes = 20`)
+//     carrying field family, scope bit, `epoch_lo8`, `wire_qwire`, `avail_span`, canonical
+//     `All` / `Mask64` / `Runs4` / `AnchorMask48` support descriptor, `crc16_le`, `ord16`, and `end_lo16`.
 //   - Zero hot-path heap allocations, baseline-ISA pure, < 4 KiB stack frames,
-//     Unified serval_stream_v2_* C99 ABI exports (101 SERVAL_1.0).
+//     backing the unified 21-symbol `SERVAL_1.0` C99 ABI.
 
 #include <cstddef>
 #include <cstdint>
@@ -175,9 +157,11 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
 [[nodiscard]] uint64_t uep_encoder_source_count(const UepEncoder* enc) noexcept;
 
 [[nodiscard]] serval_status_t uep_decoder_add_repair_wire(UepDecoder* dec,
-                                                          uint64_t newest_seq,
                                                           const uint8_t* wire_data,
                                                           size_t wire_bytes) noexcept;
+
+[[nodiscard]] serval_status_t uep_decoder_peek_recovered(const UepDecoder* dec,
+                                                         serval_packet_t* out_pkt) noexcept;
 
 [[nodiscard]] serval_status_t uep_decoder_flush(UepDecoder* dec) noexcept;
 

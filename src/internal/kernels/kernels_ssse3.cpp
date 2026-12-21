@@ -2,9 +2,9 @@
 // BSD-3-Clause License — see License.md.
 //
 // Pure 128-bit legacy x86-64 SSSE3 (pshufb split-nibble LUT, NO AVX/VEX, NO AVX2,
-// NO GFNI, NO AVX-512/EVEX) compute kernels for cheetah-rateless.
+// NO GFNI, NO AVX-512/EVEX) compute kernels for Serval.
 //
-// Compiled strictly with: -mssse3 -mpclmul (NO -mavx, NO -mavx2, NO -mgfni, NO EVEX)
+// Compiled strictly with: -mssse3 -mno-pclmul -mno-vpclmulqdq (NO -mavx, NO -mavx2, NO -mgfni, NO EVEX)
 // GCC standalone builds must also pass -mno-sse2avx (CMake does): -msse2avx re-encodes legacy
 // SSE as VEX without defining __AVX__, so the preprocessor guards below cannot detect it.
 //
@@ -14,8 +14,7 @@
 //   - Zero heap allocations, zero exceptions, zero RTTI, zero STL containers.
 //   - 16-XMM register discipline across GF(2^8) Fused R8/R4/R2, PhiLCH16 Fused R4/R2,
 //     PhiLCH32 R2, deriv_novel and L2-tiled Cauchy matmul: 0 XMM %rsp spills/reloads inside
-//     the innermost vector loops (measured on Clang 20.1.8 and GCC 13.3, -O3, -mssse3
-//     -mpclmul). Remaining XMM stack traffic is outside those loops (twiddle-table setup,
+//     the innermost vector loops (measured on Clang 20.1.8 and GCC 13.3, -O3, -mssse3). Remaining XMM stack traffic is outside those loops (twiddle-table setup,
 //     per-batch prep, scalar tails).
 //   - Strictly bounded NibblePair indexing (&tbl_base[c], zero [expr.add]/4 UB).
 

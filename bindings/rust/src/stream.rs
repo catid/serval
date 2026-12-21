@@ -31,16 +31,77 @@ impl Isa {
         }
     }
 
-    pub(crate) fn from_raw(v: ffi::serval_isa_t) -> Self {
+    pub fn try_from_raw(v: ffi::serval_isa_t) -> Result<Self> {
         match v {
-            ffi::SERVAL_NEON => Self::Neon,
-            ffi::SERVAL_SSSE3 => Self::Ssse3,
-            ffi::SERVAL_AVX128 => Self::Avx128,
-            ffi::SERVAL_AVX2 => Self::Avx2,
-            ffi::SERVAL_AVX2_GFNI => Self::Avx2Gfni,
-            ffi::SERVAL_AVX512 => Self::Avx512,
-            ffi::SERVAL_AVX512_GFNI => Self::Avx512Gfni,
-            _ => Self::Scalar,
+            ffi::SERVAL_SCALAR => Ok(Self::Scalar),
+            ffi::SERVAL_NEON => Ok(Self::Neon),
+            ffi::SERVAL_SSSE3 => Ok(Self::Ssse3),
+            ffi::SERVAL_AVX128 => Ok(Self::Avx128),
+            ffi::SERVAL_AVX2 => Ok(Self::Avx2),
+            ffi::SERVAL_AVX2_GFNI => Ok(Self::Avx2Gfni),
+            ffi::SERVAL_AVX512 => Ok(Self::Avx512),
+            ffi::SERVAL_AVX512_GFNI => Ok(Self::Avx512Gfni),
+            _ => Err(Error::new(ErrorKind::Invalid, None)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Auto,
+    General,
+    Tiny,
+    Priority,
+    Priority8,
+    Priority16,
+}
+
+impl Mode {
+    pub(crate) fn to_raw(self) -> ffi::serval_mode_t {
+        match self {
+            Self::Auto => ffi::SERVAL_MODE_AUTO,
+            Self::General => ffi::SERVAL_MODE_GENERAL,
+            Self::Tiny => ffi::SERVAL_MODE_TINY,
+            Self::Priority => ffi::SERVAL_MODE_PRIORITY,
+            Self::Priority8 => ffi::SERVAL_MODE_PRIORITY_8,
+            Self::Priority16 => ffi::SERVAL_MODE_PRIORITY_16,
+        }
+    }
+
+    pub fn try_from_raw(v: ffi::serval_mode_t) -> Result<Self> {
+        match v {
+            ffi::SERVAL_MODE_AUTO => Ok(Self::Auto),
+            ffi::SERVAL_MODE_GENERAL => Ok(Self::General),
+            ffi::SERVAL_MODE_TINY => Ok(Self::Tiny),
+            ffi::SERVAL_MODE_PRIORITY => Ok(Self::Priority),
+            ffi::SERVAL_MODE_PRIORITY_8 => Ok(Self::Priority8),
+            ffi::SERVAL_MODE_PRIORITY_16 => Ok(Self::Priority16),
+            _ => Err(Error::new(ErrorKind::Invalid, None)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Framing {
+    #[default]
+    Varlen,
+    FixedSize,
+}
+
+impl Framing {
+    pub(crate) fn to_raw(self) -> ffi::serval_framing_t {
+        match self {
+            Self::Varlen => ffi::SERVAL_VARLEN,
+            Self::FixedSize => ffi::SERVAL_FIXED_SIZE,
+        }
+    }
+
+    pub fn try_from_raw(v: ffi::serval_framing_t) -> Result<Self> {
+        match v {
+            ffi::SERVAL_VARLEN => Ok(Self::Varlen),
+            ffi::SERVAL_FIXED_SIZE => Ok(Self::FixedSize),
+            _ => Err(Error::new(ErrorKind::Invalid, None)),
         }
     }
 }
@@ -62,11 +123,12 @@ impl Priority {
         }
     }
 
-    pub(crate) fn from_raw(v: ffi::serval_priority_t) -> Self {
+    pub fn try_from_raw(v: ffi::serval_priority_t) -> Result<Self> {
         match v {
-            ffi::SERVAL_MED => Self::Medium,
-            ffi::SERVAL_LOW => Self::Low,
-            _ => Self::High,
+            ffi::SERVAL_HIGH => Ok(Self::High),
+            ffi::SERVAL_MED => Ok(Self::Medium),
+            ffi::SERVAL_LOW => Ok(Self::Low),
+            _ => Err(Error::new(ErrorKind::Invalid, None)),
         }
     }
 }
@@ -93,11 +155,11 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Non-negative consumed status outcomes (`status >= 0`: packet accepted, do not retry).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Outcome {
+    #[default]
     Accepted,
-    Empty,
-    Drain,
     Deferred,
     Duplicate,
     Dependent,
@@ -207,92 +269,136 @@ pub fn version() -> &'static str {
 }
 
 pub fn active_isa() -> Isa {
-    Isa::from_raw(unsafe { ffi::serval_active_isa() })
+    Isa::try_from_raw(unsafe { ffi::serval_active_isa() }).unwrap_or(Isa::Scalar)
 }
 
 pub fn isa_supported(isa: Isa) -> bool {
     unsafe { ffi::serval_isa_supported(isa.to_raw()) != 0 }
 }
 
+/// Peer-shared stream wire contract (`StreamParams::default()` selects `W=128, S=1408, Auto, Varlen`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Options {
+pub struct StreamParams {
     pub epoch: u64,
     pub window_packets: u32,
     pub max_packet_bytes: u32,
-    pub max_active_erasures: u32,
-    pub reorder_packets: Option<u32>,
-    pub pending_repairs: Option<u32>,
-    pub isa: Option<Isa>,
-    pub enable_priority: bool,
-    pub fixed_size: bool,
+    pub mode: Mode,
+    pub framing: Framing,
     pub code_seed: [u8; 32],
 }
 
-impl Default for Options {
+impl Default for StreamParams {
     fn default() -> Self {
         Self {
             epoch: 0,
             window_packets: 128,
             max_packet_bytes: 1408,
-            max_active_erasures: 0,
-            reorder_packets: None,
-            pending_repairs: None,
-            isa: None,
-            enable_priority: false,
-            fixed_size: false,
+            mode: Mode::Auto,
+            framing: Framing::Varlen,
             code_seed: [0u8; 32],
         }
     }
 }
 
-impl Options {
-    pub(crate) fn to_raw(&self) -> ffi::serval_options_t {
-        ffi::serval_options_t {
+impl StreamParams {
+    pub(crate) fn to_raw(&self) -> ffi::serval_stream_params_t {
+        ffi::serval_stream_params_t {
             epoch: self.epoch,
             window_packets: self.window_packets,
             max_packet_bytes: self.max_packet_bytes,
-            max_active_erasures: self.max_active_erasures,
-            reorder_packets: self.reorder_packets.unwrap_or(ffi::SERVAL_AUTO),
-            pending_repairs: self.pending_repairs.unwrap_or(ffi::SERVAL_AUTO),
-            isa: self.isa.map_or(ffi::SERVAL_AUTO, Isa::to_raw),
-            enable_priority: u32::from(self.enable_priority),
-            fixed_size: u32::from(self.fixed_size),
+            mode: self.mode.to_raw(),
+            framing: self.framing.to_raw(),
             code_seed: self.code_seed,
         }
     }
 
-    pub fn repair_max_bytes(&self) -> Result<usize> {
-        let raw = self.to_raw();
-        let mut out = 0usize;
-        let st = unsafe { ffi::serval_repair_max_bytes(&raw, &mut out) };
-        if st == ffi::SERVAL_OK {
-            Ok(out)
-        } else {
-            Err(Error::from_status(st, None))
-        }
+    pub fn plan(&self) -> Result<Plan> {
+        make_plan(self, None)
     }
 
-    pub fn encoder_workspace_bytes(&self) -> Result<usize> {
-        let raw = self.to_raw();
-        let mut out = 0usize;
-        let st = unsafe { ffi::serval_encoder_workspace_bytes(&raw, &mut out) };
-        if st == ffi::SERVAL_OK {
-            Ok(out)
-        } else {
-            Err(Error::from_status(st, None))
-        }
+    pub fn plan_with_limits(&self, limits: &DecoderLimits) -> Result<Plan> {
+        make_plan(self, Some(limits))
     }
+}
 
-    pub fn decoder_workspace_bytes(&self) -> Result<usize> {
-        let raw = self.to_raw();
-        let mut out = 0usize;
-        let st = unsafe { ffi::serval_decoder_workspace_bytes(&raw, &mut out) };
-        if st == ffi::SERVAL_OK {
-            Ok(out)
-        } else {
-            Err(Error::from_status(st, None))
-        }
+/// Local receiver resource limits and optional SIMD ISA override (`None` selects mode default;
+/// `Some(0)` maps cleanly to `SERVAL_NONE` for explicit zero `reorder_packets` / `pending_repairs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoderLimits {
+    pub max_active_erasures: Option<u32>,
+    pub reorder_packets: Option<u32>,
+    pub pending_repairs: Option<u32>,
+    pub isa: Option<Isa>,
+}
+
+impl DecoderLimits {
+    pub(crate) fn to_raw(self) -> Result<ffi::serval_decoder_limits_t> {
+        let map_opt_zero = |v: Option<u32>| -> Result<u32> {
+            match v {
+                None => Ok(0),
+                Some(0) => Ok(ffi::SERVAL_NONE),
+                Some(ffi::SERVAL_NONE) => Err(Error::new(ErrorKind::Invalid, None)),
+                Some(n) => Ok(n),
+            }
+        };
+        let max_u = match self.max_active_erasures {
+            None => 0,
+            Some(0) | Some(ffi::SERVAL_NONE) => return Err(Error::new(ErrorKind::Invalid, None)),
+            Some(n) => n,
+        };
+        Ok(ffi::serval_decoder_limits_t {
+            max_active_erasures: max_u,
+            reorder_packets: map_opt_zero(self.reorder_packets)?,
+            pending_repairs: map_opt_zero(self.pending_repairs)?,
+            isa: self.isa.map_or(ffi::SERVAL_AUTO, Isa::to_raw),
+            on_recovered: None,
+            user_context: core::ptr::null_mut(),
+        })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub encoder_workspace_bytes: usize,
+    pub decoder_workspace_bytes: usize,
+    pub max_repair_bytes: usize,
+    pub window_packets: u32,
+    pub max_packet_bytes: u32,
+    pub resolved_mode: Mode,
+    pub framing: Framing,
+    pub max_active_erasures: u32,
+    pub reorder_packets: u32,
+    pub pending_repairs: u32,
+    pub resolved_isa: Isa,
+}
+
+pub fn make_plan(params: &StreamParams, limits: Option<&DecoderLimits>) -> Result<Plan> {
+    let raw_p = params.to_raw();
+    let raw_l_storage;
+    let lim_ptr = if let Some(l) = limits {
+        raw_l_storage = l.to_raw()?;
+        &raw_l_storage as *const ffi::serval_decoder_limits_t
+    } else {
+        core::ptr::null()
+    };
+    let mut out = ffi::serval_plan_t::default();
+    let st = unsafe { ffi::serval_plan(&raw_p, lim_ptr, &mut out) };
+    if st != ffi::SERVAL_OK {
+        return Err(Error::from_status(st, None));
+    }
+    Ok(Plan {
+        encoder_workspace_bytes: out.encoder_workspace_bytes,
+        decoder_workspace_bytes: out.decoder_workspace_bytes,
+        max_repair_bytes: out.max_repair_bytes,
+        window_packets: out.window_packets,
+        max_packet_bytes: out.max_packet_bytes,
+        resolved_mode: Mode::try_from_raw(out.resolved_mode)?,
+        framing: Framing::try_from_raw(out.framing)?,
+        max_active_erasures: out.max_active_erasures,
+        reorder_packets: out.reorder_packets,
+        pending_repairs: out.pending_repairs,
+        resolved_isa: Isa::try_from_raw(out.resolved_isa)?,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -316,7 +422,8 @@ impl Request {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
     pub end: u64,
-    pub bytes: usize,
+    pub bytes: u32,
+    pub flags: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Frame>() == core::mem::size_of::<ffi::serval_frame_t>());
@@ -325,8 +432,8 @@ const _: () = assert!(core::mem::align_of::<Frame>() == core::mem::align_of::<ff
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Packet {
     pub seq: u64,
-    pub priority: Priority,
     pub bytes: usize,
+    pub priority: Priority,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -380,13 +487,22 @@ pub struct Encoder {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    pub fn new(options: &Options) -> Result<Self> {
-        let ws_bytes = options.encoder_workspace_bytes()?;
-        let arena = AlignedArena::new(ws_bytes)?;
-        let raw_opts = options.to_raw();
+    pub fn new(params: &StreamParams) -> Result<Self> {
+        Self::with_isa(params, None)
+    }
+
+    pub fn with_isa(params: &StreamParams, isa: Option<Isa>) -> Result<Self> {
+        let lim = DecoderLimits {
+            isa,
+            ..DecoderLimits::default()
+        };
+        let plan = make_plan(params, Some(&lim))?;
+        let arena = AlignedArena::new(plan.encoder_workspace_bytes)?;
+        let raw_p = params.to_raw();
+        let raw_isa = isa.map_or(ffi::SERVAL_AUTO, Isa::to_raw);
         let mut handle: *mut ffi::serval_encoder_t = core::ptr::null_mut();
         let st = unsafe {
-            ffi::serval_encoder_create(&raw_opts, arena.as_void_ptr(), arena.len(), &mut handle)
+            ffi::serval_encoder_create(&raw_p, raw_isa, arena.as_void_ptr(), arena.len(), &mut handle)
         };
         if st != ffi::SERVAL_OK {
             return Err(Error::from_status(st, None));
@@ -407,30 +523,34 @@ impl Encoder {
         }
     }
 
-    pub fn add_source(&mut self, seq: u64, data: &[u8], priority: Priority) -> Result<()> {
+    /// Append the next contiguous source packet and return its assigned 0-based sequence number.
+    pub fn add_source(&mut self, data: &[u8], priority: Priority) -> Result<u64> {
         let ptr = if data.is_empty() {
             core::ptr::null()
         } else {
             data.as_ptr()
         };
+        let mut out_seq = 0u64;
         let st = unsafe {
             ffi::serval_encoder_add_source(
                 self.handle.as_ptr(),
-                seq,
-                priority.to_raw(),
                 ptr,
                 data.len(),
+                priority.to_raw(),
+                &mut out_seq,
             )
         };
         if st == ffi::SERVAL_OK {
-            Ok(())
+            Ok(out_seq)
         } else {
             Err(Error::from_status(st, None))
         }
     }
 
-    pub fn emit_repair_into(&mut self, dst: &mut [u8], request: Request) -> Result<Frame> {
+    /// Emit one self-describing repair packet into `dst`. Returns `Ok(None)` when no sources exist yet.
+    pub fn emit_repair_into(&mut self, dst: &mut [u8], request: Request) -> Result<Option<Frame>> {
         let mut frame = ffi::serval_frame_t::default();
+        let raw_req = request.to_raw();
         let ptr = if dst.is_empty() {
             core::ptr::null_mut()
         } else {
@@ -439,61 +559,107 @@ impl Encoder {
         let st = unsafe {
             ffi::serval_encoder_emit_repair(
                 self.handle.as_ptr(),
-                request.to_raw(),
+                &raw_req,
                 ptr,
                 dst.len(),
                 &mut frame,
             )
         };
-        if st == ffi::SERVAL_OK {
-            Ok(Frame {
+        match st {
+            ffi::SERVAL_OK => Ok(Some(Frame {
                 end: frame.end,
                 bytes: frame.bytes,
-            })
-        } else {
-            let req = if st == ffi::SERVAL_SIZE && frame.bytes > 0 {
-                Some(frame.bytes)
-            } else {
-                None
-            };
-            Err(Error::from_status(st, req))
+                flags: frame.flags,
+            })),
+            ffi::SERVAL_EMPTY => Ok(None),
+            other => {
+                let req = if other == ffi::SERVAL_SIZE && frame.bytes > 0 {
+                    Some(frame.bytes as usize)
+                } else {
+                    None
+                };
+                Err(Error::from_status(other, req))
+            }
         }
     }
 
-    pub fn emit_repair_batch_into(
+    /// Emit up to `dst_slices.len()` self-describing repair packets into scatter-gather buffers
+    /// without hot-path heap allocation for batches `<= 64`.
+    pub fn emit_repair_batch(
         &mut self,
-        dst: &mut [u8],
-        stride: usize,
-        frames: &mut [Frame],
+        dst_slices: &mut [&mut [u8]],
+        mut out_frames: Option<&mut [Frame]>,
         request: Request,
     ) -> Result<usize> {
-        let mut done = 0usize;
-        let ptr = if dst.is_empty() {
-            core::ptr::null_mut()
-        } else {
-            dst.as_mut_ptr()
+        let count = dst_slices.len();
+        if let Some(ref frames) = out_frames {
+            if frames.len() < count {
+                return Err(Error::new(ErrorKind::Invalid, Some(0)));
+            }
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let raw_req = request.to_raw();
+        let fptr = match out_frames {
+            Some(ref mut frames) => frames.as_mut_ptr().cast::<ffi::serval_frame_t>(),
+            None => core::ptr::null_mut(),
         };
-        let fptr = if frames.is_empty() {
-            core::ptr::null_mut()
+        let mut emitted = 0usize;
+
+        let st = if count <= 64 {
+            let mut stack_spans = [ffi::serval_mut_span_t {
+                data: core::ptr::null_mut(),
+                bytes: 0,
+            }; 64];
+            for (i, sl) in dst_slices.iter_mut().enumerate() {
+                stack_spans[i] = ffi::serval_mut_span_t {
+                    data: if sl.is_empty() {
+                        core::ptr::null_mut()
+                    } else {
+                        sl.as_mut_ptr()
+                    },
+                    bytes: sl.len(),
+                };
+            }
+            unsafe {
+                ffi::serval_encoder_emit_repair_batch(
+                    self.handle.as_ptr(),
+                    &raw_req,
+                    stack_spans.as_ptr(),
+                    count,
+                    fptr,
+                    &mut emitted,
+                )
+            }
         } else {
-            frames.as_mut_ptr().cast::<ffi::serval_frame_t>()
+            let mut heap_spans = Vec::with_capacity(count);
+            for sl in dst_slices.iter_mut() {
+                heap_spans.push(ffi::serval_mut_span_t {
+                    data: if sl.is_empty() {
+                        core::ptr::null_mut()
+                    } else {
+                        sl.as_mut_ptr()
+                    },
+                    bytes: sl.len(),
+                });
+            }
+            unsafe {
+                ffi::serval_encoder_emit_repair_batch(
+                    self.handle.as_ptr(),
+                    &raw_req,
+                    heap_spans.as_ptr(),
+                    count,
+                    fptr,
+                    &mut emitted,
+                )
+            }
         };
-        let st = unsafe {
-            ffi::serval_encoder_emit_repair_batch(
-                self.handle.as_ptr(),
-                request.to_raw(),
-                ptr,
-                dst.len(),
-                stride,
-                fptr,
-                frames.len(),
-                &mut done,
-            )
-        };
-        if st == ffi::SERVAL_OK {
-            Ok(done)
-        } else {
-            Err(Error::from_batch_status(st, done))
+
+        match st {
+            ffi::SERVAL_OK => Ok(emitted),
+            ffi::SERVAL_EMPTY if emitted == 0 => Ok(0),
+            other => Err(Error::from_batch_status(other, emitted)),
         }
     }
 }
@@ -514,8 +680,6 @@ unsafe impl Send for Decoder {}
 fn map_outcome(st: ffi::serval_status_t) -> Result<Outcome> {
     match st {
         ffi::SERVAL_OK => Ok(Outcome::Accepted),
-        ffi::SERVAL_EMPTY => Ok(Outcome::Empty),
-        ffi::SERVAL_DRAIN => Ok(Outcome::Drain),
         ffi::SERVAL_DEFERRED => Ok(Outcome::Deferred),
         ffi::SERVAL_DUPLICATE => Ok(Outcome::Duplicate),
         ffi::SERVAL_DEPENDENT => Ok(Outcome::Dependent),
@@ -525,13 +689,24 @@ fn map_outcome(st: ffi::serval_status_t) -> Result<Outcome> {
 }
 
 impl Decoder {
-    pub fn new(options: &Options) -> Result<Self> {
-        let ws_bytes = options.decoder_workspace_bytes()?;
-        let arena = AlignedArena::new(ws_bytes)?;
-        let raw_opts = options.to_raw();
+    pub fn new(params: &StreamParams) -> Result<Self> {
+        Self::with_limits(params, None)
+    }
+
+    pub fn with_limits(params: &StreamParams, limits: Option<&DecoderLimits>) -> Result<Self> {
+        let plan = make_plan(params, limits)?;
+        let arena = AlignedArena::new(plan.decoder_workspace_bytes)?;
+        let raw_p = params.to_raw();
+        let raw_l_storage;
+        let lim_ptr = if let Some(l) = limits {
+            raw_l_storage = l.to_raw()?;
+            &raw_l_storage as *const ffi::serval_decoder_limits_t
+        } else {
+            core::ptr::null()
+        };
         let mut handle: *mut ffi::serval_decoder_t = core::ptr::null_mut();
         let st = unsafe {
-            ffi::serval_decoder_create(&raw_opts, arena.as_void_ptr(), arena.len(), &mut handle)
+            ffi::serval_decoder_create(&raw_p, lim_ptr, arena.as_void_ptr(), arena.len(), &mut handle)
         };
         if st != ffi::SERVAL_OK {
             return Err(Error::from_status(st, None));
@@ -562,66 +737,148 @@ impl Decoder {
             ffi::serval_decoder_add_source(
                 self.handle.as_ptr(),
                 seq,
-                priority.to_raw(),
                 ptr,
                 data.len(),
+                priority.to_raw(),
             )
         };
         map_outcome(st)
     }
 
-    pub fn add_repair(&mut self, end: u64, wire: &[u8]) -> Result<Outcome> {
+    /// Ingest one self-describing repair packet `wire`.
+    pub fn add_repair(&mut self, wire: &[u8]) -> Result<Outcome> {
         let ptr = if wire.is_empty() {
             core::ptr::null()
         } else {
             wire.as_ptr()
         };
         let st = unsafe {
-            ffi::serval_decoder_add_repair(self.handle.as_ptr(), end, ptr, wire.len())
+            ffi::serval_decoder_add_repair(self.handle.as_ptr(), ptr, wire.len())
         };
         map_outcome(st)
     }
 
+    /// Ingest up to `repairs.len()` self-describing repair slices without hot-path heap allocation
+    /// for batches `<= 64`. On negative status (e.g. `ErrorKind::Drain`), returns `Err(e)` with
+    /// `e.batch_done() == Some(consumed)`.
     pub fn add_repair_batch(
         &mut self,
-        src: &[u8],
-        stride: usize,
-        frames: &[Frame],
-    ) -> Result<(usize, Outcome)> {
-        let mut done = 0usize;
-        let ptr = if src.is_empty() {
-            core::ptr::null()
+        repairs: &[&[u8]],
+        mut out_outcomes: Option<&mut [Outcome]>,
+    ) -> Result<usize> {
+        let count = repairs.len();
+        if let Some(ref outs) = out_outcomes {
+            if outs.len() < count {
+                return Err(Error::new(ErrorKind::Invalid, Some(0)));
+            }
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut consumed = 0usize;
+
+        if count <= 64 {
+            let mut stack_spans = [ffi::serval_span_t {
+                data: core::ptr::null(),
+                bytes: 0,
+            }; 64];
+            let mut stack_sts = [ffi::SERVAL_INVALID; 64];
+            for (i, sl) in repairs.iter().enumerate() {
+                stack_spans[i] = ffi::serval_span_t {
+                    data: if sl.is_empty() {
+                        core::ptr::null()
+                    } else {
+                        sl.as_ptr()
+                    },
+                    bytes: sl.len(),
+                };
+            }
+            let st_ptr = if out_outcomes.is_some() {
+                stack_sts.as_mut_ptr()
+            } else {
+                core::ptr::null_mut()
+            };
+            let st = unsafe {
+                ffi::serval_decoder_add_repair_batch(
+                    self.handle.as_ptr(),
+                    stack_spans.as_ptr(),
+                    count,
+                    st_ptr,
+                    &mut consumed,
+                )
+            };
+            if let Some(ref mut outs) = out_outcomes {
+                for i in 0..consumed {
+                    outs[i] = map_outcome(stack_sts[i])?;
+                }
+            }
+            if st == ffi::SERVAL_OK {
+                Ok(consumed)
+            } else {
+                Err(Error::from_batch_status(st, consumed))
+            }
         } else {
-            src.as_ptr()
-        };
-        let fptr = if frames.is_empty() {
-            core::ptr::null()
-        } else {
-            frames.as_ptr().cast::<ffi::serval_frame_t>()
-        };
-        let st = unsafe {
-            ffi::serval_decoder_add_repair_batch(
-                self.handle.as_ptr(),
-                ptr,
-                src.len(),
-                stride,
-                fptr,
-                frames.len(),
-                &mut done,
-            )
-        };
-        let out = map_outcome(st).map_err(|mut e| {
-            e.done = Some(done);
-            e
-        })?;
-        Ok((done, out))
+            let mut heap_spans = Vec::with_capacity(count);
+            for sl in repairs.iter() {
+                heap_spans.push(ffi::serval_span_t {
+                    data: if sl.is_empty() {
+                        core::ptr::null()
+                    } else {
+                        sl.as_ptr()
+                    },
+                    bytes: sl.len(),
+                });
+            }
+            let mut heap_sts = if out_outcomes.is_some() {
+                vec![ffi::SERVAL_INVALID; count]
+            } else {
+                Vec::new()
+            };
+            let st_ptr = if out_outcomes.is_some() {
+                heap_sts.as_mut_ptr()
+            } else {
+                core::ptr::null_mut()
+            };
+            let st = unsafe {
+                ffi::serval_decoder_add_repair_batch(
+                    self.handle.as_ptr(),
+                    heap_spans.as_ptr(),
+                    count,
+                    st_ptr,
+                    &mut consumed,
+                )
+            };
+            if let Some(ref mut outs) = out_outcomes {
+                for i in 0..consumed {
+                    outs[i] = map_outcome(heap_sts[i])?;
+                }
+            }
+            if st == ffi::SERVAL_OK {
+                Ok(consumed)
+            } else {
+                Err(Error::from_batch_status(st, consumed))
+            }
+        }
+    }
+
+    pub fn peek_recovered(&self) -> Result<Option<Packet>> {
+        let mut pkt = ffi::serval_packet_t::default();
+        let st = unsafe { ffi::serval_decoder_peek_recovered(self.handle.as_ptr(), &mut pkt) };
+        match st {
+            ffi::SERVAL_OK => Ok(Some(Packet {
+                seq: pkt.seq,
+                bytes: pkt.bytes as usize,
+                priority: Priority::try_from_raw(pkt.priority)?,
+            })),
+            ffi::SERVAL_EMPTY => Ok(None),
+            err => Err(Error::from_status(err, None)),
+        }
     }
 
     pub fn pop_recovered_into(&mut self, dst: &mut [u8]) -> Result<Option<Packet>> {
         let mut pkt = ffi::serval_packet_t::default();
         let ptr = if dst.is_empty() {
-            // Non-null sentinel for 0-byte pop when dst is empty slice, whereas peek_recovered passes NULL!
-            core::ptr::NonNull::<u8>::dangling().as_ptr()
+            core::ptr::null_mut()
         } else {
             dst.as_mut_ptr()
         };
@@ -631,13 +888,13 @@ impl Decoder {
         match st {
             ffi::SERVAL_OK => Ok(Some(Packet {
                 seq: pkt.seq,
-                priority: Priority::from_raw(pkt.priority),
-                bytes: pkt.bytes,
+                bytes: pkt.bytes as usize,
+                priority: Priority::try_from_raw(pkt.priority)?,
             })),
             ffi::SERVAL_EMPTY => Ok(None),
             ffi::SERVAL_SIZE => Err(Error::new(
                 ErrorKind::Size {
-                    required: Some(pkt.bytes),
+                    required: Some(pkt.bytes as usize),
                 },
                 None,
             )),
@@ -645,30 +902,13 @@ impl Decoder {
         }
     }
 
-    pub fn peek_recovered(&mut self) -> Result<Option<Packet>> {
-        let mut pkt = ffi::serval_packet_t::default();
-        let st = unsafe {
-            ffi::serval_decoder_pop_recovered(
-                self.handle.as_ptr(),
-                core::ptr::null_mut(),
-                0,
-                &mut pkt,
-            )
-        };
-        match st {
-            ffi::SERVAL_SIZE => Ok(Some(Packet {
-                seq: pkt.seq,
-                priority: Priority::from_raw(pkt.priority),
-                bytes: pkt.bytes,
-            })),
-            ffi::SERVAL_EMPTY => Ok(None),
-            err => Err(Error::from_status(err, None)),
-        }
-    }
-
-    pub fn flush(&mut self) -> Result<Outcome> {
+    pub fn flush(&mut self) -> Result<()> {
         let st = unsafe { ffi::serval_decoder_flush(self.handle.as_ptr()) };
-        map_outcome(st)
+        if st == ffi::SERVAL_OK {
+            Ok(())
+        } else {
+            Err(Error::from_status(st, None))
+        }
     }
 
     pub fn stats(&self) -> Result<Stats> {

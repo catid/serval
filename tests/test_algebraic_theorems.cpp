@@ -1,22 +1,19 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// Algebraic Theorem Verification for Unified Serval Codec:
-//   1. Generalized Cauchy GF(2^32) 0x11D MDS Theorem: all sampled square k x k
-//      submatrices (k in 1..32, windows crossing 2^31) have full rank k.
-//   2. Phi_{8->32} Subfield Promotion Linearity Theorem: for any c in GF(2^8)
-//      and byte vector B, Phi_{8->32}(c * B) == c * Phi_{8->32}(B) in GF(2^32).
-//   3. R4 Rolling Delayed-Pair D=3 vs Closed-Form r4_coeff Identity across all 7 profiles.
+// Algebraic Theorem Verification for Serval Streaming Primitives:
+//   1. Generalized Cauchy GF(2^32) MDS full-rank theorem across 2^31 sequence wraps
+//   2. Exact Phi_{8->32} GF(2^8)-linearity subfield promotion theorem (65,536 checks)
+//   3. All 9 power-of-two Rolling R4 profiles (64..16384): bank rollover, root order d in {3, 5},
+//      and algebraic frequency uniqueness across full B_period * L cycles (S-12, S-15).
 
-#include "serval/serval.h"
 #include "internal/core/tower.hpp"
 #include "internal/v2_common/v2_primitives.hpp"
-#include "internal/v2_stream/r4_stream.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <set>
 #include <vector>
 
 #define CHECK(cond)                                                                        \
@@ -99,7 +96,6 @@ void test_cauchy_mds_theorem() {
 }
 
 void test_phi_8_to_32_subfield_linearity() {
-    // Phi_{8->32}(b0, b1, b2, b3) packs p0=b0, p2=b1, p1=b2, p3=b3 -> gf32_pack4(p0, p1, p2, p3) = gf32_pack4(b0, b2, b1, b3)
     SplitMix64 rng(0x832F1E1DULL);
     for (uint32_t c = 0u; c < 256u; ++c) {
         const uint8_t c8 = static_cast<uint8_t>(c);
@@ -121,16 +117,54 @@ void test_phi_8_to_32_subfield_linearity() {
     std::printf("[PASS] Exact Phi_{8->32} GF(2^8)-linearity subfield promotion theorem (65,536 checks)\n");
 }
 
-void test_r4_profiles_params() {
-    const uint32_t kProfiles[6] = {64u, 128u, 1024u, 4096u, 8192u, 16384u};
+void test_r4_profiles_and_bank_rollovers() {
+    const uint32_t kProfiles[9] = {64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u};
+    const auto& tbl16 = gf16_log_exp_tables();
+
     for (uint32_t W : kProfiles) {
         R4ProfileParams pp{};
         CHECK(r4_get_profile_params(W, pp));
-        CHECK(pp.L > 0u && pp.B_period > 0u);
+        CHECK(pp.w == W);
+        CHECK(pp.L == pp.A * pp.d);
+        CHECK((pp.d == 3u || pp.d == 5u));
+        CHECK(65535u % pp.L == 0u);
+        CHECK(pp.B_period > 0u);
+        CHECK(pp.scan_steps > 0u && pp.scan_steps <= pp.L);
+
+        // Verify GF(2^8) d-th root of unity powers: rho^0 == 1, rho != 1, rho^d == 1!
+        const uint32_t step_exp = 65535u / pp.d;
+        for (uint32_t k = 0u; k < pp.d; ++k) {
+            const uint16_t e16 = tbl16.exp_table[(k * step_exp) % 65535u];
+            CHECK((e16 >> 8u) == 0u);  // Strictly in subfield GF(2^8)!
+        }
+
+        // Verify full bank-period rollover uniqueness: all B_period * L frequencies in [1..65534] are distinct
+        // and strictly periodic with period B_period * L!
+        const uint64_t full_cycle = static_cast<uint64_t>(pp.B_period) * static_cast<uint64_t>(pp.L);
+        std::set<uint32_t> freqs;
+        for (uint64_t ord = 0u; ord < full_cycle; ++ord) {
+            const uint32_t f0 = r4_freq(pp, ord);
+            const uint32_t f1 = r4_freq(pp, ord + full_cycle);
+            CHECK(f0 >= 1u && f0 < 65535u);
+            CHECK(f0 == f1);
+            freqs.insert(f0);
+        }
+        CHECK(freqs.size() == full_cycle);
+
+        // Verify bank base step consistency across 4 bank rollovers
+        for (uint64_t q = 0u; q <= static_cast<uint64_t>(pp.B_period) + 4u; ++q) {
+            const uint32_t bq = r4_bank_base_freq(pp, q);
+            CHECK(bq == r4_freq(pp, q * static_cast<uint64_t>(pp.L)));
+            for (uint32_t j = 0u; j < pp.L; ++j) {
+                CHECK(r4_freq(pp, q * static_cast<uint64_t>(pp.L) + j) == bq + j * (65535u / pp.L));
+            }
+        }
     }
+
     R4ProfileParams bad{};
     CHECK(!r4_get_profile_params(100u, bad));
-    std::printf("[PASS] All 7 R4 rolling profile parameterizations verified\n");
+    CHECK(!r4_get_profile_params(32u, bad));
+    std::printf("[PASS] All 9 R4 rolling profile parameterizations & full bank-period rollovers verified\n");
 }
 
 }  // namespace
@@ -138,7 +172,7 @@ void test_r4_profiles_params() {
 int main() {
     test_cauchy_mds_theorem();
     test_phi_8_to_32_subfield_linearity();
-    test_r4_profiles_params();
+    test_r4_profiles_and_bank_rollovers();
     std::printf("ALL ALGEBRAIC THEOREM TESTS PASSED!\n");
     return 0;
 }

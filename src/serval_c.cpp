@@ -1,15 +1,15 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// Unified Single-Codec Serval Streaming FEC C99 ABI (22 exports, SERVAL_1.0):
-//   - Priority (enable_priority == 1): 3-tier UEP over GF(2^8) NormCauchy (W <= 240)
-//     with automatic lossless GF(2^8) -> GF(2^32) tail/overflow promotion, or native
-//     GF(2^16) 3-tier Cauchy (241 <= W <= 256).
-//   - Tiny (enable_priority == 0, max_packet_bytes <= 64, window_packets <= 128):
-//     67-byte 1-byte marker shifted-Cauchy T32 with continuous per-endpoint label renewal.
-//   - General (all other enable_priority == 0): Hybrid Rolling R4 (up to min(4, E, W)
-//     repairs per endpoint on power-of-two profile windows) + deterministic GF(2^32)
-//     Cauchy overflow + sticky SERVAL_TAIL + M2-DEC (supporting max_active_erasures <= 16384).
+// Unified Single-Codec Serval Streaming FEC C99 ABI (21 exports, SERVAL_1.0):
+//   - Priority (SERVAL_MODE_PRIORITY / PRIORITY_8 / PRIORITY_16): 3-tier UEP over GF(2^8)
+//     normalized Cauchy (16 <= W <= 176 auto, <= 224 explicit PRIORITY_8) with lossless
+//     GF(2^8) -> GF(2^32) tail/overflow promotion, or native GF(2^16) 3-tier Cauchy (W <= 256).
+//   - Tiny (SERVAL_MODE_TINY, or SERVAL_MODE_AUTO with max_packet_bytes <= 64 && W <= 128):
+//     67-byte self-describing 1-byte marker shifted-Cauchy T32 with continuous label renewal.
+//   - General (SERVAL_MODE_GENERAL, or SERVAL_MODE_AUTO outside Tiny): Hybrid Rolling R4
+//     (across all 9 power-of-two profile windows 64..16384) + deterministic GF(2^32) Cauchy
+//     overflow + sticky SERVAL_TAIL + M2-DEC (supporting max_active_erasures <= 16384).
 
 #include "serval/serval.h"
 
@@ -32,8 +32,8 @@ namespace {
 using namespace serval::v2;
 using namespace serval::v2::stream;
 
-inline constexpr uint64_t kUnifiedEncMagic = 0x53455256454E4331ULL;  // "SERVENC1"
-inline constexpr uint64_t kUnifiedDecMagic = 0x5345525644454331ULL;  // "SERVDEC1"
+inline constexpr uint64_t kUnifiedEncMagic = 0x53455256454E4332ULL;  // "SERVENC2"
+inline constexpr uint64_t kUnifiedDecMagic = 0x5345525644454332ULL;  // "SERVDEC2"
 
 enum class BackendKind : uint8_t {
     General  = 0u,
@@ -43,11 +43,14 @@ enum class BackendKind : uint8_t {
 
 struct ResolvedConfig {
     BackendKind kind = BackendKind::General;
+    serval_mode_t resolved_mode = SERVAL_MODE_GENERAL;
+    serval_isa_t resolved_pub_isa = SERVAL_SCALAR;
     InternalStreamOptions v2{};
     size_t coded_bytes = 0u;
-    size_t scratch_aligned = 0u;
-    bool needs_frame_scratch = false;
+    size_t cb_scratch_aligned = 0u;
     bool has_r4_profile = false;
+    bool write_varlen_hdr = false;
+    bool needs_general_framing = false;
 };
 
 [[nodiscard]] inline bool bad_or_ws_overlap(uintptr_t ws_addr,
@@ -61,56 +64,153 @@ struct ResolvedConfig {
     return SERVAL_UNLIKELY(len > 0u && p < ws_end && ws_addr < p + len);
 }
 
-[[nodiscard]] serval_status_t resolve_config(const serval_options_t& pub,
+[[nodiscard]] inline uint32_t resolve_limit_with_zero_default(uint32_t raw,
+                                                              uint32_t def_val) noexcept {
+    if (raw == 0u) {
+        return def_val;
+    }
+    if (raw == SERVAL_NONE) {
+        return 0u;
+    }
+    return raw;
+}
+
+[[nodiscard]] inline uint64_t pack_general_wire_hdr(bool is_cauchy,
+                                                    uint64_t win_end,
+                                                    uint32_t ord31) noexcept {
+    const uint64_t end32 = win_end & 0xFFFFFFFFULL;
+    return (is_cauchy ? (uint64_t{1u} << 63u) : 0ULL) |
+           (end32 << 31u) |
+           static_cast<uint64_t>(ord31 & 0x7FFFFFFFu);
+}
+
+[[nodiscard]] inline bool unpack_general_wire_hdr(uint64_t wire_be64,
+                                                  bool has_any_event,
+                                                  uint64_t ref_end,
+                                                  bool& out_is_cauchy,
+                                                  uint64_t& out_tagged_id,
+                                                  uint64_t& out_win_end) noexcept {
+    out_is_cauchy = (wire_be64 >> 63u) != 0u;
+    const uint32_t end_lo32 = static_cast<uint32_t>((wire_be64 >> 31u) & 0xFFFFFFFFULL);
+    const uint32_t ord31 = static_cast<uint32_t>(wire_be64 & 0x7FFFFFFFULL);
+    out_tagged_id = (out_is_cauchy ? (uint64_t{1u} << 63u) : 0ULL) | static_cast<uint64_t>(ord31);
+    if (!has_any_event) {
+        if (end_lo32 == 0u) {
+            return false;
+        }
+        out_win_end = static_cast<uint64_t>(end_lo32);
+        return true;
+    }
+    const int64_t sdelta = static_cast<int64_t>(static_cast<int32_t>(
+        end_lo32 - static_cast<uint32_t>(ref_end & 0xFFFFFFFFULL)));
+    if (sdelta < 0) {
+        const uint64_t back = static_cast<uint64_t>(-sdelta);
+        if (ref_end <= back) {
+            return false;
+        }
+        out_win_end = ref_end - back;
+    } else {
+        const uint64_t fwd = static_cast<uint64_t>(sdelta);
+        if (std::numeric_limits<uint64_t>::max() - ref_end < fwd) {
+            return false;
+        }
+        out_win_end = ref_end + fwd;
+    }
+    return true;
+}
+
+[[nodiscard]] serval_status_t resolve_config(const serval_stream_params_t& params,
+                                             const serval_decoder_limits_t* limits,
                                              uint32_t role,
                                              ResolvedConfig& out) noexcept {
-    if (pub.enable_priority > 1u || pub.fixed_size > 1u) {
+    if (params.mode > SERVAL_MODE_PRIORITY_16 || params.framing > SERVAL_FIXED_SIZE) {
         return SERVAL_INVALID;
     }
-    if (pub.isa != SERVAL_AUTO) {
-        if (pub.isa > SERVAL_AVX512_GFNI) {
+    const serval_isa_t req_isa = (limits != nullptr) ? limits->isa : static_cast<serval_isa_t>(SERVAL_AUTO);
+    uint32_t internal_isa = SERVAL_V2_ISA_AUTO;
+    serval_isa_t resolved_pub_isa = SERVAL_SCALAR;
+    if (req_isa == SERVAL_AUTO) {
+        const auto host_lvl = serval::detail::active_isa_level();
+        internal_isa = SERVAL_V2_ISA_AUTO;
+        resolved_pub_isa = static_cast<serval_isa_t>(host_lvl) + 1u;
+    } else {
+        if (req_isa > SERVAL_AVX512_GFNI) {
             return SERVAL_INVALID;
         }
-        if (!serval::isa_supported(static_cast<serval::IsaLevel>(pub.isa))) {
+        const auto lvl = static_cast<serval::IsaLevel>(req_isa - 1u);
+        if (!serval::isa_supported(lvl)) {
             return SERVAL_UNSUPPORTED;
         }
+        internal_isa = static_cast<uint32_t>(lvl);
+        resolved_pub_isa = req_isa;
+    }
+
+    const uint32_t w = (params.window_packets == 0u) ? 128u : params.window_packets;
+    const uint32_t s_max = (params.max_packet_bytes == 0u) ? 1408u : params.max_packet_bytes;
+    const uint32_t fixed_sz = (params.framing == SERVAL_FIXED_SIZE) ? 1u : 0u;
+
+    serval_mode_t eff_mode = params.mode;
+    if (eff_mode == SERVAL_MODE_AUTO) {
+        eff_mode = (s_max <= 64u && w <= 128u) ? SERVAL_MODE_TINY : SERVAL_MODE_GENERAL;
+    } else if (eff_mode == SERVAL_MODE_PRIORITY) {
+        if (w < 16u || w > 256u) {
+            return SERVAL_INVALID;
+        }
+        eff_mode = (w <= 176u) ? SERVAL_MODE_PRIORITY_8 : SERVAL_MODE_PRIORITY_16;
     }
 
     out = ResolvedConfig{};
+    out.resolved_mode = eff_mode;
+    out.resolved_pub_isa = resolved_pub_isa;
     out.v2.role = role;
-    out.v2.isa = pub.isa;
-    out.v2.w = pub.window_packets;
-    out.v2.fixed_size = pub.fixed_size;
-    out.v2.session_epoch = pub.epoch;
-    std::memcpy(out.v2.code_seed, pub.code_seed, 32u);
+    out.v2.isa = internal_isa;
+    out.v2.w = w;
+    out.v2.fixed_size = fixed_sz;
+    out.v2.session_epoch = params.epoch;
+    std::memcpy(out.v2.code_seed, params.code_seed, 32u);
 
-    if (pub.enable_priority != 0u) {
-        if (pub.window_packets < 16u || pub.window_packets > 256u) {
-            return SERVAL_INVALID;
-        }
-        if (pub.max_packet_bytes == 0u || pub.max_packet_bytes > 16383u) {
+    const uint32_t raw_u = (limits != nullptr) ? limits->max_active_erasures : 0u;
+    const uint32_t raw_j = (limits != nullptr) ? limits->reorder_packets : 0u;
+    const uint32_t raw_q = (limits != nullptr) ? limits->pending_repairs : 0u;
+
+    if (limits != nullptr && limits->on_recovered != nullptr) {
+        if (!align_up_64(std::max<size_t>(64u, static_cast<size_t>(s_max)), out.cb_scratch_aligned)) {
             return SERVAL_SIZE;
         }
-        const uint32_t u_cap = (pub.max_active_erasures == 0u) ? 64u : pub.max_active_erasures;
+    }
+
+    if (eff_mode == SERVAL_MODE_PRIORITY_8 || eff_mode == SERVAL_MODE_PRIORITY_16) {
+        const uint32_t max_w = (eff_mode == SERVAL_MODE_PRIORITY_8) ? 224u : 256u;
+        if (w < 16u || w > max_w) {
+            return SERVAL_INVALID;
+        }
+        if (s_max > 16383u) {
+            return SERVAL_SIZE;
+        }
+        if (raw_u == SERVAL_NONE) {
+            return SERVAL_INVALID;
+        }
+        const uint32_t u_cap = (raw_u == 0u) ? 64u : raw_u;
         if (u_cap == 0u || u_cap > 256u) {
             return SERVAL_INVALID;
         }
         const uint32_t v_max = std::min<uint32_t>(std::max<uint32_t>(2u * u_cap, 128u), 512u);
-        const uint32_t j_cap = (pub.reorder_packets == SERVAL_AUTO) ? 32u : pub.reorder_packets;
-        const uint32_t q_cap = (pub.pending_repairs == SERVAL_AUTO) ? 0u : pub.pending_repairs;
+        const uint32_t j_cap = resolve_limit_with_zero_default(raw_j, 32u);
+        const uint32_t q_cap = resolve_limit_with_zero_default(raw_q, 0u);
         if (j_cap > 64u || q_cap > 64u) {
+            return SERVAL_INVALID;
+        }
+        if (eff_mode == SERVAL_MODE_PRIORITY_8 && (w + 2u * q_cap > 240u)) {
             return SERVAL_INVALID;
         }
 
         out.kind = BackendKind::Priority;
         out.v2.profile = SERVAL_WIRE_V2_STREAM_UEP;
-        const bool need_gf16 = (pub.window_packets > 240u) ||
-                               (pub.window_packets + 2u * q_cap > 240u);
-        out.v2.coding_law = need_gf16
+        out.v2.coding_law = (eff_mode == SERVAL_MODE_PRIORITY_16)
                                 ? SERVAL_V2_LAW_UEP_GF16_CAUCHY
                                 : SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY;
-        out.v2.packet_bytes = pub.max_packet_bytes;
-        out.v2.max_source_bytes = pub.max_packet_bytes;
+        out.v2.packet_bytes = s_max;
+        out.v2.max_source_bytes = s_max;
         out.v2.u_cap = u_cap;
         out.v2.v_max = std::max(u_cap, v_max);
         out.v2.reorder_capacity = j_cap;
@@ -118,21 +218,23 @@ struct ResolvedConfig {
         return SERVAL_OK;
     }
 
-    if (pub.max_packet_bytes == 0u) {
-        return SERVAL_SIZE;
-    }
-    if (pub.window_packets == 0u) {
-        return SERVAL_INVALID;
-    }
-
-    if (pub.max_packet_bytes <= 64u && pub.window_packets <= 128u) {
-        const uint32_t u_cap = (pub.max_active_erasures == 0u) ? 32u : pub.max_active_erasures;
+    if (eff_mode == SERVAL_MODE_TINY) {
+        if (w > 128u) {
+            return SERVAL_INVALID;
+        }
+        if (s_max > 64u) {
+            return SERVAL_SIZE;
+        }
+        if (raw_u == SERVAL_NONE) {
+            return SERVAL_INVALID;
+        }
+        const uint32_t u_cap = (raw_u == 0u) ? 32u : raw_u;
         if (u_cap == 0u || u_cap > 128u) {
             return SERVAL_INVALID;
         }
         const uint32_t v_max = std::min<uint32_t>(std::max<uint32_t>(2u * u_cap, 64u), 128u);
-        const uint32_t j_cap = (pub.reorder_packets == SERVAL_AUTO) ? 16u : pub.reorder_packets;
-        const uint32_t q_cap = (pub.pending_repairs == SERVAL_AUTO) ? 16u : pub.pending_repairs;
+        const uint32_t j_cap = resolve_limit_with_zero_default(raw_j, 16u);
+        const uint32_t q_cap = resolve_limit_with_zero_default(raw_q, 16u);
         if (j_cap > 64u || q_cap > 64u) {
             return SERVAL_INVALID;
         }
@@ -141,7 +243,7 @@ struct ResolvedConfig {
         out.v2.profile = SERVAL_WIRE_V2_STREAM_T32;
         out.v2.coding_law = SERVAL_V2_LAW_DEFAULT;
         out.v2.packet_bytes = 64u;
-        out.v2.max_source_bytes = pub.max_packet_bytes;
+        out.v2.max_source_bytes = s_max;
         out.v2.u_cap = u_cap;
         out.v2.v_max = std::max(u_cap, v_max);
         out.v2.reorder_capacity = j_cap;
@@ -151,131 +253,139 @@ struct ResolvedConfig {
     }
 
     // General Streaming Mode (Hybrid Rolling R4 + GF(2^32) Cauchy Overflow + M2-DEC)
-    if (pub.window_packets > 16384u) {
+    if (w > 16384u) {
         return SERVAL_INVALID;
     }
-    if (pub.max_packet_bytes > 65536u) {
+    if (s_max > 65536u) {
         return SERVAL_SIZE;
     }
-    const uint32_t u_cap = (pub.max_active_erasures == 0u) ? 256u : pub.max_active_erasures;
+    if (raw_u == SERVAL_NONE) {
+        return SERVAL_INVALID;
+    }
+    const uint32_t u_cap = (raw_u == 0u) ? 256u : raw_u;
     if (u_cap == 0u || u_cap > 16384u) {
         return SERVAL_INVALID;
     }
-    const uint32_t v_max = std::min<uint32_t>(std::max<uint32_t>(2u * u_cap, u_cap), 32768u);
-    const uint32_t j_cap = (pub.reorder_packets == SERVAL_AUTO) ? 64u : pub.reorder_packets;
-    const uint32_t q_cap = (pub.pending_repairs == SERVAL_AUTO) ? 64u : pub.pending_repairs;
+    const uint32_t j_cap = resolve_limit_with_zero_default(raw_j, 64u);
+    const uint32_t q_cap = resolve_limit_with_zero_default(raw_q, 64u);
     if (j_cap > 64u || q_cap > 64u) {
         return SERVAL_INVALID;
     }
+    // S-22: Bound active variable slots by the retention horizon ring_cap = w + j_cap + 128!
+    const uint32_t ring_bound = w + j_cap + 128u;
+    const uint32_t v_max = std::min<uint32_t>(
+        {2u * u_cap, std::max<uint32_t>(u_cap, ring_bound), 32768u});
 
     size_t coded_b = 0u;
     uint32_t flags = 0u;
-    bool needs_scratch = false;
-    if (pub.fixed_size == 0u) {
-        coded_b = (static_cast<size_t>(pub.max_packet_bytes) + 4u + 3u) & ~size_t{3u};
+    bool write_varlen = false;
+    bool needs_framing = false;
+    if (fixed_sz == 0u) {
+        coded_b = (static_cast<size_t>(s_max) + 4u + 3u) & ~size_t{3u};
         flags |= SERVAL_V2_FLAG_FRAMED_VARLEN;
-        needs_scratch = true;
-    } else if ((pub.max_packet_bytes & 3u) == 0u) {
-        coded_b = static_cast<size_t>(pub.max_packet_bytes);
-        needs_scratch = false;
+        write_varlen = true;
+        needs_framing = true;
+    } else if ((s_max & 3u) == 0u) {
+        coded_b = static_cast<size_t>(s_max);
     } else {
-        coded_b = (static_cast<size_t>(pub.max_packet_bytes) + 3u) & ~size_t{3u};
+        coded_b = (static_cast<size_t>(s_max) + 3u) & ~size_t{3u};
         flags |= SERVAL_V2_FLAG_FIXED_PADDED;
-        needs_scratch = true;
-    }
-
-    size_t scratch_al = 0u;
-    if (needs_scratch && !align_up_64(coded_b, scratch_al)) {
-        return SERVAL_SIZE;
+        needs_framing = true;
     }
 
     R4ProfileParams pp{};
     out.kind = BackendKind::General;
-    out.has_r4_profile = r4_get_profile_params(pub.window_packets, pp);
+    out.has_r4_profile = r4_get_profile_params(w, pp);
     out.v2.profile = SERVAL_WIRE_V2_STREAM_R4;
     out.v2.coding_law = SERVAL_V2_LAW_DEFAULT;
     out.v2.flags = flags;
     out.v2.packet_bytes = static_cast<uint32_t>(coded_b);
-    out.v2.max_source_bytes = pub.max_packet_bytes;
+    out.v2.max_source_bytes = s_max;
     out.v2.u_cap = u_cap;
     out.v2.v_max = v_max;
     out.v2.reorder_capacity = j_cap;
     out.v2.pending_capacity = q_cap;
     out.coded_bytes = coded_b;
-    out.needs_frame_scratch = needs_scratch;
-    out.scratch_aligned = scratch_al;
+    out.write_varlen_hdr = write_varlen;
+    out.needs_general_framing = needs_framing;
     return SERVAL_OK;
 }
 
 }  // namespace
 
 struct alignas(64) serval_encoder {
-    // Hot Cache Line 0 (64 B): every field touched on fastpath add_source / emit_repair
+    // Hot Cache Line 0 (64 B): every field touched on General fixed/varlen add_source & emit_repair
     uint64_t magic = 0u;
     R4Encoder* r4 = nullptr;
+    size_t coded_bytes = 0u;
     uintptr_t ws_addr = 0u;
     uintptr_t ws_end = 0u;
-    size_t coded_bytes = 0u;
     uint64_t rolling_next = 0u;
+    uint64_t next_seq = 0u;
+    uint32_t cauchy_cursor = 0u;
     uint32_t endpoint_rolling_emits = 0u;
-    uint32_t cauchy_next = 0u;
+    uint32_t endpoint_cauchy_emits = 0u;
     uint32_t window_packets = 0u;
+    uint32_t max_packet_bytes = 0u;
     BackendKind kind = BackendKind::General;
     bool fast_general_fixed = false;
+    bool needs_general_framing = false;
+    bool write_varlen_hdr = false;
     bool has_rolling = false;
     bool tail_mode = false;
+    bool is_priority = false;
+    bool is_fixed = false;
 
     // Cold Cache Line 1+
-    bool needs_frame_scratch = false;
     T32Encoder* t32 = nullptr;
     UepEncoder* uep = nullptr;
-    uint8_t* frame_scratch = nullptr;
     void* ws_base = nullptr;
     size_t ws_bytes = 0u;
-    serval_options_t pub_opts{};
+    serval_stream_params_t params{};
 };
-static_assert(offsetof(serval_encoder, tail_mode) < 64u,
-              "serval_encoder hot fastpath fields must reside in cache line 0");
 
 struct alignas(64) serval_decoder {
-    // Hot Cache Line 0 (< 64 B): every field touched on fastpath add_source / add_repair / pop_recovered
+    // Hot Cache Line 0: every field touched on General add_source, add_repair & pop_recovered
     uint64_t magic = 0u;
     M2Decoder* m2 = nullptr;
+    size_t coded_bytes = 0u;
     uintptr_t ws_addr = 0u;
     uintptr_t ws_end = 0u;
-    size_t coded_bytes = 0u;
+    uint64_t high_end_seen = 0u;
+    uint32_t max_packet_bytes = 0u;
     BackendKind kind = BackendKind::General;
     bool fast_general_fixed = false;
+    bool needs_general_framing = false;
+    bool write_varlen_hdr = false;
     bool has_r4_profile = false;
-    bool needs_frame_scratch = false;
     bool m2_fast_empty = true;
+    bool has_any_seen = false;
+    bool is_priority = false;
+    bool is_fixed = false;
+    bool has_callback = false;
 
     // Cold Cache Line 1+
     T32Decoder* t32 = nullptr;
     UepDecoder* uep = nullptr;
-    uint8_t* frame_scratch = nullptr;
+    serval_recovered_fn on_recovered = nullptr;
+    void* user_context = nullptr;
+    uint8_t* cb_scratch = nullptr;
     void* ws_base = nullptr;
     size_t ws_bytes = 0u;
+    uint64_t callback_delivered = 0u;
     uint64_t expired_count = 0u;
     uint64_t extra_inconsistent = 0u;
-    serval_options_t pub_opts{};
+    serval_stream_params_t params{};
 };
-static_assert(offsetof(serval_decoder, m2_fast_empty) < 64u,
-              "serval_decoder hot fastpath fields must reside in cache line 0");
 
 namespace {
 
 [[nodiscard]] serval_status_t compute_enc_total_ws(const ResolvedConfig& cfg,
                                                    size_t& out_hdr_aligned,
-                                                   size_t& out_sub_off,
                                                    size_t& out_sub_bytes,
                                                    size_t& out_total) noexcept {
     size_t hdr_al = 0u;
     if (!align_up_64(sizeof(serval_encoder), hdr_al)) {
-        return SERVAL_SIZE;
-    }
-    size_t sub_off = 0u;
-    if (!checked_add_sz(hdr_al, cfg.scratch_aligned, sub_off)) {
         return SERVAL_SIZE;
     }
     size_t sub_bytes = 0u;
@@ -291,11 +401,10 @@ namespace {
         return st;
     }
     size_t total = 0u;
-    if (!checked_add_sz(sub_off, sub_bytes, total)) {
+    if (!checked_add_sz(hdr_al, sub_bytes, total)) {
         return SERVAL_SIZE;
     }
     out_hdr_aligned = hdr_al;
-    out_sub_off = sub_off;
     out_sub_bytes = sub_bytes;
     out_total = total;
     return SERVAL_OK;
@@ -311,7 +420,7 @@ namespace {
         return SERVAL_SIZE;
     }
     size_t sub_off = 0u;
-    if (!checked_add_sz(hdr_al, cfg.scratch_aligned, sub_off)) {
+    if (!checked_add_sz(hdr_al, cfg.cb_scratch_aligned, sub_off)) {
         return SERVAL_SIZE;
     }
     size_t sub_bytes = 0u;
@@ -337,6 +446,70 @@ namespace {
     return SERVAL_OK;
 }
 
+[[nodiscard]] serval_status_t compute_max_repair_bytes(const ResolvedConfig& cfg,
+                                                       size_t& out_bytes) noexcept {
+    if (cfg.kind == BackendKind::Tiny) {
+        out_bytes = kT32WireBytes;
+        return SERVAL_OK;
+    }
+    if (cfg.kind == BackendKind::Priority) {
+        return uep_repair_max_wire_bytes(&cfg.v2, &out_bytes);
+    }
+    return checked_add_sz(8u, cfg.coded_bytes, out_bytes) ? SERVAL_OK : SERVAL_SIZE;
+}
+
+[[nodiscard]] SERVAL_NOINLINE serval_status_t pop_recovered_internal(
+    serval_decoder_t* dec,
+    uint8_t* dst,
+    size_t capacity,
+    serval_packet_t* out_packet) noexcept {
+    if (dec->kind == BackendKind::General) {
+        if (dec->m2_fast_empty) {
+            out_packet->seq = 0u;
+            out_packet->bytes = 0u;
+            out_packet->priority = SERVAL_HIGH;
+            return SERVAL_EMPTY;
+        }
+        return m2_decoder_pop_packet(dec->m2, dst, capacity, out_packet, dec->m2_fast_empty);
+    }
+    uint64_t seq = 0u;
+    size_t bytes = 0u;
+    serval_priority_t pri = SERVAL_HIGH;
+    serval_status_t st = SERVAL_EMPTY;
+    if (dec->kind == BackendKind::Tiny) {
+        st = t32_decoder_pop_recovered(dec->t32, &seq, &pri, dst, capacity, &bytes);
+    } else {
+        st = uep_decoder_pop_recovered(dec->uep, &seq, &pri, dst, capacity, &bytes);
+    }
+    if (st == SERVAL_OK || st == SERVAL_SIZE) {
+        out_packet->seq = seq;
+        out_packet->bytes = static_cast<uint32_t>(bytes);
+        out_packet->priority = pri;
+    } else {
+        out_packet->seq = 0u;
+        out_packet->bytes = 0u;
+        out_packet->priority = SERVAL_HIGH;
+    }
+    return st;
+}
+
+SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* dec) noexcept {
+    for (;;) {
+        serval_packet_t pkt{};
+        const serval_status_t pst =
+            pop_recovered_internal(dec, dec->cb_scratch, dec->max_packet_bytes, &pkt);
+        if (pst == SERVAL_OK) {
+            ++dec->callback_delivered;
+            dec->on_recovered(dec->user_context, pkt, dec->cb_scratch);
+            continue;
+        }
+        if (pst == SERVAL_EMPTY) {
+            return SERVAL_OK;
+        }
+        return pst;
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -352,8 +525,6 @@ SERVAL_API const char* SERVAL_CALL serval_version(void) {
 SERVAL_API const char* SERVAL_CALL serval_status_string(serval_status_t status) {
     switch (status) {
         case SERVAL_OK:           return "SERVAL_OK";
-        case SERVAL_EMPTY:        return "SERVAL_EMPTY";
-        case SERVAL_DRAIN:        return "SERVAL_DRAIN";
         case SERVAL_DEFERRED:     return "SERVAL_DEFERRED";
         case SERVAL_DUPLICATE:    return "SERVAL_DUPLICATE";
         case SERVAL_DEPENDENT:    return "SERVAL_DEPENDENT";
@@ -366,106 +537,93 @@ SERVAL_API const char* SERVAL_CALL serval_status_string(serval_status_t status) 
         case SERVAL_UNSUPPORTED:  return "SERVAL_UNSUPPORTED";
         case SERVAL_EXHAUSTED:    return "SERVAL_EXHAUSTED";
         case SERVAL_NO_MEMORY:    return "SERVAL_NO_MEMORY";
+        case SERVAL_EMPTY:        return "SERVAL_EMPTY";
+        case SERVAL_DRAIN:        return "SERVAL_DRAIN";
         default:                  return "SERVAL_UNKNOWN_STATUS";
     }
 }
 
 SERVAL_API serval_isa_t SERVAL_CALL serval_active_isa(void) {
-    return static_cast<serval_isa_t>(serval::detail::active_isa_level());
+    return static_cast<serval_isa_t>(serval::detail::active_isa_level()) + 1u;
 }
 
 SERVAL_API int32_t SERVAL_CALL serval_isa_supported(serval_isa_t isa) {
+    if (isa == SERVAL_AUTO) {
+        return 1;
+    }
     if (isa > SERVAL_AVX512_GFNI) {
         return 0;
     }
-    return serval::isa_supported(static_cast<serval::IsaLevel>(isa)) ? 1 : 0;
+    return serval::isa_supported(static_cast<serval::IsaLevel>(isa - 1u)) ? 1 : 0;
 }
 
 // ============================================================================
-// Configuration & Sizing (3)
+// Configuration & Sizing (1)
 // ============================================================================
 
-SERVAL_API serval_status_t SERVAL_CALL serval_encoder_workspace_bytes(
-    const serval_options_t* opts,
-    size_t* out_bytes) {
-    if (opts == nullptr || out_bytes == nullptr) {
+SERVAL_API serval_status_t SERVAL_CALL serval_plan(
+    const serval_stream_params_t* params,
+    const serval_decoder_limits_t* limits,
+    serval_plan_t* out_plan) {
+    if (params == nullptr || out_plan == nullptr) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_opts{}, sp_out{};
-    if (!make_span(opts, sizeof(*opts), sp_opts) ||
-        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
-        spans_overlap(sp_opts, sp_out)) {
+    ByteSpan sp_p{}, sp_l{}, sp_out{};
+    if (!make_span(params, sizeof(*params), sp_p) ||
+        !make_span(out_plan, sizeof(*out_plan), sp_out) ||
+        spans_overlap(sp_p, sp_out)) {
         return SERVAL_INVALID;
     }
-    *out_bytes = 0u;
-    ResolvedConfig cfg{};
-    const serval_status_t rst = resolve_config(*opts, SERVAL_V2_ROLE_ENCODER, cfg);
-    if (rst != SERVAL_OK) {
-        return rst;
+    if (limits != nullptr) {
+        if (!make_span(limits, sizeof(*limits), sp_l) ||
+            spans_overlap(sp_l, sp_out)) {
+            return SERVAL_INVALID;
+        }
     }
-    size_t hdr_al = 0u, sub_off = 0u, sub_b = 0u, total = 0u;
-    const serval_status_t wst = compute_enc_total_ws(cfg, hdr_al, sub_off, sub_b, total);
-    if (wst != SERVAL_OK) {
-        return wst;
-    }
-    *out_bytes = total;
-    return SERVAL_OK;
-}
+    std::memset(out_plan, 0, sizeof(*out_plan));
 
-SERVAL_API serval_status_t SERVAL_CALL serval_decoder_workspace_bytes(
-    const serval_options_t* opts,
-    size_t* out_bytes) {
-    if (opts == nullptr || out_bytes == nullptr) {
-        return SERVAL_INVALID;
+    ResolvedConfig enc_cfg{}, dec_cfg{};
+    serval_decoder_limits_t enc_lim{};
+    if (limits != nullptr) {
+        enc_lim.isa = limits->isa;
     }
-    ByteSpan sp_opts{}, sp_out{};
-    if (!make_span(opts, sizeof(*opts), sp_opts) ||
-        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
-        spans_overlap(sp_opts, sp_out)) {
-        return SERVAL_INVALID;
+    serval_status_t st = resolve_config(*params, &enc_lim, SERVAL_V2_ROLE_ENCODER, enc_cfg);
+    if (st != SERVAL_OK) {
+        return st;
     }
-    *out_bytes = 0u;
-    ResolvedConfig cfg{};
-    const serval_status_t rst = resolve_config(*opts, SERVAL_V2_ROLE_DECODER, cfg);
-    if (rst != SERVAL_OK) {
-        return rst;
+    st = resolve_config(*params, limits, SERVAL_V2_ROLE_DECODER, dec_cfg);
+    if (st != SERVAL_OK) {
+        return st;
     }
-    size_t hdr_al = 0u, sub_off = 0u, sub_b = 0u, total = 0u;
-    const serval_status_t wst = compute_dec_total_ws(cfg, hdr_al, sub_off, sub_b, total);
-    if (wst != SERVAL_OK) {
-        return wst;
-    }
-    *out_bytes = total;
-    return SERVAL_OK;
-}
 
-SERVAL_API serval_status_t SERVAL_CALL serval_repair_max_bytes(
-    const serval_options_t* opts,
-    size_t* out_bytes) {
-    if (opts == nullptr || out_bytes == nullptr) {
-        return SERVAL_INVALID;
+    size_t eh = 0u, es = 0u, etot = 0u;
+    st = compute_enc_total_ws(enc_cfg, eh, es, etot);
+    if (st != SERVAL_OK) {
+        return st;
     }
-    ByteSpan sp_opts{}, sp_out{};
-    if (!make_span(opts, sizeof(*opts), sp_opts) ||
-        !make_span(out_bytes, sizeof(*out_bytes), sp_out) ||
-        spans_overlap(sp_opts, sp_out)) {
-        return SERVAL_INVALID;
+    size_t dh = 0u, doff = 0u, ds = 0u, dtot = 0u;
+    st = compute_dec_total_ws(dec_cfg, dh, doff, ds, dtot);
+    if (st != SERVAL_OK) {
+        return st;
     }
-    *out_bytes = 0u;
-    ResolvedConfig cfg{};
-    const serval_status_t rst = resolve_config(*opts, SERVAL_V2_ROLE_UNSPECIFIED, cfg);
-    if (rst != SERVAL_OK) {
-        return rst;
+    size_t max_rep = 0u;
+    st = compute_max_repair_bytes(dec_cfg, max_rep);
+    if (st != SERVAL_OK) {
+        return st;
     }
-    if (cfg.kind == BackendKind::General) {
-        *out_bytes = 8u + cfg.coded_bytes;
-        return SERVAL_OK;
-    }
-    if (cfg.kind == BackendKind::Tiny) {
-        *out_bytes = kT32WireBytes;
-        return SERVAL_OK;
-    }
-    return uep_repair_max_wire_bytes(&cfg.v2, out_bytes);
+
+    out_plan->encoder_workspace_bytes = etot;
+    out_plan->decoder_workspace_bytes = dtot;
+    out_plan->max_repair_bytes = max_rep;
+    out_plan->window_packets = dec_cfg.v2.w;
+    out_plan->max_packet_bytes = dec_cfg.v2.max_source_bytes;
+    out_plan->resolved_mode = dec_cfg.resolved_mode;
+    out_plan->framing = params->framing;
+    out_plan->max_active_erasures = dec_cfg.v2.u_cap;
+    out_plan->reorder_packets = dec_cfg.v2.reorder_capacity;
+    out_plan->pending_repairs = dec_cfg.v2.pending_capacity;
+    out_plan->resolved_isa = dec_cfg.resolved_pub_isa;
+    return SERVAL_OK;
 }
 
 // ============================================================================
@@ -473,41 +631,49 @@ SERVAL_API serval_status_t SERVAL_CALL serval_repair_max_bytes(
 // ============================================================================
 
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_create(
-    const serval_options_t* opts,
+    const serval_stream_params_t* params,
+    serval_isa_t isa,
     void* workspace,
     size_t workspace_bytes,
     serval_encoder_t** out_enc) {
-    if (opts == nullptr || out_enc == nullptr) {
+    ByteSpan sp_p{}, sp_out{}, sp_ws{};
+    if (out_enc == nullptr || !make_span(out_enc, sizeof(*out_enc), sp_out)) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_opts{}, sp_out{}, sp_ws{};
-    if (!make_span(opts, sizeof(*opts), sp_opts) ||
-        !make_span(out_enc, sizeof(*out_enc), sp_out) ||
-        spans_overlap(sp_opts, sp_out)) {
-        return SERVAL_INVALID;
-    }
-    if (workspace != nullptr) {
-        if (!make_span(workspace, workspace_bytes, sp_ws) ||
-            spans_overlap(sp_ws, sp_opts) ||
-            spans_overlap(sp_ws, sp_out)) {
+    if (params != nullptr) {
+        if (!make_span(params, sizeof(*params), sp_p) || spans_overlap(sp_p, sp_out)) {
             return SERVAL_INVALID;
         }
     }
     *out_enc = nullptr;
-    if (workspace == nullptr) {
+    if (params == nullptr) {
+        return SERVAL_INVALID;
+    }
+    if (workspace != nullptr) {
+        const uintptr_t wb = reinterpret_cast<uintptr_t>(workspace);
+        const size_t safe_len = std::min<size_t>(workspace_bytes, std::numeric_limits<uintptr_t>::max() - wb);
+        ByteSpan sp_ws_safe{wb, wb + safe_len};
+        if (spans_overlap(sp_ws_safe, sp_out)) {
+            return SERVAL_INVALID;
+        }
+    }
+    if (workspace == nullptr || !make_span(workspace, workspace_bytes, sp_ws) ||
+        spans_overlap(sp_ws, sp_p)) {
         return SERVAL_INVALID;
     }
     if (!is_aligned_64(workspace)) {
         return SERVAL_ALIGNMENT;
     }
 
+    serval_decoder_limits_t enc_lim{};
+    enc_lim.isa = isa;
     ResolvedConfig cfg{};
-    const serval_status_t rst = resolve_config(*opts, SERVAL_V2_ROLE_ENCODER, cfg);
+    const serval_status_t rst = resolve_config(*params, &enc_lim, SERVAL_V2_ROLE_ENCODER, cfg);
     if (rst != SERVAL_OK) {
         return rst;
     }
-    size_t hdr_al = 0u, sub_off = 0u, sub_b = 0u, total = 0u;
-    const serval_status_t wst = compute_enc_total_ws(cfg, hdr_al, sub_off, sub_b, total);
+    size_t hdr_al = 0u, sub_b = 0u, total = 0u;
+    const serval_status_t wst = compute_enc_total_ws(cfg, hdr_al, sub_b, total);
     if (wst != SERVAL_OK) {
         return wst;
     }
@@ -519,24 +685,29 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_create(
     auto* enc = ::new (static_cast<void*>(base)) serval_encoder{};
     enc->magic = 0u;
     enc->kind = cfg.kind;
-    enc->needs_frame_scratch = cfg.needs_frame_scratch;
+    enc->needs_general_framing = cfg.needs_general_framing;
+    enc->write_varlen_hdr = cfg.write_varlen_hdr;
     enc->has_rolling = cfg.has_r4_profile;
     enc->tail_mode = false;
-    enc->fast_general_fixed = (cfg.kind == BackendKind::General && !cfg.needs_frame_scratch && opts->enable_priority == 0u && opts->fixed_size != 0u);
+    enc->is_priority = (cfg.kind == BackendKind::Priority);
+    enc->is_fixed = (cfg.v2.fixed_size != 0u);
+    enc->fast_general_fixed = (cfg.kind == BackendKind::General && !cfg.needs_general_framing && enc->is_fixed);
     enc->endpoint_rolling_emits = 0u;
-    enc->cauchy_next = 0u;
+    enc->endpoint_cauchy_emits = 0u;
+    enc->cauchy_cursor = 0u;
     enc->rolling_next = 0u;
-    enc->pub_opts = *opts;
-    enc->window_packets = opts->window_packets;
+    enc->next_seq = 0u;
+    enc->params = *params;
+    enc->window_packets = cfg.v2.w;
+    enc->max_packet_bytes = cfg.v2.max_source_bytes;
     enc->ws_base = workspace;
     enc->ws_bytes = workspace_bytes;
     enc->ws_addr = reinterpret_cast<uintptr_t>(workspace);
     enc->ws_end = enc->ws_addr + workspace_bytes;
-    enc->frame_scratch = cfg.needs_frame_scratch ? (base + hdr_al) : nullptr;
     enc->coded_bytes = cfg.coded_bytes;
 
-    void* sub_ws = base + sub_off;
-    const size_t sub_ws_cap = workspace_bytes - sub_off;
+    void* sub_ws = base + hdr_al;
+    const size_t sub_ws_cap = workspace_bytes - hdr_al;
     serval_status_t cst = SERVAL_INVALID;
     if (cfg.kind == BackendKind::General) {
         cst = r4_encoder_create(&cfg.v2, sub_ws, sub_ws_cap, &enc->r4);
@@ -584,24 +755,43 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_reset(
         st = uep_encoder_reset(enc->uep, epoch);
     }
     if (st == SERVAL_OK) {
-        if (enc->pub_opts.epoch != epoch) enc->pub_opts.epoch = epoch;
+        enc->params.epoch = epoch;
         enc->tail_mode = false;
         enc->endpoint_rolling_emits = 0u;
-        enc->cauchy_next = 0u;
+        enc->endpoint_cauchy_emits = 0u;
+        enc->cauchy_cursor = 0u;
         enc->rolling_next = 0u;
+        enc->next_seq = 0u;
     }
     return st;
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
     serval_encoder_t* enc,
-    uint64_t seq,
-    serval_priority_t priority,
     const uint8_t* data,
-    size_t bytes) {
+    size_t bytes,
+    serval_priority_t priority,
+    uint64_t* out_seq) {
     if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kUnifiedEncMagic)) {
         return SERVAL_INVALID;
     }
+    if (out_seq != nullptr) {
+        if (SERVAL_UNLIKELY(bad_or_ws_overlap(enc->ws_addr, enc->ws_end, out_seq, sizeof(*out_seq)))) {
+            return SERVAL_INVALID;
+        }
+        if (bytes > 0u && data != nullptr) {
+            const uintptr_t dp = reinterpret_cast<uintptr_t>(data);
+            const uintptr_t sp = reinterpret_cast<uintptr_t>(out_seq);
+            if (SERVAL_UNLIKELY(dp < sp + sizeof(*out_seq) && sp < dp + bytes)) {
+                return SERVAL_INVALID;
+            }
+        }
+    }
+    const uint64_t seq = enc->next_seq;
+    if (SERVAL_UNLIKELY(seq == std::numeric_limits<uint64_t>::max())) {
+        return SERVAL_EXHAUSTED;
+    }
+
     if (SERVAL_LIKELY(enc->fast_general_fixed)) {
         if (SERVAL_UNLIKELY(priority != SERVAL_HIGH)) {
             return (priority > SERVAL_LOW) ? SERVAL_INVALID : SERVAL_UNSUPPORTED;
@@ -614,22 +804,21 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
         }
         const serval_status_t st = r4_encoder_add_source(enc->r4, seq, data, bytes);
         if (SERVAL_LIKELY(st == SERVAL_OK)) {
-            if (enc->endpoint_rolling_emits != 0u) {
-                enc->endpoint_rolling_emits = 0u;
+            if (out_seq != nullptr) {
+                *out_seq = seq;
             }
-            if (enc->cauchy_next != 0u) {
-                enc->cauchy_next = 0u;
-            }
-            if (enc->tail_mode) {
-                enc->tail_mode = false;
-            }
+            enc->next_seq = seq + 1u;
+            enc->endpoint_rolling_emits = 0u;
+            enc->endpoint_cauchy_emits = 0u;
+            enc->tail_mode = false;
         }
         return st;
     }
+
     if (priority > SERVAL_LOW) {
         return SERVAL_INVALID;
     }
-    if (enc->pub_opts.enable_priority == 0u && priority != SERVAL_HIGH) {
+    if (!enc->is_priority && priority != SERVAL_HIGH) {
         return SERVAL_UNSUPPORTED;
     }
     if (bytes > 0u && data == nullptr) {
@@ -638,67 +827,60 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
     if (bytes > 0u && SERVAL_UNLIKELY(bad_or_ws_overlap(enc->ws_addr, enc->ws_end, data, bytes))) {
         return SERVAL_INVALID;
     }
-    if (enc->pub_opts.fixed_size != 0u) {
-        if (bytes != static_cast<size_t>(enc->pub_opts.max_packet_bytes)) {
+    if (enc->is_fixed) {
+        if (bytes != static_cast<size_t>(enc->max_packet_bytes)) {
             return SERVAL_SIZE;
         }
-    } else if (bytes > static_cast<size_t>(enc->pub_opts.max_packet_bytes)) {
+    } else if (bytes > static_cast<size_t>(enc->max_packet_bytes)) {
         return SERVAL_SIZE;
     }
 
+    serval_status_t st = SERVAL_INVALID;
     if (enc->kind == BackendKind::Tiny) {
-        return t32_encoder_add_source(enc->t32, seq, data, bytes);
-    }
-    if (enc->kind == BackendKind::Priority) {
-        return uep_encoder_add_source(enc->uep, seq, priority, data, bytes);
-    }
-
-    const uint8_t* coded_ptr = data;
-    if (enc->needs_frame_scratch) {
-        if (enc->pub_opts.fixed_size == 0u) {
-            store_le32(enc->frame_scratch, static_cast<uint32_t>(bytes));
-            if (bytes > 0u) {
-                std::memcpy(enc->frame_scratch + 4u, data, bytes);
-            }
-            const size_t used = 4u + bytes;
-            if (used < enc->coded_bytes) {
-                std::memset(enc->frame_scratch + used, 0, enc->coded_bytes - used);
-            }
-        } else {
-            if (bytes > 0u) {
-                std::memcpy(enc->frame_scratch, data, bytes);
-            }
-            if (bytes < enc->coded_bytes) {
-                std::memset(enc->frame_scratch + bytes, 0, enc->coded_bytes - bytes);
-            }
+        st = t32_encoder_add_source(enc->t32, seq, data, bytes);
+    } else if (enc->kind == BackendKind::Priority) {
+        st = uep_encoder_add_source(enc->uep, seq, priority, data, bytes);
+    } else {
+        st = r4_encoder_add_source_framed(enc->r4, seq, data, bytes, enc->write_varlen_hdr);
+        if (st == SERVAL_OK) {
+            enc->endpoint_rolling_emits = 0u;
+            enc->endpoint_cauchy_emits = 0u;
+            enc->tail_mode = false;
         }
-        coded_ptr = enc->frame_scratch;
     }
-
-    const serval_status_t st =
-        r4_encoder_add_source(enc->r4, seq, coded_ptr, enc->coded_bytes);
     if (st == SERVAL_OK) {
-        enc->endpoint_rolling_emits = 0u;
-        enc->cauchy_next = 0u;
-        enc->tail_mode = false;
+        if (out_seq != nullptr) {
+            *out_seq = seq;
+        }
+        enc->next_seq = seq + 1u;
     }
     return st;
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
     serval_encoder_t* enc,
-    serval_request_t request,
+    const serval_request_t* request,
     uint8_t* dst,
     size_t capacity,
     serval_frame_t* out_frame) {
-    if (enc == nullptr || enc->magic != kUnifiedEncMagic || out_frame == nullptr) {
+    if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kUnifiedEncMagic || out_frame == nullptr)) {
         return SERVAL_INVALID;
     }
-    if (capacity > 0u && dst == nullptr) {
+    if (SERVAL_UNLIKELY(capacity > 0u && dst == nullptr)) {
         return SERVAL_INVALID;
     }
     if (SERVAL_UNLIKELY(bad_or_ws_overlap(enc->ws_addr, enc->ws_end, out_frame, sizeof(*out_frame)))) {
         return SERVAL_INVALID;
+    }
+    if (request != nullptr) {
+        if (SERVAL_UNLIKELY(bad_or_ws_overlap(enc->ws_addr, enc->ws_end, request, sizeof(*request)))) {
+            return SERVAL_INVALID;
+        }
+        const uintptr_t rp = reinterpret_cast<uintptr_t>(request);
+        const uintptr_t fp = reinterpret_cast<uintptr_t>(out_frame);
+        if (SERVAL_UNLIKELY(rp < fp + sizeof(*out_frame) && fp < rp + sizeof(*request))) {
+            return SERVAL_INVALID;
+        }
     }
     if (capacity > 0u) {
         const uintptr_t dp = reinterpret_cast<uintptr_t>(dst);
@@ -707,16 +889,25 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
                              (dp < fp + sizeof(*out_frame) && fp < dp + capacity))) {
             return SERVAL_INVALID;
         }
+        if (request != nullptr) {
+            const uintptr_t rp = reinterpret_cast<uintptr_t>(request);
+            if (SERVAL_UNLIKELY(dp < rp + sizeof(*request) && rp < dp + capacity)) {
+                return SERVAL_INVALID;
+            }
+        }
     }
     out_frame->end = 0u;
     out_frame->bytes = 0u;
+    out_frame->flags = 0u;
 
-    if (SERVAL_UNLIKELY(request.scope > SERVAL_TAIL)) {
+    const serval_request_t eff_req = (request != nullptr) ? *request : serval_request_t{SERVAL_NORMAL, 0u, 0u};
+    if (SERVAL_UNLIKELY(eff_req.scope > SERVAL_TAIL)) {
         return SERVAL_INVALID;
     }
-    if (SERVAL_LIKELY(enc->fast_general_fixed)) {
-        if (SERVAL_UNLIKELY(request.span != 0u || request.max_source_bytes != 0u ||
-                             request.scope == SERVAL_HIGH_ONLY || request.scope == SERVAL_HIGH_MED)) {
+
+    if (SERVAL_LIKELY(enc->kind == BackendKind::General)) {
+        if (SERVAL_UNLIKELY(eff_req.span != 0u || eff_req.max_source_bytes != 0u ||
+                             eff_req.scope == SERVAL_HIGH_ONLY || eff_req.scope == SERVAL_HIGH_MED)) {
             return SERVAL_UNSUPPORTED;
         }
         const uint64_t sc = r4_encoder_source_count(enc->r4);
@@ -726,16 +917,16 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
         const size_t wire_len = 8u + enc->coded_bytes;
         if (SERVAL_UNLIKELY(dst == nullptr || capacity < wire_len)) {
             out_frame->end = sc;
-            out_frame->bytes = wire_len;
+            out_frame->bytes = static_cast<uint32_t>(wire_len);
             return SERVAL_SIZE;
         }
-        const bool want_tail = enc->tail_mode || (request.scope == SERVAL_TAIL);
+        const bool want_tail = enc->tail_mode || (eff_req.scope == SERVAL_TAIL);
         const uint32_t max_rolling_here = static_cast<uint32_t>(
             std::min<uint64_t>(4u, std::min<uint64_t>(sc, enc->window_packets)));
         const bool use_rolling =
             enc->has_rolling && !want_tail &&
             (enc->endpoint_rolling_emits < max_rolling_here) &&
-            (enc->rolling_next < (uint64_t{1u} << 63u));
+            (enc->rolling_next < (uint64_t{1u} << 31u));
         if (SERVAL_LIKELY(use_rolling)) {
             const uint64_t ord = enc->rolling_next;
             size_t body_wr = 0u;
@@ -744,32 +935,30 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
             if (SERVAL_UNLIKELY(st != SERVAL_OK)) {
                 return st;
             }
-            store_be64(dst, ord);
+            store_be64(dst, pack_general_wire_hdr(false, sc, static_cast<uint32_t>(ord)));
             ++enc->rolling_next;
             ++enc->endpoint_rolling_emits;
         } else {
-            if (SERVAL_UNLIKELY(enc->cauchy_next >= 0x80000000u)) {
+            if (SERVAL_UNLIKELY(enc->endpoint_cauchy_emits >= 0x80000000u)) {
                 return SERVAL_EXHAUSTED;
             }
-            const uint32_t ck = enc->cauchy_next;
+            const uint32_t ck = enc->cauchy_cursor & 0x7FFFFFFFu;
             const serval_status_t st =
                 r4_encoder_emit_cauchy_overflow(enc->r4, ck, dst + 8u, capacity - 8u);
             if (SERVAL_UNLIKELY(st != SERVAL_OK)) {
                 return st;
             }
-            store_be64(dst, (uint64_t{1u} << 63u) | static_cast<uint64_t>(ck));
-            ++enc->cauchy_next;
-            enc->tail_mode = true;
+            store_be64(dst, pack_general_wire_hdr(true, sc, ck));
+            enc->cauchy_cursor = (ck + 1u) & 0x7FFFFFFFu;
+            ++enc->endpoint_cauchy_emits;
+            if (eff_req.scope == SERVAL_TAIL) {
+                enc->tail_mode = true;
+            }
+            out_frame->flags = 1u;
         }
         out_frame->end = sc;
-        out_frame->bytes = wire_len;
+        out_frame->bytes = static_cast<uint32_t>(wire_len);
         return SERVAL_OK;
-    }
-    if (enc->pub_opts.enable_priority == 0u) {
-        if (request.span != 0u || request.max_source_bytes != 0u ||
-            request.scope == SERVAL_HIGH_ONLY || request.scope == SERVAL_HIGH_MED) {
-            return SERVAL_UNSUPPORTED;
-        }
     }
 
     if (enc->kind == BackendKind::Priority) {
@@ -779,172 +968,261 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
         }
         size_t written = 0u;
         const serval_status_t st =
-            uep_encoder_emit_request(enc->uep, &request, dst, capacity, &written);
+            uep_encoder_emit_request(enc->uep, &eff_req, dst, capacity, &written);
         if (st == SERVAL_OK || st == SERVAL_SIZE) {
             out_frame->end = sc;
-            out_frame->bytes = written;
+            out_frame->bytes = static_cast<uint32_t>(written);
         }
         return st;
     }
 
-    if (enc->kind == BackendKind::Tiny) {
-        const uint64_t sc = t32_encoder_source_count(enc->t32);
-        if (sc == 0u) {
-            return SERVAL_EMPTY;
-        }
-        if (dst == nullptr || capacity < kT32WireBytes) {
-            out_frame->end = sc;
-            out_frame->bytes = kT32WireBytes;
-            return SERVAL_SIZE;
-        }
-        size_t written = 0u;
-        const serval_status_t st =
-            t32_encoder_emit_next_repair(enc->t32, dst, capacity, &written);
-        if (st == SERVAL_OK) {
-            out_frame->end = sc;
-            out_frame->bytes = written;
-        }
-        return st;
+    // Tiny T32
+    if (eff_req.span != 0u || eff_req.max_source_bytes != 0u ||
+        eff_req.scope == SERVAL_HIGH_ONLY || eff_req.scope == SERVAL_HIGH_MED) {
+        return SERVAL_UNSUPPORTED;
     }
-
-    // General Hybrid Rolling R4 + GF(2^32) Cauchy Overflow
-    const uint64_t sc = r4_encoder_source_count(enc->r4);
+    const uint64_t sc = t32_encoder_source_count(enc->t32);
     if (sc == 0u) {
         return SERVAL_EMPTY;
     }
-    const size_t wire_len = 8u + enc->coded_bytes;
-    if (dst == nullptr || capacity < wire_len) {
+    if (dst == nullptr || capacity < kT32WireBytes) {
         out_frame->end = sc;
-        out_frame->bytes = wire_len;
+        out_frame->bytes = static_cast<uint32_t>(kT32WireBytes);
         return SERVAL_SIZE;
     }
-
-    const bool want_tail = enc->tail_mode || (request.scope == SERVAL_TAIL);
-    const uint32_t max_rolling_here = static_cast<uint32_t>(
-        std::min<uint64_t>(4u, std::min<uint64_t>(sc, enc->pub_opts.window_packets)));
-    const bool use_rolling =
-        enc->has_rolling && !want_tail &&
-        (enc->endpoint_rolling_emits < max_rolling_here) &&
-        (enc->rolling_next < (uint64_t{1u} << 63u));
-
-    if (use_rolling) {
-        const uint64_t ord = enc->rolling_next;
-        size_t body_wr = 0u;
-        const serval_status_t st =
-            r4_encoder_emit_repair(enc->r4, ord, dst + 8u, capacity - 8u, &body_wr);
-        if (st != SERVAL_OK) {
-            return st;
-        }
-        store_be64(dst, ord);
-        ++enc->rolling_next;
-        ++enc->endpoint_rolling_emits;
-    } else {
-        if (enc->cauchy_next >= 0x80000000u) {
-            return SERVAL_EXHAUSTED;
-        }
-        const uint32_t ck = enc->cauchy_next;
-        const serval_status_t st =
-            r4_encoder_emit_cauchy_overflow(enc->r4, ck, dst + 8u, capacity - 8u);
-        if (st != SERVAL_OK) {
-            return st;
-        }
-        if (request.scope == SERVAL_TAIL) {
-            enc->tail_mode = true;
-        }
-        store_be64(dst, (uint64_t{1u} << 63u) | static_cast<uint64_t>(ck));
-        ++enc->cauchy_next;
+    size_t written = 0u;
+    const serval_status_t st =
+        t32_encoder_emit_next_repair(enc->t32, dst, capacity, &written);
+    if (st == SERVAL_OK) {
+        out_frame->end = sc;
+        out_frame->bytes = static_cast<uint32_t>(written);
     }
-
-    out_frame->end = sc;
-    out_frame->bytes = wire_len;
-    return SERVAL_OK;
+    return st;
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
     serval_encoder_t* enc,
-    serval_request_t request,
-    uint8_t* dst,
-    size_t capacity,
-    size_t stride,
-    serval_frame_t* out_frames,
+    const serval_request_t* request,
+    const serval_mut_span_t* dst_spans,
     size_t count,
-    size_t* out_done) {
-    if (enc == nullptr || enc->magic != kUnifiedEncMagic || out_done == nullptr) {
+    serval_frame_t* out_frames,
+    size_t* out_emitted) {
+    if (enc == nullptr || enc->magic != kUnifiedEncMagic || out_emitted == nullptr) {
         return SERVAL_INVALID;
     }
-    if ((count > 0u && out_frames == nullptr) || (capacity > 0u && dst == nullptr)) {
+    if (count > 0u && dst_spans == nullptr) {
         return SERVAL_INVALID;
     }
-    size_t frames_bytes = 0u;
-    if (!checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes)) {
+    size_t spans_bytes = 0u, frames_bytes = 0u;
+    if (!checked_mul_sz(count, sizeof(serval_mut_span_t), spans_bytes)) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_ws{}, sp_done{}, sp_fr{}, sp_dst{};
+    if (out_frames != nullptr && !checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes)) {
+        return SERVAL_INVALID;
+    }
+    ByteSpan sp_ws{}, sp_done{}, sp_sp{}, sp_fr{}, sp_req{};
     if (!make_span(enc->ws_base, enc->ws_bytes, sp_ws) ||
-        !make_span(out_done, sizeof(*out_done), sp_done) ||
-        !make_span(out_frames, frames_bytes, sp_fr) ||
-        !make_span(dst, capacity, sp_dst) ||
+        !make_span(out_emitted, sizeof(*out_emitted), sp_done) ||
+        !make_span(dst_spans, spans_bytes, sp_sp) ||
         spans_overlap(sp_ws, sp_done) ||
-        spans_overlap(sp_ws, sp_fr) ||
-        spans_overlap(sp_ws, sp_dst) ||
-        spans_overlap(sp_done, sp_fr) ||
-        spans_overlap(sp_done, sp_dst) ||
-        spans_overlap(sp_fr, sp_dst)) {
+        spans_overlap(sp_ws, sp_sp) ||
+        spans_overlap(sp_done, sp_sp)) {
         return SERVAL_INVALID;
     }
-    *out_done = 0u;
+    if (out_frames != nullptr) {
+        if (!make_span(out_frames, frames_bytes, sp_fr) ||
+            spans_overlap(sp_ws, sp_fr) ||
+            spans_overlap(sp_done, sp_fr) ||
+            spans_overlap(sp_sp, sp_fr)) {
+            return SERVAL_INVALID;
+        }
+    }
+    if (request != nullptr) {
+        if (!make_span(request, sizeof(*request), sp_req) ||
+            spans_overlap(sp_ws, sp_req) ||
+            spans_overlap(sp_done, sp_req)) {
+            return SERVAL_INVALID;
+        }
+    }
+    *out_emitted = 0u;
     if (count == 0u) {
         return SERVAL_OK;
     }
-    if (stride == 0u || dst == nullptr) {
-        return SERVAL_SIZE;
-    }
-    size_t last_off = 0u;
-    if (!checked_mul_sz(count - 1u, stride, last_off) || last_off >= capacity) {
-        return SERVAL_SIZE;
+
+    // Validate all destination spans up-front for pointer validity and metadata non-overlap!
+    for (size_t i = 0u; i < count; ++i) {
+        if (dst_spans[i].bytes > 0u && dst_spans[i].data == nullptr) {
+            return SERVAL_INVALID;
+        }
+        ByteSpan di{};
+        if (!make_span(dst_spans[i].data, dst_spans[i].bytes, di) ||
+            spans_overlap(sp_ws, di) ||
+            spans_overlap(sp_done, di) ||
+            spans_overlap(sp_sp, di) ||
+            (out_frames != nullptr && spans_overlap(sp_fr, di)) ||
+            (request != nullptr && spans_overlap(sp_req, di))) {
+            return SERVAL_INVALID;
+        }
     }
 
-    for (size_t i = 0u; i < count; ++i) {
-        const size_t off = i * stride;
-        const size_t rem = capacity - off;
-        const size_t slot_cap = (i + 1u < count) ? std::min(stride, rem) : rem;
-        const serval_status_t st =
-            serval_encoder_emit_repair(enc, request, dst + off, slot_cap, &out_frames[i]);
+    const serval_request_t eff_req = (request != nullptr) ? *request : serval_request_t{SERVAL_NORMAL, 0u, 0u};
+    if (eff_req.scope > SERVAL_TAIL) {
+        return SERVAL_INVALID;
+    }
+
+    // S-14: Multi-Row GF(2^32) GEMM + Montgomery Batch Inversion for General Cauchy/Tail Bursts!
+    size_t i = 0u;
+    if (enc->kind == BackendKind::General && count >= 2u) {
+        if (eff_req.span != 0u || eff_req.max_source_bytes != 0u ||
+            eff_req.scope == SERVAL_HIGH_ONLY || eff_req.scope == SERVAL_HIGH_MED) {
+            return SERVAL_UNSUPPORTED;
+        }
+        const uint64_t sc = r4_encoder_source_count(enc->r4);
+        if (sc == 0u) {
+            return SERVAL_EMPTY;
+        }
+        const size_t wire_len = 8u + enc->coded_bytes;
+
+        // First emit any eligible Rolling R4 rows (0..4) sequentially.
+        while (i < count) {
+            const bool want_tail = enc->tail_mode || (eff_req.scope == SERVAL_TAIL);
+            const uint32_t max_rolling_here = static_cast<uint32_t>(
+                std::min<uint64_t>(4u, std::min<uint64_t>(sc, enc->window_packets)));
+            const bool use_rolling =
+                enc->has_rolling && !want_tail &&
+                (enc->endpoint_rolling_emits < max_rolling_here) &&
+                (enc->rolling_next < (uint64_t{1u} << 31u));
+            if (!use_rolling) {
+                break;
+            }
+            serval_frame_t fr{};
+            const serval_status_t st = serval_encoder_emit_repair(
+                enc, &eff_req, dst_spans[i].data, dst_spans[i].bytes, &fr);
+            if (st != SERVAL_OK) {
+                if (out_frames != nullptr && st == SERVAL_SIZE) {
+                    out_frames[i] = fr;
+                }
+                return st;
+            }
+            if (out_frames != nullptr) {
+                out_frames[i] = fr;
+            }
+            ++i;
+            *out_emitted = i;
+        }
+
+        // Emit remaining Cauchy rows in up-to-64-row L1D-strip-mined chunks when destination spans are disjoint!
+        while (i + 2u <= count) {
+            const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(64u, count - i));
+            bool can_gemm = true;
+            ByteSpan chunk_sp[64]{};
+            for (uint32_t r = 0u; r < chunk; ++r) {
+                if (dst_spans[i + r].data == nullptr || dst_spans[i + r].bytes < wire_len) {
+                    can_gemm = false;
+                    break;
+                }
+                chunk_sp[r] = ByteSpan{
+                    reinterpret_cast<uintptr_t>(dst_spans[i + r].data),
+                    reinterpret_cast<uintptr_t>(dst_spans[i + r].data) + wire_len};
+                for (uint32_t prev = 0u; prev < r; ++prev) {
+                    if (spans_overlap(chunk_sp[prev], chunk_sp[r])) {
+                        can_gemm = false;
+                        break;
+                    }
+                }
+                if (!can_gemm) break;
+            }
+            if (!can_gemm) {
+                break;
+            }
+            if (enc->endpoint_cauchy_emits > 0x80000000u - chunk) {
+                break;
+            }
+            uint32_t ks[64];
+            uint8_t* bodies[64];
+            for (uint32_t r = 0u; r < chunk; ++r) {
+                ks[r] = (enc->cauchy_cursor + r) & 0x7FFFFFFFu;
+                bodies[r] = dst_spans[i + r].data + 8u;
+            }
+            const serval_status_t bst = r4_encoder_emit_cauchy_batch(enc->r4, ks, bodies, chunk);
+            if (bst != SERVAL_OK) {
+                return bst;
+            }
+            for (uint32_t r = 0u; r < chunk; ++r) {
+                store_be64(dst_spans[i + r].data, pack_general_wire_hdr(true, sc, ks[r]));
+                if (out_frames != nullptr) {
+                    out_frames[i + r].end = sc;
+                    out_frames[i + r].bytes = static_cast<uint32_t>(wire_len);
+                    out_frames[i + r].flags = 1u;
+                }
+            }
+            enc->cauchy_cursor = (enc->cauchy_cursor + chunk) & 0x7FFFFFFFu;
+            enc->endpoint_cauchy_emits += chunk;
+            if (eff_req.scope == SERVAL_TAIL) {
+                enc->tail_mode = true;
+            }
+            i += chunk;
+            *out_emitted = i;
+        }
+    }
+
+    for (; i < count; ++i) {
+        serval_frame_t fr{};
+        const serval_status_t st = serval_encoder_emit_repair(
+            enc, request, dst_spans[i].data, dst_spans[i].bytes, &fr);
         if (st != SERVAL_OK) {
+            if (out_frames != nullptr && st == SERVAL_SIZE) {
+                out_frames[i] = fr;
+            }
             return st;
         }
-        *out_done = i + 1u;
+        if (out_frames != nullptr) {
+            out_frames[i] = fr;
+        }
+        *out_emitted = i + 1u;
     }
     return SERVAL_OK;
 }
 
 // ============================================================================
-// Decoder (9)
+// Decoder (10)
 // ============================================================================
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
-    const serval_options_t* opts,
+    const serval_stream_params_t* params,
+    const serval_decoder_limits_t* limits,
     void* workspace,
     size_t workspace_bytes,
     serval_decoder_t** out_dec) {
-    if (opts == nullptr || out_dec == nullptr) {
+    ByteSpan sp_p{}, sp_l{}, sp_out{}, sp_ws{};
+    if (out_dec == nullptr || !make_span(out_dec, sizeof(*out_dec), sp_out)) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_opts{}, sp_out{}, sp_ws{};
-    if (!make_span(opts, sizeof(*opts), sp_opts) ||
-        !make_span(out_dec, sizeof(*out_dec), sp_out) ||
-        spans_overlap(sp_opts, sp_out)) {
-        return SERVAL_INVALID;
+    if (params != nullptr) {
+        if (!make_span(params, sizeof(*params), sp_p) || spans_overlap(sp_p, sp_out)) {
+            return SERVAL_INVALID;
+        }
     }
-    if (workspace != nullptr) {
-        if (!make_span(workspace, workspace_bytes, sp_ws) ||
-            spans_overlap(sp_ws, sp_opts) ||
-            spans_overlap(sp_ws, sp_out)) {
+    if (limits != nullptr) {
+        if (!make_span(limits, sizeof(*limits), sp_l) || spans_overlap(sp_l, sp_out)) {
             return SERVAL_INVALID;
         }
     }
     *out_dec = nullptr;
-    if (workspace == nullptr) {
+    if (params == nullptr) {
+        return SERVAL_INVALID;
+    }
+    if (workspace != nullptr) {
+        const uintptr_t wb = reinterpret_cast<uintptr_t>(workspace);
+        const size_t safe_len = std::min<size_t>(workspace_bytes, std::numeric_limits<uintptr_t>::max() - wb);
+        ByteSpan sp_ws_safe{wb, wb + safe_len};
+        if (spans_overlap(sp_ws_safe, sp_out)) {
+            return SERVAL_INVALID;
+        }
+    }
+    if (workspace == nullptr || !make_span(workspace, workspace_bytes, sp_ws) ||
+        spans_overlap(sp_ws, sp_p) ||
+        (limits != nullptr && spans_overlap(sp_ws, sp_l))) {
         return SERVAL_INVALID;
     }
     if (!is_aligned_64(workspace)) {
@@ -952,7 +1230,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
     }
 
     ResolvedConfig cfg{};
-    const serval_status_t rst = resolve_config(*opts, SERVAL_V2_ROLE_DECODER, cfg);
+    const serval_status_t rst = resolve_config(*params, limits, SERVAL_V2_ROLE_DECODER, cfg);
     if (rst != SERVAL_OK) {
         return rst;
     }
@@ -969,16 +1247,28 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
     auto* dec = ::new (static_cast<void*>(base)) serval_decoder{};
     dec->magic = 0u;
     dec->kind = cfg.kind;
-    dec->needs_frame_scratch = cfg.needs_frame_scratch;
+    dec->needs_general_framing = cfg.needs_general_framing;
+    dec->write_varlen_hdr = cfg.write_varlen_hdr;
     dec->has_r4_profile = cfg.has_r4_profile;
-    dec->fast_general_fixed = (cfg.kind == BackendKind::General && !cfg.needs_frame_scratch && opts->enable_priority == 0u && opts->fixed_size != 0u && cfg.has_r4_profile);
-    dec->pub_opts = *opts;
+    dec->m2_fast_empty = true;
+    dec->has_any_seen = false;
+    dec->high_end_seen = 0u;
+    dec->is_priority = (cfg.kind == BackendKind::Priority);
+    dec->is_fixed = (cfg.v2.fixed_size != 0u);
+    dec->fast_general_fixed = (cfg.kind == BackendKind::General && !cfg.needs_general_framing &&
+                               dec->is_fixed && (limits == nullptr || limits->on_recovered == nullptr));
+    dec->on_recovered = (limits != nullptr) ? limits->on_recovered : nullptr;
+    dec->user_context = (limits != nullptr) ? limits->user_context : nullptr;
+    dec->has_callback = (dec->on_recovered != nullptr);
+    dec->cb_scratch = dec->has_callback ? (base + hdr_al) : nullptr;
+    dec->max_packet_bytes = cfg.v2.max_source_bytes;
+    dec->params = *params;
     dec->ws_base = workspace;
     dec->ws_bytes = workspace_bytes;
     dec->ws_addr = reinterpret_cast<uintptr_t>(workspace);
     dec->ws_end = dec->ws_addr + workspace_bytes;
-    dec->frame_scratch = cfg.needs_frame_scratch ? (base + hdr_al) : nullptr;
     dec->coded_bytes = cfg.coded_bytes;
+    dec->callback_delivered = 0u;
     dec->expired_count = 0u;
     dec->extra_inconsistent = 0u;
 
@@ -995,7 +1285,6 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
     if (cst != SERVAL_OK) {
         return cst;
     }
-    dec->m2_fast_empty = (cfg.kind == BackendKind::General) && m2_decoder_is_fast_empty(dec->m2);
     dec->magic = kUnifiedDecMagic;
     *out_dec = dec;
     return SERVAL_OK;
@@ -1026,16 +1315,19 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_reset(
     serval_status_t st = SERVAL_INVALID;
     if (dec->kind == BackendKind::General) {
         st = m2_decoder_reset(dec->m2, epoch);
-        dec->m2_fast_empty = m2_decoder_is_fast_empty(dec->m2);
     } else if (dec->kind == BackendKind::Tiny) {
         st = t32_decoder_reset(dec->t32, epoch);
     } else {
         st = uep_decoder_reset(dec->uep, epoch);
     }
     if (st == SERVAL_OK) {
-        if (dec->pub_opts.epoch != epoch) dec->pub_opts.epoch = epoch;
+        dec->params.epoch = epoch;
+        dec->callback_delivered = 0u;
         dec->expired_count = 0u;
         dec->extra_inconsistent = 0u;
+        dec->m2_fast_empty = true;
+        dec->has_any_seen = false;
+        dec->high_end_seen = 0u;
     }
     return st;
 }
@@ -1043,9 +1335,9 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_reset(
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
     serval_decoder_t* dec,
     uint64_t seq,
-    serval_priority_t priority,
     const uint8_t* data,
-    size_t bytes) {
+    size_t bytes,
+    serval_priority_t priority) {
     if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic)) {
         return SERVAL_INVALID;
     }
@@ -1059,17 +1351,23 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
         if (SERVAL_UNLIKELY(bytes != dec->coded_bytes)) {
             return SERVAL_SIZE;
         }
-        const serval_status_t st =
-            m2_decoder_add_source_fast(dec->m2, seq, data, dec->m2_fast_empty);
+        const serval_status_t st = m2_decoder_add_source_fast(dec->m2, seq, data, dec->m2_fast_empty);
+        if (st >= 0 && seq != std::numeric_limits<uint64_t>::max()) {
+            if (!dec->has_any_seen || seq + 1u > dec->high_end_seen) {
+                dec->has_any_seen = true;
+                dec->high_end_seen = seq + 1u;
+            }
+        }
         if (SERVAL_UNLIKELY(st == SERVAL_EXPIRED)) {
             ++dec->expired_count;
         }
         return st;
     }
-    if (priority > SERVAL_LOW) {
+
+    if (priority > SERVAL_LOW || seq == std::numeric_limits<uint64_t>::max()) {
         return SERVAL_INVALID;
     }
-    if (dec->pub_opts.enable_priority == 0u && priority != SERVAL_HIGH) {
+    if (!dec->is_priority && priority != SERVAL_HIGH) {
         return SERVAL_UNSUPPORTED;
     }
     if (bytes > 0u && data == nullptr) {
@@ -1078,57 +1376,55 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
     if (bytes > 0u && SERVAL_UNLIKELY(bad_or_ws_overlap(dec->ws_addr, dec->ws_end, data, bytes))) {
         return SERVAL_INVALID;
     }
-    if (dec->pub_opts.fixed_size != 0u) {
-        if (bytes != static_cast<size_t>(dec->pub_opts.max_packet_bytes)) {
+    if (dec->is_fixed) {
+        if (bytes != static_cast<size_t>(dec->max_packet_bytes)) {
             return SERVAL_SIZE;
         }
-    } else if (bytes > static_cast<size_t>(dec->pub_opts.max_packet_bytes)) {
+    } else if (bytes > static_cast<size_t>(dec->max_packet_bytes)) {
         return SERVAL_SIZE;
     }
 
-    serval_status_t st = SERVAL_INVALID;
-    if (dec->kind == BackendKind::Tiny) {
-        st = t32_decoder_add_source(dec->t32, seq, data, bytes);
-    } else if (dec->kind == BackendKind::Priority) {
-        st = uep_decoder_add_source(dec->uep, seq, priority, data, bytes);
-    } else {
-        const uint8_t* coded_ptr = data;
-        if (dec->needs_frame_scratch) {
-            if (dec->pub_opts.fixed_size == 0u) {
-                store_le32(dec->frame_scratch, static_cast<uint32_t>(bytes));
-                if (bytes > 0u) {
-                    std::memcpy(dec->frame_scratch + 4u, data, bytes);
-                }
-                const size_t used = 4u + bytes;
-                if (used < dec->coded_bytes) {
-                    std::memset(dec->frame_scratch + used, 0, dec->coded_bytes - used);
-                }
-            } else {
-                if (bytes > 0u) {
-                    std::memcpy(dec->frame_scratch, data, bytes);
-                }
-                if (bytes < dec->coded_bytes) {
-                    std::memset(dec->frame_scratch + bytes, 0, dec->coded_bytes - bytes);
-                }
-            }
-            coded_ptr = dec->frame_scratch;
+    auto ingest_once = [&]() noexcept -> serval_status_t {
+        if (dec->kind == BackendKind::Tiny) {
+            return t32_decoder_add_source(dec->t32, seq, data, bytes);
         }
-        st = m2_decoder_add_source(dec->m2, seq, coded_ptr, dec->coded_bytes);
-        dec->m2_fast_empty = m2_decoder_is_fast_empty(dec->m2);
+        if (dec->kind == BackendKind::Priority) {
+            return uep_decoder_add_source(dec->uep, seq, priority, data, bytes);
+        }
+        if (dec->needs_general_framing) {
+            return m2_decoder_add_source_framed(
+                dec->m2, seq, data, bytes, dec->write_varlen_hdr, dec->m2_fast_empty);
+        }
+        return m2_decoder_add_source_fast(dec->m2, seq, data, dec->m2_fast_empty);
+    };
+
+    serval_status_t st = ingest_once();
+    if (dec->has_callback && st == SERVAL_DRAIN) {
+        const serval_status_t dst = drain_recovered_to_callback(dec);
+        if (dst != SERVAL_OK) return dst;
+        st = ingest_once();
+    }
+    if (st >= 0) {
+        if (!dec->has_any_seen || seq + 1u > dec->high_end_seen) {
+            dec->has_any_seen = true;
+            dec->high_end_seen = seq + 1u;
+        }
     }
     if (st == SERVAL_EXPIRED && dec->kind != BackendKind::Priority) {
         ++dec->expired_count;
+    }
+    if (dec->has_callback) {
+        const serval_status_t dst = drain_recovered_to_callback(dec);
+        if (dst != SERVAL_OK) return dst;
     }
     return st;
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     serval_decoder_t* dec,
-    uint64_t end,
     const uint8_t* wire,
     size_t bytes) {
-    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic ||
-                         wire == nullptr || end == 0u)) {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic || wire == nullptr)) {
         return SERVAL_INVALID;
     }
     if (SERVAL_LIKELY(dec->fast_general_fixed)) {
@@ -1138,19 +1434,28 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
         if (SERVAL_UNLIKELY(bad_or_ws_overlap(dec->ws_addr, dec->ws_end, wire, bytes))) {
             return SERVAL_INVALID;
         }
-        const uint64_t tagged_id = load_be64(wire);
-        if (SERVAL_UNLIKELY((tagged_id >> 63u) != 0u &&
-                             (tagged_id & 0x7FFFFFFF80000000ULL) != 0u)) {
+        const uint64_t wire_hdr = load_be64(wire);
+        bool is_cauchy = false;
+        uint64_t tagged_id = 0u;
+        uint64_t win_end = 0u;
+        if (SERVAL_UNLIKELY(!unpack_general_wire_hdr(
+                wire_hdr, dec->has_any_seen, dec->high_end_seen, is_cauchy, tagged_id, win_end) ||
+                (!is_cauchy && !dec->has_r4_profile))) {
             ++dec->extra_inconsistent;
             return SERVAL_INCONSISTENT;
         }
         const serval_status_t st =
-            m2_decoder_add_repair_fast_fixed(dec->m2, tagged_id, end - 1u, wire + 8u, dec->m2_fast_empty);
+            m2_decoder_add_repair_fast_fixed(dec->m2, tagged_id, win_end - 1u, wire + 8u, dec->m2_fast_empty);
+        if (st >= 0 && (!dec->has_any_seen || win_end > dec->high_end_seen)) {
+            dec->has_any_seen = true;
+            dec->high_end_seen = win_end;
+        }
         if (SERVAL_UNLIKELY(st == SERVAL_EXPIRED)) {
             ++dec->expired_count;
         }
         return st;
     }
+
     if (bytes == 0u) {
         return SERVAL_SIZE;
     }
@@ -1158,94 +1463,157 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
         return SERVAL_INVALID;
     }
 
-    const uint64_t newest_seq = end - 1u;
-    serval_status_t st = SERVAL_INVALID;
-    if (dec->kind == BackendKind::Tiny) {
-        st = t32_decoder_add_repair_wire(dec->t32, newest_seq, wire, bytes);
-    } else if (dec->kind == BackendKind::Priority) {
-        st = uep_decoder_add_repair_wire(dec->uep, newest_seq, wire, bytes);
-    } else {
+    uint64_t resolved_end = 0u;
+    auto ingest_once = [&]() noexcept -> serval_status_t {
+        if (dec->kind == BackendKind::Tiny) {
+            return t32_decoder_add_repair_wire(dec->t32, wire, bytes);
+        }
+        if (dec->kind == BackendKind::Priority) {
+            return uep_decoder_add_repair_wire(dec->uep, wire, bytes);
+        }
         const size_t expected_wire = 8u + dec->coded_bytes;
         if (bytes != expected_wire) {
             return SERVAL_SIZE;
         }
-        const uint64_t tagged_id = load_be64(wire);
-        const bool is_cauchy = (tagged_id >> 63u) != 0u;
-        if (is_cauchy) {
-            if ((tagged_id & 0x7FFFFFFF80000000ULL) != 0u) {
-                ++dec->extra_inconsistent;
-                return SERVAL_INCONSISTENT;
-            }
-        } else if (!dec->has_r4_profile) {
+        const uint64_t wire_hdr = load_be64(wire);
+        bool is_cauchy = false;
+        uint64_t tagged_id = 0u;
+        if (!unpack_general_wire_hdr(
+                wire_hdr, dec->has_any_seen, dec->high_end_seen, is_cauchy, tagged_id, resolved_end) ||
+            (!is_cauchy && !dec->has_r4_profile)) {
             ++dec->extra_inconsistent;
             return SERVAL_INCONSISTENT;
         }
-        st = m2_decoder_add_repair(dec->m2, tagged_id, newest_seq, wire + 8u, dec->coded_bytes);
+        const serval_status_t gst =
+            m2_decoder_add_repair(dec->m2, tagged_id, resolved_end - 1u, wire + 8u, dec->coded_bytes);
         dec->m2_fast_empty = m2_decoder_is_fast_empty(dec->m2);
+        return gst;
+    };
+
+    serval_status_t st = ingest_once();
+    if (dec->has_callback && st == SERVAL_DRAIN) {
+        const serval_status_t dst = drain_recovered_to_callback(dec);
+        if (dst != SERVAL_OK) return dst;
+        st = ingest_once();
+    }
+    if (st >= 0 && dec->kind == BackendKind::General &&
+        (!dec->has_any_seen || resolved_end > dec->high_end_seen)) {
+        dec->has_any_seen = true;
+        dec->high_end_seen = resolved_end;
     }
     if (st == SERVAL_EXPIRED && dec->kind != BackendKind::Priority) {
         ++dec->expired_count;
+    }
+    if (dec->has_callback) {
+        const serval_status_t dst = drain_recovered_to_callback(dec);
+        if (dst != SERVAL_OK) return dst;
     }
     return st;
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
     serval_decoder_t* dec,
-    const uint8_t* src,
-    size_t capacity,
-    size_t stride,
-    const serval_frame_t* frames,
+    const serval_span_t* repairs,
     size_t count,
-    size_t* out_done) {
-    if (dec == nullptr || dec->magic != kUnifiedDecMagic || out_done == nullptr) {
+    serval_status_t* out_statuses,
+    size_t* out_consumed) {
+    if (dec == nullptr || dec->magic != kUnifiedDecMagic || out_consumed == nullptr) {
         return SERVAL_INVALID;
     }
-    if ((count > 0u && frames == nullptr) || (capacity > 0u && src == nullptr)) {
+    if (count > 0u && repairs == nullptr) {
         return SERVAL_INVALID;
     }
-    size_t frames_bytes = 0u;
-    if (!checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes)) {
+    size_t rep_bytes = 0u, st_bytes = 0u;
+    if (!checked_mul_sz(count, sizeof(serval_span_t), rep_bytes)) {
         return SERVAL_INVALID;
     }
-    ByteSpan sp_ws{}, sp_done{}, sp_fr{}, sp_src{};
+    if (out_statuses != nullptr && !checked_mul_sz(count, sizeof(serval_status_t), st_bytes)) {
+        return SERVAL_INVALID;
+    }
+    ByteSpan sp_ws{}, sp_cons{}, sp_rep{}, sp_sts{};
     if (!make_span(dec->ws_base, dec->ws_bytes, sp_ws) ||
-        !make_span(out_done, sizeof(*out_done), sp_done) ||
-        !make_span(frames, frames_bytes, sp_fr) ||
-        !make_span(src, capacity, sp_src) ||
-        spans_overlap(sp_ws, sp_done) ||
-        spans_overlap(sp_ws, sp_fr) ||
-        spans_overlap(sp_ws, sp_src) ||
-        spans_overlap(sp_done, sp_fr) ||
-        spans_overlap(sp_done, sp_src)) {
+        !make_span(out_consumed, sizeof(*out_consumed), sp_cons) ||
+        !make_span(repairs, rep_bytes, sp_rep) ||
+        spans_overlap(sp_ws, sp_cons) ||
+        spans_overlap(sp_ws, sp_rep) ||
+        spans_overlap(sp_cons, sp_rep)) {
         return SERVAL_INVALID;
     }
-    *out_done = 0u;
+    if (out_statuses != nullptr) {
+        if (!make_span(out_statuses, st_bytes, sp_sts) ||
+            spans_overlap(sp_ws, sp_sts) ||
+            spans_overlap(sp_cons, sp_sts) ||
+            spans_overlap(sp_rep, sp_sts)) {
+            return SERVAL_INVALID;
+        }
+    }
+    *out_consumed = 0u;
     if (count == 0u) {
         return SERVAL_OK;
     }
-    if (stride == 0u || src == nullptr) {
-        return SERVAL_SIZE;
-    }
-    size_t last_off = 0u;
-    if (!checked_mul_sz(count - 1u, stride, last_off) || last_off > capacity) {
-        return SERVAL_SIZE;
+
+    if (dec->kind == BackendKind::General && count >= 32u) {
+        bool all_spans_valid = true;
+        for (size_t i = 0u; i < count; ++i) {
+            ByteSpan ri{};
+            if (repairs[i].data == nullptr || repairs[i].bytes == 0u ||
+                !make_span(repairs[i].data, repairs[i].bytes, ri) ||
+                spans_overlap(sp_ws, ri) ||
+                spans_overlap(sp_cons, ri) ||
+                (out_statuses != nullptr && spans_overlap(sp_sts, ri))) {
+                all_spans_valid = false;
+                break;
+            }
+        }
+        if (all_spans_valid) {
+            if (dec->has_callback && !dec->m2_fast_empty) {
+                const serval_status_t dst = drain_recovered_to_callback(dec);
+                if (dst != SERVAL_OK) return dst;
+            }
+            uint64_t resolved_end = 0u;
+            serval_status_t bst = SERVAL_OK;
+            if (m2_decoder_try_cauchy_batch(dec->m2, repairs, count,
+                                            dec->has_any_seen, dec->high_end_seen,
+                                            resolved_end, bst, dec->m2_fast_empty)) {
+                if (!dec->has_any_seen || resolved_end > dec->high_end_seen) {
+                    dec->has_any_seen = true;
+                    dec->high_end_seen = resolved_end;
+                }
+                if (out_statuses != nullptr) {
+                    for (size_t i = 0u; i < count; ++i) {
+                        out_statuses[i] = SERVAL_OK;
+                    }
+                }
+                *out_consumed = count;
+                if (dec->has_callback) {
+                    const serval_status_t dst = drain_recovered_to_callback(dec);
+                    if (dst != SERVAL_OK) return dst;
+                }
+                return bst;
+            }
+        }
     }
 
     for (size_t i = 0u; i < count; ++i) {
-        const size_t off = i * stride;
-        const size_t rem = capacity - off;
-        const size_t slot_lim = (i + 1u < count) ? std::min(stride, rem) : rem;
-        if (frames[i].bytes > slot_lim) {
-            return SERVAL_SIZE;
+        if (repairs[i].data != nullptr && repairs[i].bytes > 0u) {
+            ByteSpan ri{};
+            if (!make_span(repairs[i].data, repairs[i].bytes, ri) ||
+                spans_overlap(sp_ws, ri) ||
+                spans_overlap(sp_cons, ri) ||
+                (out_statuses != nullptr && spans_overlap(sp_sts, ri))) {
+                if (out_statuses != nullptr) {
+                    out_statuses[i] = SERVAL_INVALID;
+                }
+                return SERVAL_INVALID;
+            }
         }
         const serval_status_t st =
-            serval_decoder_add_repair(dec, frames[i].end, src + off, frames[i].bytes);
-        if (st == SERVAL_OK ||
-            st == SERVAL_DEFERRED ||
-            st == SERVAL_DUPLICATE ||
-            st == SERVAL_DEPENDENT ||
-            st == SERVAL_EXPIRED) {
-            *out_done = i + 1u;
+            serval_decoder_add_repair(dec, repairs[i].data, repairs[i].bytes);
+        if (out_statuses != nullptr) {
+            out_statuses[i] = st;
+        }
+        if (st >= 0) {
+            *out_consumed = i + 1u;
             continue;
         }
         return st;
@@ -1253,36 +1621,29 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
     return SERVAL_OK;
 }
 
-namespace {
-
-[[nodiscard]] SERVAL_NOINLINE serval_status_t pop_recovered_non_general(
-    serval_decoder_t* dec,
-    uint8_t* dst,
-    size_t capacity,
-    serval_packet_t* out_packet) noexcept {
-    uint64_t seq = 0u;
-    size_t bytes = 0u;
-    serval_priority_t pri = SERVAL_HIGH;
-    serval_status_t st = SERVAL_EMPTY;
+SERVAL_API serval_status_t SERVAL_CALL serval_decoder_peek_recovered(
+    const serval_decoder_t* dec,
+    serval_packet_t* out_packet) {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kUnifiedDecMagic || out_packet == nullptr)) {
+        return SERVAL_INVALID;
+    }
+    if (SERVAL_UNLIKELY(bad_or_ws_overlap(dec->ws_addr, dec->ws_end, out_packet, sizeof(*out_packet)))) {
+        return SERVAL_INVALID;
+    }
+    if (SERVAL_LIKELY(dec->kind == BackendKind::General)) {
+        if (SERVAL_LIKELY(dec->m2_fast_empty)) {
+            out_packet->seq = 0u;
+            out_packet->bytes = 0u;
+            out_packet->priority = SERVAL_HIGH;
+            return SERVAL_EMPTY;
+        }
+        return m2_decoder_peek_packet(dec->m2, out_packet);
+    }
     if (dec->kind == BackendKind::Tiny) {
-        st = t32_decoder_pop_recovered(dec->t32, &seq, &pri, dst, capacity, &bytes);
-    } else {
-        st = uep_decoder_pop_recovered(dec->uep, &seq, &pri, dst, capacity, &bytes);
+        return t32_decoder_peek_recovered(dec->t32, out_packet);
     }
-
-    if (st == SERVAL_OK || st == SERVAL_SIZE) {
-        out_packet->seq = seq;
-        out_packet->bytes = bytes;
-        out_packet->priority = pri;
-    } else {
-        out_packet->seq = 0u;
-        out_packet->bytes = 0u;
-        out_packet->priority = SERVAL_HIGH;
-    }
-    return st;
+    return uep_decoder_peek_recovered(dec->uep, out_packet);
 }
-
-}  // namespace
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
     serval_decoder_t* dec,
@@ -1316,7 +1677,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
         }
         return m2_decoder_pop_packet(dec->m2, dst, capacity, out_packet, dec->m2_fast_empty);
     }
-    return pop_recovered_non_general(dec, dst, capacity, out_packet);
+    return pop_recovered_internal(dec, dst, capacity, out_packet);
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_flush(
@@ -1324,15 +1685,29 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_flush(
     if (dec == nullptr || dec->magic != kUnifiedDecMagic) {
         return SERVAL_INVALID;
     }
-    if (dec->kind == BackendKind::General) {
-        const serval_status_t fst = m2_decoder_flush_horizon(dec->m2);
-        dec->m2_fast_empty = m2_decoder_is_fast_empty(dec->m2);
-        return fst;
+    auto flush_once = [&]() noexcept -> serval_status_t {
+        if (dec->kind == BackendKind::General) {
+            const serval_status_t fst = m2_decoder_flush_horizon(dec->m2);
+            dec->m2_fast_empty = m2_decoder_is_fast_empty(dec->m2);
+            return fst;
+        }
+        if (dec->kind == BackendKind::Tiny) {
+            return t32_decoder_flush(dec->t32);
+        }
+        return uep_decoder_flush(dec->uep);
+    };
+
+    serval_status_t st = flush_once();
+    if (dec->has_callback && st == SERVAL_DRAIN) {
+        const serval_status_t dst = drain_recovered_to_callback(dec);
+        if (dst != SERVAL_OK) return dst;
+        st = flush_once();
     }
-    if (dec->kind == BackendKind::Tiny) {
-        return t32_decoder_flush(dec->t32);
+    if (dec->has_callback) {
+        const serval_status_t dst = drain_recovered_to_callback(dec);
+        if (dst != SERVAL_OK) return dst;
     }
-    return uep_decoder_flush(dec->uep);
+    return st;
 }
 
 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_stats(
@@ -1366,7 +1741,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_stats(
         const T32DecStats s = t32_decoder_stats(dec->t32);
         out_stats->recovered = s.total_recovered;
         out_stats->dependent = s.dependent_repairs;
-        out_stats->inconsistent = s.inconsistent_rejected + dec->extra_inconsistent;
+        out_stats->inconsistent = s.inconsistent_rejected;
         out_stats->expired = dec->expired_count;
         out_stats->projected = s.projected_vars;
         out_stats->pivots = s.active_body_pivots;
@@ -1379,8 +1754,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_stats(
     const UepDecoderStats s = uep_decoder_get_stats(dec->uep);
     out_stats->recovered = s.total_recoveries;
     out_stats->dependent = s.dependent_repairs;
-    out_stats->inconsistent = s.inconsistent_rejected + dec->extra_inconsistent;
-    out_stats->expired = s.late_packets_dropped + dec->expired_count;
+    out_stats->inconsistent = s.inconsistent_rejected;
+    out_stats->expired = s.late_packets_dropped;
     out_stats->projected = s.projected_vars;
     out_stats->pivots = s.active_pivots;
     out_stats->variables = s.active_vars;

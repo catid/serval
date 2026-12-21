@@ -1,13 +1,11 @@
-# Canonical 22-symbol SERVAL_1.0 C99 ABI manifest & C99/C11/C++20 test targets
+# Canonical 21-symbol SERVAL_1.0 C99 ABI manifest & C99/C11/C++20 test targets
 
 set(_serval_exported_symbols
     serval_version
     serval_status_string
     serval_active_isa
     serval_isa_supported
-    serval_encoder_workspace_bytes
-    serval_decoder_workspace_bytes
-    serval_repair_max_bytes
+    serval_plan
     serval_encoder_create
     serval_encoder_destroy
     serval_encoder_reset
@@ -20,14 +18,15 @@ set(_serval_exported_symbols
     serval_decoder_add_source
     serval_decoder_add_repair
     serval_decoder_add_repair_batch
+    serval_decoder_peek_recovered
     serval_decoder_pop_recovered
     serval_decoder_flush
     serval_decoder_stats
 )
 
 list(LENGTH _serval_exported_symbols _serval_export_cnt)
-if(NOT _serval_export_cnt EQUAL 22)
-    message(FATAL_ERROR "Expected exact 22 SERVAL_1.0 exported symbols, got ${_serval_export_cnt}")
+if(NOT _serval_export_cnt EQUAL 21)
+    message(FATAL_ERROR "Expected exact 21 SERVAL_1.0 exported symbols, got ${_serval_export_cnt}")
 endif()
 
 if(SERVAL_BUILD_TESTS AND BUILD_TESTING)

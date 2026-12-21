@@ -9,6 +9,7 @@
 #include "internal/core/tower.hpp"
 #include "internal/kernels/kernels.hpp"
 #include "internal/serval_cpuid.hpp"
+#include "internal/v2_common/v2_primitives.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
 #include <algorithm>
@@ -262,7 +263,6 @@ void test_19_v2_stream_dispatch_leaves(const std::vector<IsaLevel>& isas) {
     uint16_t c16[12];
     uint32_t c32[12];
     uint8_t c8[8] = {1u, 3u, 7u, 11u, 19u, 29u, 37u, 53u};
-    uint8_t rho8[8] = {0x11u, 0x23u, 0x45u, 0x67u, 0x89u, 0xABu, 0xCDu, 0xEFu};
     for (uint32_t i = 0u; i < 12u; ++i) {
         c16[i] = rng.next16() | 1u;
         c32[i] = rng.next32() | 1u;
@@ -324,16 +324,27 @@ void test_19_v2_stream_dispatch_leaves(const std::vector<IsaLevel>& isas) {
             CHECK(ref_e == got_e);
         }
 
-        // stream_r4_add_d_gf8, stream_r4_fold_class_gf8, stream_r4_add_src_fused, stream_r4_add_src_r0_fused
+        // stream_r4_add_d_gf8, stream_r4_fold_class_gf8 (S-12: true d in {3, 5} GF(2^8) roots!), stream_r4_add_src_fused, stream_r4_add_src_r0_fused
         {
-            std::vector<uint8_t> ref_bank(6u * CB, 0x12u), got_bank(6u * CB, 0x12u);
-            dispatch_stream_r4_add_d_gf8(IsaLevel::Scalar, ref_bank.data(), srcs[1], c8, 0x05u, 5u, CB);
-            dispatch_stream_r4_add_d_gf8(isa, got_bank.data(), srcs[1], c8, 0x05u, 5u, CB);
-            CHECK(ref_bank == got_bank);
+            const auto& tbl16 = gf16_log_exp_tables();
+            for (uint32_t prof_w : {128u, 1024u}) {
+                serval::v2::R4ProfileParams pp{};
+                CHECK(serval::v2::r4_get_profile_params(prof_w, pp));
+                uint8_t true_rho[8]{};
+                for (uint32_t k = 0u; k < pp.d; ++k) {
+                    const uint16_t e16 = tbl16.exp_table[(k * (65535u / pp.d)) % 65535u];
+                    CHECK((e16 >> 8u) == 0u);
+                    true_rho[k] = static_cast<uint8_t>(e16 & 0xFFu);
+                }
+                std::vector<uint8_t> ref_bank(6u * CB, 0x12u), got_bank(6u * CB, 0x12u);
+                dispatch_stream_r4_add_d_gf8(IsaLevel::Scalar, ref_bank.data(), srcs[1], c8, 0x05u, pp.d, CB);
+                dispatch_stream_r4_add_d_gf8(isa, got_bank.data(), srcs[1], c8, 0x05u, pp.d, CB);
+                CHECK(ref_bank == got_bank);
 
-            dispatch_stream_r4_fold_class_gf8(IsaLevel::Scalar, ref_bank.data(), 5u, rho8, CB);
-            dispatch_stream_r4_fold_class_gf8(isa, got_bank.data(), 5u, rho8, CB);
-            CHECK(ref_bank == got_bank);
+                dispatch_stream_r4_fold_class_gf8(IsaLevel::Scalar, ref_bank.data(), pp.d, true_rho, CB);
+                dispatch_stream_r4_fold_class_gf8(isa, got_bank.data(), pp.d, true_rho, CB);
+                CHECK(ref_bank == got_bank);
+            }
 
             std::vector<uint8_t> r_raw(CB), g_raw(CB), r_mom(4u * CB, 0x44u), g_mom(4u * CB, 0x44u);
             std::vector<uint8_t> r_old(CB, 0x88u), g_old(CB, 0x88u), r_new(CB, 0x99u), g_new(CB, 0x99u);
@@ -372,9 +383,16 @@ void test_19_v2_stream_dispatch_leaves(const std::vector<IsaLevel>& isas) {
                                                    srcs, srcs + 4, bins_a, bins_b, c16, c16 + 4, z8s, 4u, CB);
             CHECK(r_cache == g_cache && r_mom == g_mom);
 
-            dispatch_stream_m2_patch_folded_d5(IsaLevel::Scalar, r_cache.data(), r_mom.data(), rho8,
+            uint8_t true_rho5[5]{};
+            {
+                const auto& tbl16 = gf16_log_exp_tables();
+                for (uint32_t k = 0u; k < 5u; ++k) {
+                    true_rho5[k] = static_cast<uint8_t>(tbl16.exp_table[(k * (65535u / 5u)) % 65535u] & 0xFFu);
+                }
+            }
+            dispatch_stream_m2_patch_folded_d5(IsaLevel::Scalar, r_cache.data(), r_mom.data(), true_rho5,
                                                srcs, dst_as, dst_ks, c16, z8s, 1u, 3u, CB);
-            dispatch_stream_m2_patch_folded_d5(isa, g_cache.data(), g_mom.data(), rho8,
+            dispatch_stream_m2_patch_folded_d5(isa, g_cache.data(), g_mom.data(), true_rho5,
                                                srcs, dst_as, dst_ks, c16, z8s, 1u, 3u, CB);
             CHECK(r_cache == g_cache && r_mom == g_mom);
         }

@@ -53,7 +53,7 @@ void tiny_scale_gf32_64b_neon_sha3(uint8_t* dst, const uint8_t* src, uint32_t c3
     arm64_tiny_scale_gf32_64b(dst, src, c32, accumulate);
 }
 void stream_dot_gf16_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
-    impl_stream_dot_gf16_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+    arm64_stream_dot_gf16_1dst(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
 void stream_m2_eval_cache_neon_sha3(uint8_t* dst, const uint8_t* cache_base, uint32_t A, uint32_t d, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes, size_t cache_stride) noexcept {
     impl_stream_m2_eval_cache<Arm64NibbleOps>(dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes, cache_stride);
@@ -92,7 +92,7 @@ void stream_mul_add_gf32_1src_neon_sha3(uint8_t* const* dsts, uint32_t cnt, cons
     impl_stream_mul_add_gf32_1src<Arm64NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
 void stream_uep_dot_gf32_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t plane_stride, size_t q_simd, bool accumulate) noexcept {
-    impl_stream_uep_dot_gf32_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
+    arm64_stream_uep_dot_gf32_1dst(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
 
 }  // namespace serval::v2::stream

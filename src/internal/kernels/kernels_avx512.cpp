@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // 512-bit Pure AVX-512F+BW+VL+DQ (`vpshufb` + `vpternlogq`) Compute Kernels
-// for cheetah-rateless. Strictly ZERO GFNI / VPCLMULQDQ instructions!
+// for Serval. Strictly ZERO GFNI / VPCLMULQDQ instructions!
 //
 // Targets 32-ZMM AVX-512BW+VL architectures (`zmm0..zmm31`) with:
 //   - _mm512_shuffle_epi8 (`vpshufb zmm`) + _mm512_broadcast_i32x4 (`vbroadcasti32x4`)

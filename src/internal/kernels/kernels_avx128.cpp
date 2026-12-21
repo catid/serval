@@ -2,9 +2,9 @@
 // BSD-3-Clause License — see License.md.
 //
 // Pure 128-bit VEX AVX (3-operand vpshufb/vpxor/vpand/vpsrlw split-nibble LUT,
-// NO YMM 256-bit, NO AVX2, NO GFNI, NO AVX-512/EVEX) compute kernels for cheetah-rateless.
+// NO YMM 256-bit, NO AVX2, NO GFNI, NO AVX-512/EVEX) compute kernels for Serval.
 //
-// Compiled strictly with: -mavx -mssse3 -mpclmul (NO -mavx2, NO -mgfni, NO EVEX)
+// Compiled strictly with: -mavx -mssse3 -mno-pclmul -mno-vpclmulqdq (NO -mavx2, NO -mgfni, NO EVEX)
 //
 // Microarchitecture & ISA-isolation guarantees:
 //   - All helpers, tables, and templates live inside an anonymous namespace

@@ -475,28 +475,33 @@ struct StreamInstance {
     void init(const EngineSpec& spec, uint64_t ep, serval_isa_t forced_isa = SERVAL_AUTO) {
         epoch = ep;
         egress_epoch = ep ^ 0x5F005F005F005F00ULL;
-        serval_options_t eo{}, egress_eo{}, do_opts{};
-        serval_options_default(&eo);
+        serval_stream_params_t eo{}, egress_eo{};
+        serval_decoder_limits_t dlim{};
+        serval_plan_t plan{};
+        serval_stream_params_default(&eo);
+        serval_decoder_limits_default(&dlim);
         const uint32_t max_pkt_b = spec.fixed_1204 ? 1204u : 1200u;
         eo.epoch = epoch;
         eo.window_packets = spec.window_packets;
         eo.max_packet_bytes = max_pkt_b;
-        eo.isa = forced_isa;
-        eo.enable_priority = spec.enable_priority ? 1u : 0u;
-        eo.fixed_size = spec.fixed_1204 ? 1u : 0u;
-        eo.reorder_packets = 16u;
-        eo.pending_repairs = spec.enable_priority ? (spec.prefer_gf16 ? 64u : 0u) : 16u;
-        eo.max_active_erasures = spec.enable_priority ? 32u : 64u;
+        eo.mode = spec.enable_priority
+                      ? (spec.prefer_gf16 ? SERVAL_MODE_PRIORITY_16 : SERVAL_MODE_PRIORITY)
+                      : SERVAL_MODE_AUTO;
+        eo.framing = spec.fixed_1204 ? SERVAL_FIXED_SIZE : SERVAL_VARLEN;
+        dlim.isa = forced_isa;
+        dlim.reorder_packets = 16u;
+        dlim.pending_repairs = spec.enable_priority ? (spec.prefer_gf16 ? 64u : SERVAL_NONE) : 16u;
+        dlim.max_active_erasures = spec.enable_priority ? 32u : 64u;
 
         egress_eo = eo;
         egress_eo.epoch = egress_epoch;
-        do_opts = eo;
 
-        if (serval_encoder_workspace_bytes(&eo, &enc_ws_b) != SERVAL_OK ||
-            serval_decoder_workspace_bytes(&do_opts, &dec_ws_b) != SERVAL_OK) {
-            std::fprintf(stderr, "[FATAL] workspace_bytes failed for %s\n", spec.name);
+        if (serval_plan(&eo, &dlim, &plan) != SERVAL_OK) {
+            std::fprintf(stderr, "[FATAL] serval_plan failed for %s\n", spec.name);
             std::exit(1);
         }
+        enc_ws_b = plan.encoder_workspace_bytes;
+        dec_ws_b = plan.decoder_workspace_bytes;
         const size_t enc_alloc = ((enc_ws_b + 63u) / 64u) * 64u;
         const size_t dec_alloc = ((dec_ws_b + 63u) / 64u) * 64u;
         enc_ws = std::aligned_alloc(64u, enc_alloc);
@@ -506,9 +511,9 @@ struct StreamInstance {
         std::memset(egress_enc_ws, 0, enc_alloc);
         std::memset(dec_ws, 0, dec_alloc);
 
-        if (serval_encoder_create(&eo, enc_ws, enc_ws_b, &enc) != SERVAL_OK ||
-            serval_encoder_create(&egress_eo, egress_enc_ws, enc_ws_b, &egress_enc) != SERVAL_OK ||
-            serval_decoder_create(&do_opts, dec_ws, dec_ws_b, &dec) != SERVAL_OK) {
+        if (serval_encoder_create(&eo, forced_isa, enc_ws, enc_ws_b, &enc) != SERVAL_OK ||
+            serval_encoder_create(&egress_eo, forced_isa, egress_enc_ws, enc_ws_b, &egress_enc) != SERVAL_OK ||
+            serval_decoder_create(&eo, &dlim, dec_ws, dec_ws_b, &dec) != SERVAL_OK) {
             std::fprintf(stderr, "[FATAL] create failed for %s\n", spec.name);
             std::exit(1);
         }
@@ -593,7 +598,7 @@ void run_one_cohort(
             const uint8_t* ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
             const size_t len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
             const serval_priority_t tier = spec.fixed_1204 ? static_cast<serval_priority_t>(SERVAL_HIGH) : ws.var_tiers[c];
-            if (serval_encoder_add_source(st.enc, base_seq + c, tier, ptr, len) != SERVAL_OK) {
+            if (serval_encoder_add_source(st.enc, ptr, len, tier, nullptr) != SERVAL_OK) {
                 std::exit(1);
             }
             ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +
@@ -601,8 +606,9 @@ void run_one_cohort(
         }
         for (uint32_t r = 0u; r < R; ++r) {
             serval_frame_t fr{};
+            const serval_request_t req_tmp = make_request(r);
             if (serval_encoder_emit_repair(
-                    st.enc, make_request(r), ws.rep_wires[r].data(), ws.rep_wires[r].size(), &fr) != SERVAL_OK) {
+                    st.enc, &req_tmp, ws.rep_wires[r].data(), ws.rep_wires[r].size(), &fr) != SERVAL_OK) {
                 std::exit(1);
             }
             ws.rep_lens[r] = fr.bytes;
@@ -663,10 +669,10 @@ void run_one_cohort(
             const uint8_t* ptr = spec.fixed_1204 ? ws.fixed_pkts[c].data() : ws.var_pkts[c].data();
             const size_t len = spec.fixed_1204 ? 1204u : ws.var_pkts[c].size();
             const serval_priority_t tier = spec.fixed_1204 ? static_cast<serval_priority_t>(SERVAL_HIGH) : ws.var_tiers[c];
-            serval_status_t dst = serval_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
+            serval_status_t dst = serval_decoder_add_source(st.dec, base_seq + c, ptr, len, tier);
             if (dst == SERVAL_DRAIN) {
                 drain_all();
-                dst = serval_decoder_add_source(st.dec, base_seq + c, tier, ptr, len);
+                dst = serval_decoder_add_source(st.dec, base_seq + c, ptr, len, tier);
             }
             if (dst != SERVAL_OK) {
                 std::fprintf(stderr, "[FATAL] SFU add_source failed (%d) on %s!\n", static_cast<int>(dst), spec.name);
@@ -684,11 +690,11 @@ void run_one_cohort(
         }
         for (uint32_t r = 0u; r < R; ++r) {
             serval_status_t rst = serval_decoder_add_repair(
-                st.dec, pre.rep_ends[r], pre.rep_wires[r].data(), pre.rep_lens[r]);
+                st.dec, pre.rep_wires[r].data(), pre.rep_lens[r]);
             if (rst == SERVAL_DRAIN) {
                 drain_all();
                 rst = serval_decoder_add_repair(
-                    st.dec, pre.rep_ends[r], pre.rep_wires[r].data(), pre.rep_lens[r]);
+                    st.dec, pre.rep_wires[r].data(), pre.rep_lens[r]);
             }
             if (rst != SERVAL_OK && rst != SERVAL_DEPENDENT) {
                 std::fprintf(stderr, "[FATAL] SFU add_repair failed (%d) on %s!\n", static_cast<int>(rst), spec.name);
@@ -709,7 +715,7 @@ void run_one_cohort(
             for (uint32_t c = 0u; c < K; ++c) {
                 if (ws.relay_ptrs[c] == nullptr ||
                     serval_encoder_add_source(
-                        st.egress_enc, base_seq + c, ws.relay_tiers[c], ws.relay_ptrs[c], ws.relay_lens[c]) != SERVAL_OK) {
+                        st.egress_enc, ws.relay_ptrs[c], ws.relay_lens[c], ws.relay_tiers[c], nullptr) != SERVAL_OK) {
                     std::exit(1);
                 }
                 ws.wire_bytes_acc += static_cast<uint64_t>(spec.fixed_1204 ? 1204u : kVideoPktLens[c]) +
@@ -717,10 +723,11 @@ void run_one_cohort(
             }
             for (uint32_t r = 0u; r < R; ++r) {
                 serval_frame_t fr{};
+                const serval_request_t req_tmp = make_request(r);
                 if (serval_encoder_emit_repair(
-                        st.egress_enc, make_request(r), ws.rep_wires[r].data(), ws.rep_wires[r].size(), &fr) != SERVAL_OK ||
+                        st.egress_enc, &req_tmp, ws.rep_wires[r].data(), ws.rep_wires[r].size(), &fr) != SERVAL_OK ||
                     fr.bytes == 0u || fr.bytes > ws.rep_wires[r].size()) {
-                    std::fprintf(stderr, "[FATAL] SFU egress emit_repair failed or exceeded 1408 B (%zu) on %s\n",
+                    std::fprintf(stderr, "[FATAL] SFU egress emit_repair failed or exceeded 1408 B (%u) on %s\n",
                                  fr.bytes, spec.name);
                     std::exit(1);
                 }
@@ -775,6 +782,7 @@ int main(int argc, char** argv) {
             {SERVAL_AVX512,      "Avx512"},
             {SERVAL_AVX2_GFNI,   "Avx2Gfni"},
             {SERVAL_AVX2,        "Avx2"},
+            {SERVAL_AVX128,      "Avx128"},
             {SERVAL_SSSE3,       "Ssse3"},
             {SERVAL_NEON,        "Neon"},
             {SERVAL_SCALAR,      "Scalar"},

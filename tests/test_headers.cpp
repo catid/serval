@@ -4,7 +4,7 @@
 // Verifies include/serval/serval.h + include/serval/serval.hpp C++20 RAII surface:
 //   - Zero exceptions, zero RTTI compatibility
 //   - Move construction, move assignment, external workspace borrowing vs internal RAII arena
-//   - General, Tiny, and Priority modes + batch APIs + flush + stats.
+//   - General, Tiny, and Priority modes + scatter-gather batch APIs + 0-byte empty-span pop (S-7).
 
 #include "serval/serval.hpp"
 #include "serval/serval.h"
@@ -32,20 +32,20 @@
 
 namespace {
 
-void test_cpp_raii_general_move_and_batch() {
-    serval::Options opts;
-    opts.window_packets = 128u;
-    opts.max_packet_bytes = 256u;
-    opts.fixed_size = 0u;
+void test_cpp_raii_general_move_zero_byte_and_batch() {
+    serval::StreamParams params{};
+    params.window_packets = 128u;
+    params.max_packet_bytes = 256u;
+    params.framing = SERVAL_VARLEN;
 
-    size_t enc_ws = 0u, dec_ws = 0u, max_rep = 0u;
-    CHECK(opts.encoder_workspace_bytes(enc_ws) == SERVAL_OK && enc_ws > 0u);
-    CHECK(opts.decoder_workspace_bytes(dec_ws) == SERVAL_OK && dec_ws > 0u);
-    CHECK(opts.repair_max_bytes(max_rep) == SERVAL_OK && max_rep == 268u);
+    serval::Plan plan{};
+    CHECK(serval::make_plan(params, plan) == SERVAL_OK);
+    CHECK(plan.encoder_workspace_bytes > 0u && plan.decoder_workspace_bytes > 0u);
+    CHECK(plan.max_repair_bytes == 268u);
 
-    serval::Encoder enc1(opts);
+    serval::Encoder enc1(params);
     CHECK(enc1.status() == SERVAL_OK && static_cast<bool>(enc1));
-    serval::Decoder dec1(opts);
+    serval::Decoder dec1(params);
     CHECK(dec1.status() == SERVAL_OK && static_cast<bool>(dec1));
 
     serval::Encoder enc = std::move(enc1);
@@ -55,40 +55,57 @@ void test_cpp_raii_general_move_and_batch() {
     CHECK(!dec1 && static_cast<bool>(dec));
 
     for (uint32_t i = 0u; i < 16u; ++i) {
-        std::vector<uint8_t> payload(17u + i * 7u);
+        const size_t len = (i == 3u) ? 0u : (17u + i * 7u);  // seq=3 is a 0-byte packet (S-7)!
+        std::vector<uint8_t> payload(len);
         for (size_t b = 0u; b < payload.size(); ++b) {
             payload[b] = static_cast<uint8_t>((i * 37u + b * 13u) & 0xFFu);
         }
-        CHECK(enc.add_source(i, payload) == SERVAL_OK);
+        uint64_t assigned = 0u;
+        CHECK(enc.add_source(payload, SERVAL_HIGH, &assigned) == SERVAL_OK && assigned == i);
         if (i != 3u && i != 9u && i != 14u) {
             CHECK(dec.add_source(i, payload) == SERVAL_OK);
         }
     }
 
-    std::vector<uint8_t> batch_wire(4u * max_rep);
+    std::vector<uint8_t> r0(plan.max_repair_bytes), r1(plan.max_repair_bytes), r2(plan.max_repair_bytes);
+    const serval::MutSpan dst_spans[3] = {
+        {r0.data(), r0.size()}, {r1.data(), r1.size()}, {r2.data(), r2.size()}
+    };
     serval::Frame frames[3]{};
     size_t done = 0u;
     serval::Request req{SERVAL_TAIL, 0u, 0u};
-    CHECK(enc.emit_repair_batch(batch_wire, max_rep, frames, done, req) == SERVAL_OK);
+    CHECK(enc.emit_repair_batch(dst_spans, frames, done, &req) == SERVAL_OK);
     CHECK(done == 3u);
 
+    const serval::Span rx_spans[3] = {
+        {r0.data(), frames[0].bytes}, {r1.data(), frames[1].bytes}, {r2.data(), frames[2].bytes}
+    };
     size_t dec_done = 0u;
-    CHECK(dec.add_repair_batch(batch_wire, max_rep, frames, dec_done) == SERVAL_OK);
+    CHECK(dec.add_repair_batch(rx_spans, dec_done) == SERVAL_OK);
     CHECK(dec_done == 3u);
 
-    uint32_t popped_mask = 0u;
+    // S-7: Verify peek() and pop_recovered({}, pkt) on 0-byte packet seq=3 with empty std::span!
+    const auto p0 = dec.peek();
+    CHECK(p0.has_value() && p0->seq == 3u && p0->bytes == 0u);
+    serval::Packet zpkt{};
+    CHECK(dec.pop_recovered({}, zpkt) == SERVAL_OK);
+    CHECK(zpkt.seq == 3u && zpkt.bytes == 0u);
+
+    uint32_t popped_mask = (1u << 3u);
     for (;;) {
         uint8_t out[256]{};
-        serval::Packet pkt{};
-        const serval::Status pst = dec.pop_recovered(out, pkt);
-        if (pst == SERVAL_EMPTY) break;
-        CHECK(pst == SERVAL_OK);
-        const size_t exp_len = 17u + static_cast<size_t>(pkt.seq) * 7u;
-        CHECK(pkt.bytes == exp_len);
-        for (size_t b = 0u; b < exp_len; ++b) {
-            CHECK(out[b] == static_cast<uint8_t>((pkt.seq * 37u + b * 13u) & 0xFFu));
+        serval::Status pst = SERVAL_OK;
+        const auto pkt = dec.pop(out, &pst);
+        if (!pkt) {
+            CHECK(pst == SERVAL_EMPTY);
+            break;
         }
-        popped_mask |= (1u << static_cast<uint32_t>(pkt.seq));
+        const size_t exp_len = 17u + static_cast<size_t>(pkt->seq) * 7u;
+        CHECK(pkt->bytes == exp_len);
+        for (size_t b = 0u; b < exp_len; ++b) {
+            CHECK(out[b] == static_cast<uint8_t>((pkt->seq * 37u + b * 13u) & 0xFFu));
+        }
+        popped_mask |= (1u << static_cast<uint32_t>(pkt->seq));
     }
     CHECK(popped_mask == ((1u << 3u) | (1u << 9u) | (1u << 14u)));
 
@@ -100,14 +117,13 @@ void test_cpp_raii_general_move_and_batch() {
 }
 
 void test_cpp_raii_priority_and_borrowed_workspace() {
-    serval::Options opts;
-    opts.window_packets = 64u;
-    opts.max_packet_bytes = 512u;
-    opts.enable_priority = 1u;
+    serval::StreamParams params{};
+    params.window_packets = 64u;
+    params.max_packet_bytes = 512u;
+    params.mode = SERVAL_MODE_PRIORITY;
 
-    size_t ews = 0u, dws = 0u;
-    CHECK(opts.encoder_workspace_bytes(ews) == SERVAL_OK);
-    CHECK(opts.decoder_workspace_bytes(dws) == SERVAL_OK);
+    serval::Plan plan{};
+    CHECK(serval::make_plan(params, plan) == SERVAL_OK);
 
     auto alloc_a64 = [](size_t n) -> void* {
         const size_t sz = ((n == 0u ? 64u : n) + 63u) & ~size_t{63u};
@@ -127,29 +143,27 @@ void test_cpp_raii_priority_and_borrowed_workspace() {
         std::free(ptr);
 #endif
     };
-    void* ebuf = alloc_a64(ews);
-    void* dbuf = alloc_a64(dws);
+    void* ebuf = alloc_a64(plan.encoder_workspace_bytes);
+    void* dbuf = alloc_a64(plan.decoder_workspace_bytes);
     CHECK(ebuf != nullptr && dbuf != nullptr);
 
     {
-        serval::Encoder enc(opts, std::span<std::byte>(static_cast<std::byte*>(ebuf), ews));
+        serval::Encoder enc(params, std::span<std::byte>(static_cast<std::byte*>(ebuf), plan.encoder_workspace_bytes));
         CHECK(enc.status() == SERVAL_OK && static_cast<bool>(enc));
-        serval::Decoder dec(opts, std::span<std::byte>(static_cast<std::byte*>(dbuf), dws));
+        serval::Decoder dec(params, std::span<std::byte>(static_cast<std::byte*>(dbuf), plan.decoder_workspace_bytes));
         CHECK(dec.status() == SERVAL_OK && static_cast<bool>(dec));
 
         uint8_t hi[120]{}, lo[200]{};
         std::memset(hi, 0xA5, sizeof(hi));
         std::memset(lo, 0x5A, sizeof(lo));
-        CHECK(enc.add_source(0u, hi, SERVAL_HIGH) == SERVAL_OK);
-        CHECK(enc.add_source(1u, lo, SERVAL_LOW) == SERVAL_OK);
+        CHECK(enc.add_source(hi, SERVAL_HIGH) == SERVAL_OK);
+        CHECK(enc.add_source(lo, SERVAL_LOW) == SERVAL_OK);
 
-        size_t max_rep = 0u;
-        CHECK(opts.repair_max_bytes(max_rep) == SERVAL_OK);
-        std::vector<uint8_t> wire(max_rep);
-        serval::Frame frame{};
+        std::vector<uint8_t> wire(plan.max_repair_bytes);
         serval::Request req{SERVAL_HIGH_ONLY, 0u, 0u};
-        CHECK(enc.emit_repair(wire, frame, req) == SERVAL_OK);
-        CHECK(dec.add_repair(frame.end, serval::In(wire.data(), frame.bytes)) == SERVAL_OK);
+        const auto frame = enc.try_emit_repair(wire, &req);
+        CHECK(frame.has_value());
+        CHECK(dec.add_repair({wire.data(), frame->bytes}) == SERVAL_OK);
 
         uint8_t out[512]{};
         serval::Packet pkt{};
@@ -165,12 +179,14 @@ void test_cpp_raii_priority_and_borrowed_workspace() {
 }  // namespace
 
 int main() {
-    CHECK(serval::version() != nullptr && serval::version()[0] != '\0');
+    CHECK(serval::version() != nullptr && serval::version()[0] != 0);
     CHECK(serval::isa_supported(SERVAL_SCALAR));
     CHECK(serval::isa_supported(serval::active_isa()));
     CHECK(std::strcmp(serval::status_string(SERVAL_OK), "SERVAL_OK") == 0);
-    test_cpp_raii_general_move_and_batch();
+
+    test_cpp_raii_general_move_zero_byte_and_batch();
     test_cpp_raii_priority_and_borrowed_workspace();
-    std::printf("[PASS] test_headers (C++20 RAII unified surface)\n");
+
+    std::printf("ALL HEADER & C++20 RAII TESTS PASSED!\n");
     return 0;
 }

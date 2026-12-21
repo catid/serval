@@ -126,9 +126,11 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 // Existentially project any active variable strictly older than ring horizon (`seq < high_end - ring_cap`)
 // out of BOTH the GF(2^32) body RREF and the GF(2) flag RREF, returning projected count.
 [[nodiscard]] serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
-                                                          uint64_t newest_seq,
                                                           const uint8_t* wire_data,
                                                           size_t wire_bytes) noexcept;
+
+[[nodiscard]] serval_status_t t32_decoder_peek_recovered(const T32Decoder* dec,
+                                                         serval_packet_t* out_pkt) noexcept;
 
 [[nodiscard]] serval_status_t t32_decoder_flush(T32Decoder* dec) noexcept;
 

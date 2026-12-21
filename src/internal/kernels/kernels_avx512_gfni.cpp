@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// 512-bit AVX-512F+BW+VL+DQ + GFNI + VPCLMULQDQ Compute Kernels for cheetah-rateless.
+// 512-bit AVX-512F+BW+VL+DQ + GFNI Compute Kernels for Serval (zero PCLMUL/VPCLMULQDQ).
 // Targets Zen 5 / 32-ZMM architectures (`zmm0..zmm31`) with:
 //   - _mm512_gf2p8mul_epi8 (`vgf2p8mulb`) & _mm512_gf2p8affine_epi64_epi8 (`vgf2p8affineqb`)
 //   - _mm512_ternarylogic_epi64 (0x96 `vpternlogq`, GCC V8DI) for single-cycle 3-input XOR

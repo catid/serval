@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Mode 2 (Causal Sliding-Window Streaming) real-UDP codec adapters:
-//   - serval  (cheetah-rateless StreamEncoder / StreamDecoder, GF16 & GF32,
+//   - serval  (unified serval::Encoder / serval::Decoder streaming codec,
 //              compact M2-Var StreamCompactFrame / legacy32 / transport-anchored M2-R)
 //   - siamese (catid/siamese sliding-window GF(2^8), W <= 15,872 continuous,
 //              native 1..3 B SerializeHeader_PacketNum varint, 2^22 seq horizon)
@@ -168,19 +168,22 @@ inline uint64_t get_le64(const uint8_t* src) noexcept {
 
 inline constexpr uint64_t kUnifiedMaxSimSeq = (uint64_t{1u} << 62u) - 1u;
 
-inline serval::Options make_unified_serval_opts(const Mode2Config& cfg) noexcept {
-    serval::Options opts{};
-    opts.epoch = cfg.key_seed;
-    opts.window_packets = cfg.window_packets;
-    opts.max_packet_bytes = cfg.packet_bytes;
-    opts.fixed_size = 1u;
-    opts.enable_priority = 0u;
-    return opts;
+inline serval::StreamParams make_unified_serval_params(const Mode2Config& cfg) noexcept {
+    serval::StreamParams params{};
+    params.epoch = cfg.key_seed;
+    params.window_packets = cfg.window_packets;
+    params.max_packet_bytes = cfg.packet_bytes;
+    params.mode = SERVAL_MODE_AUTO;
+    params.framing = SERVAL_FIXED_SIZE;
+    return params;
 }
 
-// Stateless / transport-anchored UDP datagram header helpers for real-UDP simulation harness:
-//   Source datagram: [0x00 | seq_hdr] + payload
-//   Repair datagram: [0x01 | end_hdr] + serval_repair_wire
+// Stateless / transport-anchored UDP datagram header helpers for real-UDP simulation harness (S-8 fixed):
+//   - Legacy32 uses 9-byte [0x00|LE64(seq)] / [0x01|LE64(end)] headers.
+//   - Short / Compact / Relative use disjoint length tags (rbit | nbytes) with nbytes in {1, 2, 3, 4, 8}
+//     so 2B/3B Short headers (tags 0x01/0x02) NEVER collide with Legacy32 tags!
+//   - RelativeF2 tightens its 15-bit anti-aliasing bound by `window_packets` so `end = win_start + W`
+//     never wraps past `min_win_start + 32,768`.
 inline size_t sim_serval_src_hdr_bytes(Mode2Framing f, uint64_t seq) noexcept {
     switch (f) {
         case Mode2Framing::Short:
@@ -202,6 +205,11 @@ inline size_t sim_serval_src_hdr_bytes(Mode2Framing f, uint64_t seq) noexcept {
 
 inline size_t sim_serval_encode_seq_hdr(Mode2Framing f, bool is_repair, uint64_t seq_or_end, uint8_t out[16]) noexcept {
     const uint8_t rbit = is_repair ? 0x80u : 0x00u;
+    if (f == Mode2Framing::Legacy32) {
+        out[0] = is_repair ? 0x01u : 0x00u;
+        put_le64(out + 1u, seq_or_end);
+        return 9u;
+    }
     if (f == Mode2Framing::RelativeF2) {
         const uint16_t v = static_cast<uint16_t>(seq_or_end & 0x7FFFu) | (is_repair ? 0x8000u : 0x0000u);
         out[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
@@ -234,12 +242,13 @@ inline size_t sim_serval_encode_seq_hdr(Mode2Framing f, bool is_repair, uint64_t
         put_le32(out + 1u, static_cast<uint32_t>(seq_or_end));
         return 5u;
     }
-    out[0] = is_repair ? 0x01u : 0x00u;
+    out[0] = static_cast<uint8_t>(rbit | 0x08u);
     put_le64(out + 1u, seq_or_end);
     return 9u;
 }
 
 inline bool sim_serval_decode_seq_hdr(Mode2Framing f,
+                                      uint32_t window_packets,
                                       const uint8_t* dgram,
                                       size_t len,
                                       const RelativeAnchor* anchor,
@@ -248,8 +257,10 @@ inline bool sim_serval_decode_seq_hdr(Mode2Framing f,
                                       size_t& hdr_len_out) noexcept {
     if (dgram == nullptr || len < 2u) return false;
     if (f == Mode2Framing::RelativeF2) {
+        const uint64_t max_span =
+            (kMode2RelativeF2MaxSpan > window_packets) ? (kMode2RelativeF2MaxSpan - window_packets) : 0u;
         if (anchor == nullptr || anchor->max_win_start < anchor->min_win_start ||
-            (anchor->max_win_start - anchor->min_win_start) >= kMode2RelativeF2MaxSpan) {
+            (anchor->max_win_start - anchor->min_win_start) >= max_span) {
             return false;
         }
         const uint16_t raw = (static_cast<uint16_t>(dgram[0]) << 8u) | static_cast<uint16_t>(dgram[1]);
@@ -257,16 +268,16 @@ inline bool sim_serval_decode_seq_hdr(Mode2Framing f,
         const uint64_t low15 = static_cast<uint64_t>(raw & 0x7FFFu);
         uint64_t cand = (anchor->min_win_start & ~uint64_t{0x7FFFu}) | low15;
         if (cand < anchor->min_win_start) cand += (1ULL << 15u);
+        if (cand > anchor->max_win_start + window_packets || cand > kUnifiedMaxSimSeq) {
+            return false;
+        }
         val_out = cand;
         hdr_len_out = 2u;
         return true;
     }
     const uint8_t tag = dgram[0];
-    if (tag == 0x00u || tag == 0x01u || tag == 0x02u) {
-        if (f == Mode2Framing::Relative && tag == 0x00u && len >= 5u) {
-            // 5B legacy relative check handled below only if encoded with 0x04
-        }
-        if (len < 9u) return false;
+    if (f == Mode2Framing::Legacy32) {
+        if ((tag != 0x00u && tag != 0x01u) || len < 9u) return false;
         is_repair_out = (tag == 0x01u);
         val_out = get_le64(dgram + 1u);
         hdr_len_out = 9u;
@@ -274,10 +285,19 @@ inline bool sim_serval_decode_seq_hdr(Mode2Framing f,
     }
     is_repair_out = (tag & 0x80u) != 0u;
     const uint8_t nbytes = static_cast<uint8_t>(tag & 0x7Fu);
-    if (nbytes < 1u || nbytes > 4u || len < static_cast<size_t>(1u + nbytes)) return false;
+    if (!(nbytes == 1u || nbytes == 2u || nbytes == 3u || nbytes == 4u || nbytes == 8u) ||
+        len < static_cast<size_t>(1u + nbytes)) {
+        return false;
+    }
+    if (f != Mode2Framing::Short && nbytes < 4u) {
+        return false;
+    }
     uint64_t v = 0u;
     for (uint8_t i = 0u; i < nbytes; ++i) {
         v |= static_cast<uint64_t>(dgram[1u + i]) << (i * 8u);
+    }
+    if (v > kUnifiedMaxSimSeq) {
+        return false;
     }
     val_out = v;
     hdr_len_out = static_cast<size_t>(1u + nbytes);
@@ -287,24 +307,23 @@ inline bool sim_serval_decode_seq_hdr(Mode2Framing f,
 class ServalMode2Encoder final : public IMode2Encoder {
 public:
     explicit ServalMode2Encoder(const Mode2Config& cfg)
-        : cfg_(cfg), opts_(make_unified_serval_opts(cfg)) {}
+        : cfg_(cfg), params_(make_unified_serval_params(cfg)) {}
 
     CodecStatus init(std::string* err) {
-        size_t ws_need = 0u;
-        size_t max_rep = 0u;
-        if (opts_.encoder_workspace_bytes(ws_need) != SERVAL_OK ||
-            opts_.repair_max_bytes(max_rep) != SERVAL_OK ||
-            ws_need == 0u || max_rep == 0u) {
-            set_err(err, "Unified Serval Encoder workspace/repair sizing failed");
+        serval::Plan plan{};
+        if (serval::make_plan(params_, plan) != SERVAL_OK ||
+            plan.encoder_workspace_bytes == 0u || plan.max_repair_bytes == 0u) {
+            set_err(err, "Unified Serval Encoder plan sizing failed");
             return CodecStatus::InvalidArgument;
         }
-        ws_bytes_ = ws_need;
-        enc_ = serval::Encoder(opts_);
+        ws_bytes_ = plan.encoder_workspace_bytes;
+        enc_ = serval::Encoder(params_);
         if (!enc_) {
             set_err(err, "serval::Encoder initialization failed");
             return CodecStatus::InternalError;
         }
-        repair_buf_.resize(max_rep);
+        repair_buf_.resize(plan.max_repair_bytes);
+        next_expected_seq_ = 0u;
         return CodecStatus::Ok;
     }
 
@@ -319,8 +338,8 @@ public:
                             std::string* err) override {
         const auto t0 = CpuClock::now();
         out = {};
-        if (payload == nullptr || payload_bytes != cfg_.packet_bytes) {
-            set_err(err, "ServalMode2Encoder::emit_source payload size mismatch");
+        if (payload == nullptr || payload_bytes != cfg_.packet_bytes || seq != next_expected_seq_) {
+            set_err(err, "ServalMode2Encoder::emit_source payload size or monotonic seq mismatch");
             return CodecStatus::InvalidArgument;
         }
         uint8_t hdr_buf[16]{};
@@ -329,11 +348,13 @@ public:
             set_err(err, "Serval source datagram exceeds IPv4 UDP 65,507 B limit");
             return CodecStatus::UnsupportedS;
         }
-        const serval::Status st = enc_.add_source(seq, {payload, payload_bytes});
-        if (st != SERVAL_OK) {
+        uint64_t assigned_seq = 0u;
+        const serval::Status st = enc_.add_source({payload, payload_bytes}, SERVAL_HIGH, &assigned_seq);
+        if (st != SERVAL_OK || assigned_seq != seq) {
             set_err(err, std::string("Encoder::add_source failed: ") + serval::status_string(st));
             return CodecStatus::InvalidArgument;
         }
+        ++next_expected_seq_;
         out.is_repair = false;
         out.source_seq = seq;
         out.header_bytes = static_cast<uint32_t>(hdr_len);
@@ -391,25 +412,26 @@ public:
 
 private:
     Mode2Config cfg_{};
-    serval::Options opts_{};
+    serval::StreamParams params_{};
     serval::Encoder enc_{};
     uint64_t ws_bytes_ = 0u;
+    uint64_t next_expected_seq_ = 0u;
     std::vector<uint8_t> repair_buf_;
 };
 
 class ServalMode2Decoder final : public IMode2Decoder {
 public:
     explicit ServalMode2Decoder(const Mode2Config& cfg)
-        : cfg_(cfg), opts_(make_unified_serval_opts(cfg)) {}
+        : cfg_(cfg), params_(make_unified_serval_params(cfg)) {}
 
     CodecStatus init(std::string* err) {
-        size_t ws_need = 0u;
-        if (opts_.decoder_workspace_bytes(ws_need) != SERVAL_OK || ws_need == 0u) {
-            set_err(err, "Unified Serval Decoder workspace sizing failed");
+        serval::Plan plan{};
+        if (serval::make_plan(params_, plan) != SERVAL_OK || plan.decoder_workspace_bytes == 0u) {
+            set_err(err, "Unified Serval Decoder plan sizing failed");
             return CodecStatus::InvalidArgument;
         }
-        ws_bytes_ = ws_need;
-        dec_ = serval::Decoder(opts_);
+        ws_bytes_ = plan.decoder_workspace_bytes;
+        dec_ = serval::Decoder(params_);
         if (!dec_) {
             set_err(err, "serval::Decoder initialization failed");
             return CodecStatus::InternalError;
@@ -433,7 +455,9 @@ public:
 
         if (cfg_.framing == Mode2Framing::Relative || cfg_.framing == Mode2Framing::RelativeF2) {
             const bool is_f2 = (cfg_.framing == Mode2Framing::RelativeF2);
-            const uint64_t max_span = is_f2 ? kMode2RelativeF2MaxSpan : kMode2RelativeMaxSpan;
+            const uint64_t raw_cap = is_f2 ? kMode2RelativeF2MaxSpan : kMode2RelativeMaxSpan;
+            const uint64_t max_span =
+                (raw_cap > cfg_.window_packets) ? (raw_cap - cfg_.window_packets) : 0u;
             if (relative_anchor == nullptr) {
                 set_err(err, "Relative framing requires explicit RelativeAnchor");
                 out.status = CodecStatus::MissingRelativeAnchor;
@@ -454,7 +478,7 @@ public:
         bool is_repair = false;
         uint64_t seq_or_end = 0u;
         size_t hdr_len = 0u;
-        if (!sim_serval_decode_seq_hdr(cfg_.framing, datagram, datagram_bytes, relative_anchor,
+        if (!sim_serval_decode_seq_hdr(cfg_.framing, cfg_.window_packets, datagram, datagram_bytes, relative_anchor,
                                        is_repair, seq_or_end, hdr_len)) {
             set_err(err, "Malformed Serval simulation datagram header");
             out.status = CodecStatus::InvalidArgument;
@@ -508,6 +532,11 @@ public:
             return out.status;
         }
 
+        if (seq_or_end == 0u) {
+            set_err(err, "Repair datagram end == 0");
+            out.status = CodecStatus::InvalidArgument;
+            return out.status;
+        }
         const size_t codec_hdr_b = (cfg_.packet_bytes <= 64u && cfg_.window_packets <= 128u) ? 3u : 8u;
         out.is_repair = true;
         out.repair_win_end_excl = seq_or_end;
@@ -515,10 +544,10 @@ public:
         out.header_bytes = static_cast<uint32_t>(hdr_len + std::min(codec_hdr_b, body_len));
         out.payload_wire_bytes = static_cast<uint32_t>((body_len > codec_hdr_b) ? (body_len - codec_hdr_b) : 0u);
 
-        serval::Status st = dec_.add_repair(seq_or_end, {body, body_len});
+        serval::Status st = dec_.add_repair({body, body_len});
         if (st == SERVAL_DRAIN) {
             drain_all();
-            st = dec_.add_repair(seq_or_end, {body, body_len});
+            st = dec_.add_repair({body, body_len});
         }
         drain_all();
         if (st == SERVAL_DUPLICATE) {
@@ -559,7 +588,7 @@ public:
 
 private:
     Mode2Config cfg_{};
-    serval::Options opts_{};
+    serval::StreamParams params_{};
     serval::Decoder dec_{};
     uint64_t ws_bytes_ = 0u;
     uint64_t src_rx_ = 0u;
@@ -2501,7 +2530,7 @@ bool peek_mode2_source_datagram(const Mode2Config& cfg,
             bool is_rep = false;
             uint64_t seq = 0u;
             size_t hdr_len = 0u;
-            if (!sim_serval_decode_seq_hdr(cfg.framing, datagram, datagram_bytes, relative_anchor,
+            if (!sim_serval_decode_seq_hdr(cfg.framing, cfg.window_packets, datagram, datagram_bytes, relative_anchor,
                                            is_rep, seq, hdr_len)) {
                 return false;
             }
@@ -2591,12 +2620,13 @@ CodecStatus validate_mode2_config(const Mode2Config& cfg, std::string* err) {
                 set_err(err, "Unified Serval supports packet_bytes in [1, 65,536]");
                 return CodecStatus::UnsupportedS;
             }
-            serval::Options sopts = make_unified_serval_opts(cfg);
-            size_t max_rep = 0u;
-            if (sopts.repair_max_bytes(max_rep) != SERVAL_OK || max_rep == 0u) {
+            serval::StreamParams sparams = make_unified_serval_params(cfg);
+            serval::Plan splan{};
+            if (serval::make_plan(sparams, splan) != SERVAL_OK || splan.max_repair_bytes == 0u) {
                 set_err(err, "Unified Serval repair sizing failed");
                 return CodecStatus::UnsupportedS;
             }
+            const size_t max_rep = splan.max_repair_bytes;
             const size_t max_hdr = (cfg.framing == Mode2Framing::RelativeF2) ? 2u : 9u;
             if (cfg.packet_bytes > kMaxUdpPayloadBytes - max_hdr ||
                 max_rep > kMaxUdpPayloadBytes - max_hdr) {

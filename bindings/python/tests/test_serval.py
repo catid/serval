@@ -1,47 +1,53 @@
-"""Unit tests for unified Serval (SERVAL_1.0, 22 exports) Python bindings."""
+"""Unit tests for unified Serval (SERVAL_1.0, 21 exports) Python bindings."""
 
 from __future__ import annotations
 
+import itertools
 import tracemalloc
 import weakref
 
 import pytest
 
 import serval
+from serval.stream import _PinnedBuffer
 
 
 def test_introspection() -> None:
     assert serval.version() == "1.0.0"
+    assert serval.isa_supported(serval.ISA.AUTO)
     assert serval.isa_supported(serval.ISA.SCALAR)
     assert serval.isa_supported(serval.active_isa())
     assert serval.status_string(serval.Status.OK) == "SERVAL_OK"
+    assert serval.status_string(serval.Status.DRAIN) == "SERVAL_DRAIN"
 
 
 def test_general_varlen_batch_and_peek() -> None:
-    opts = serval.Options(window_packets=64, max_packet_bytes=256, fixed_size=False)
-    max_rep = opts.repair_max_bytes()
-    assert max_rep == 268
+    params = serval.StreamParams(
+        window_packets=64,
+        max_packet_bytes=256,
+        framing=serval.Framing.VARLEN,
+    )
+    pl = params.plan()
+    assert pl.max_repair_bytes == 268
+    assert pl.resolved_mode == serval.Mode.GENERAL
 
-    with serval.Encoder(opts) as enc, serval.Decoder(opts) as dec:
+    with serval.Encoder(params) as enc, serval.Decoder(params) as dec:
         expected: dict[int, bytes] = {}
         for s in range(12):
             plen = 0 if s == 4 else (13 + s * 11)
             payload = bytearray((s * 37 + i * 7) & 0xFF for i in range(plen))
             expected[s] = bytes(payload)
-            enc.add_source(s, expected[s])
+            assert enc.add_source(expected[s]) == s
             if s not in (4, 8, 11):
                 assert dec.add_source(s, memoryview(expected[s])) == serval.Outcome.ACCEPTED
 
-        batch_buf = bytearray(3 * max_rep)
-        frames = serval.make_frame_array(3)
-        done = enc.emit_repair_batch_into(
-            batch_buf, max_rep, frames, serval.Request(scope=serval.Scope.TAIL)
-        )
-        assert done == 3
+        dsts = [bytearray(pl.max_repair_bytes) for _ in range(3)]
+        frames = enc.emit_repair_batch_into(dsts, serval.Request(scope=serval.Scope.TAIL))
+        assert len(frames) == 3
 
-        ddone, oc = dec.add_repair_batch(bytes(batch_buf), max_rep, frames)
-        assert ddone == 3
-        assert oc == serval.Outcome.ACCEPTED
+        repairs = [bytes(dsts[i][: frames[i].bytes]) for i in range(3)]
+        outcomes = dec.add_repair_batch(repairs)
+        assert outcomes == [serval.Outcome.ACCEPTED] * 3
 
         p4_peek = dec.peek_recovered()
         assert p4_peek is not None and p4_peek.seq == 4 and p4_peek.bytes == 0
@@ -63,43 +69,48 @@ def test_general_varlen_batch_and_peek() -> None:
 
         st = dec.stats()
         assert st.recovered == 3
-        assert dec.flush() in (serval.Outcome.EMPTY, serval.Outcome.ACCEPTED)
+        dec.flush()
 
 
 def test_tiny_automatic_67b_framing() -> None:
-    opts = serval.Options(window_packets=64, max_packet_bytes=64)
-    assert opts.repair_max_bytes() == 67
+    params = serval.StreamParams(window_packets=64, max_packet_bytes=64)
+    pl = params.plan()
+    assert pl.max_repair_bytes == 67
+    assert pl.resolved_mode == serval.Mode.TINY
 
-    with serval.Encoder(opts) as enc, serval.Decoder(opts) as dec:
+    with serval.Encoder(params) as enc, serval.Decoder(params) as dec:
         msg = b"python\x00tiny\x0067-byte-framing"
-        enc.add_source(0, msg)
+        assert enc.add_source(msg) == 0
         wire = bytearray(67)
         fr = enc.emit_repair_into(wire)
         assert fr.bytes == 67 and fr.end == 1
-        assert dec.add_repair(fr.end, bytes(wire)) == serval.Outcome.ACCEPTED
+        assert dec.add_repair(bytes(wire)) == serval.Outcome.ACCEPTED
         out = bytearray(64)
         pkt = dec.pop_recovered_into(out)
         assert pkt is not None and pkt.seq == 0 and bytes(out[: pkt.bytes]) == msg
 
 
 def test_priority_uep_high_only_peek_tier_and_tail_promotion() -> None:
-    opts = serval.Options(window_packets=64, max_packet_bytes=256, enable_priority=True)
-    max_rep = opts.repair_max_bytes()
+    params = serval.StreamParams(
+        window_packets=64,
+        max_packet_bytes=256,
+        mode=serval.Mode.PRIORITY,
+    )
+    max_rep = params.max_repair_bytes()
 
-    with serval.Encoder(opts) as enc, serval.Decoder(opts) as dec:
+    with serval.Encoder(params) as enc, serval.Decoder(params) as dec:
         hi = b"\xAA" * 80
         med = b"\xCC" * 100
         lo = b"\x55" * 160
-        enc.add_source(0, hi, serval.Priority.HIGH)
-        enc.add_source(1, med, serval.Priority.MED)
-        enc.add_source(2, lo, serval.Priority.LOW)
+        assert enc.add_source(hi, serval.Priority.HIGH) == 0
+        assert enc.add_source(med, serval.Priority.MED) == 1
+        assert enc.add_source(lo, serval.Priority.LOW) == 2
         assert dec.add_source(0, hi, serval.Priority.HIGH) == serval.Outcome.ACCEPTED
 
         wire = bytearray(max_rep)
         fr_hm = enc.emit_repair_into(wire, serval.Request(scope=serval.Scope.HIGH_MED))
-        assert dec.add_repair(fr_hm.end, memoryview(bytes(wire))[: fr_hm.bytes]) == serval.Outcome.ACCEPTED
+        assert dec.add_repair(memoryview(bytes(wire))[: fr_hm.bytes]) == serval.Outcome.ACCEPTED
 
-        # P1-04: Non-destructive peek MUST report MED (not hardcoded HIGH!)
         pk_med = dec.peek_recovered()
         assert pk_med is not None and pk_med.seq == 1 and pk_med.priority == serval.Priority.MED
         out = bytearray(256)
@@ -108,7 +119,7 @@ def test_priority_uep_high_only_peek_tier_and_tail_promotion() -> None:
         assert bytes(out[: p_med.bytes]) == med
 
         fr_tail = enc.emit_repair_into(wire, serval.Request(scope=serval.Scope.TAIL))
-        assert dec.add_repair(fr_tail.end, memoryview(bytes(wire))[: fr_tail.bytes]) == serval.Outcome.ACCEPTED
+        assert dec.add_repair(memoryview(bytes(wire))[: fr_tail.bytes]) == serval.Outcome.ACCEPTED
         pk_lo = dec.peek_recovered()
         assert pk_lo is not None and pk_lo.seq == 2 and pk_lo.priority == serval.Priority.LOW
         p_lo = dec.pop_recovered_into(out)
@@ -116,18 +127,71 @@ def test_priority_uep_high_only_peek_tier_and_tail_promotion() -> None:
         assert bytes(out[: p_lo.bytes]) == lo
 
 
+def test_s10_code_seed_byte_length_and_buffer_fallback() -> None:
+    # S-10: 32-byte uint16 memoryview (len==16 elements, 32 bytes) MUST succeed!
+    mv32_u16 = memoryview(b"\x21" * 32).cast("H")
+    assert len(mv32_u16) == 16 and mv32_u16.nbytes == 32
+    p_u16 = serval.StreamParams(window_packets=64, max_packet_bytes=128, code_seed=mv32_u16)
+    assert p_u16.code_seed == b"\x21" * 32
+    assert p_u16.max_repair_bytes() == 140
+
+    # S-10: 64-byte uint16 memoryview (len==32 elements, 64 bytes) MUST fail!
+    mv64_u16 = memoryview(b"\x21" * 64).cast("H")
+    assert len(mv64_u16) == 32 and mv64_u16.nbytes == 64
+    with pytest.raises(ValueError, match="32 bytes"):
+        serval.StreamParams(code_seed=mv64_u16)
+
+    # S-10: One-shot generator works repeatedly across plan / Encoder / Decoder
+    p_gen = serval.StreamParams(
+        window_packets=64,
+        max_packet_bytes=128,
+        code_seed=(i for i in range(32)),
+    )
+    assert p_gen.plan().max_repair_bytes == 140
+    with serval.Encoder(p_gen) as enc, serval.Decoder(p_gen) as dec:
+        enc.add_source(b"seed-check")
+        wire = bytearray(140)
+        fr = enc.emit_repair_into(wire)
+        assert dec.add_repair(wire[: fr.bytes]) == serval.Outcome.ACCEPTED
+        out = bytearray(128)
+        pkt = dec.pop_recovered_into(out)
+        assert pkt is not None and bytes(out[: pkt.bytes]) == b"seed-check"
+
+    # Reject int (bytes(32) trap!), str, and infinite iterator
+    with pytest.raises(TypeError):
+        serval.StreamParams(code_seed=32)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        serval.StreamParams(code_seed="a" * 32)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        serval.StreamParams(code_seed=itertools.count())
+
+    # S-10: Exercise portable memoryview fallback path explicitly (writable + read-only + 0-byte)
+    rw = bytearray(b"hello-fallback")
+    with _PinnedBuffer(rw, writable=True, force_fallback=True) as pin_rw:
+        assert pin_rw.nbytes == len(rw) and pin_rw.ptr != 0
+    with _PinnedBuffer(b"readonly-fallback", writable=False, force_fallback=True) as pin_ro:
+        assert pin_ro.nbytes == 17 and pin_ro.ptr != 0
+    with _PinnedBuffer(bytearray(0), writable=True, force_fallback=True) as pin_z:
+        assert pin_z.nbytes == 0 and pin_z.ptr == 0
+    with pytest.raises(ValueError, match="writable"):
+        _PinnedBuffer(b"immutable", writable=True, force_fallback=True)
+
+
 def test_zero_payload_copy_on_immutable_bytes_and_readonly_memoryview() -> None:
-    """P0-12: Verify bytes and read-only memoryview slices allocate 0 payload-sized copies."""
-    opts = serval.Options(window_packets=64, max_packet_bytes=16384, fixed_size=True)
-    max_rep = opts.repair_max_bytes()
+    params = serval.StreamParams(
+        window_packets=64,
+        max_packet_bytes=16384,
+        framing=serval.Framing.FIXED_SIZE,
+    )
+    max_rep = params.max_repair_bytes()
     payload_raw = b"\x00\x5A\xA5\xFF" * (16384 // 4 + 8)
     payload_bytes = payload_raw[16 : 16 + 16384]
     payload_ro_mv = memoryview(payload_raw)[16 : 16 + 16384]
     assert payload_ro_mv.readonly
 
-    with serval.Encoder(opts) as enc, serval.Decoder(opts) as dec:
+    with serval.Encoder(params) as enc, serval.Decoder(params) as dec:
         wire = bytearray(max_rep)
-        enc.add_source(0, payload_bytes)
+        enc.add_source(payload_bytes)
         fr0 = enc.emit_repair_into(wire)
         wire_bytes = bytes(wire[: fr0.bytes])
         wire_ro_mv = memoryview(wire_bytes)
@@ -139,112 +203,110 @@ def test_zero_payload_copy_on_immutable_bytes_and_readonly_memoryview() -> None:
             peak_before = tracemalloc.get_traced_memory()[1]
             for s in range(1, 33):
                 src = payload_bytes if (s & 1) == 0 else payload_ro_mv
-                enc.add_source(s, src)
+                enc.add_source(src)
                 dec.add_source(s, src)
-                dec.add_repair(fr0.end, wire_ro_mv)
+                dec.add_repair(wire_ro_mv)
             peak_after = tracemalloc.get_traced_memory()[1]
             _ = snap0
         finally:
             tracemalloc.stop()
-        # 32 x 16 KiB x 3 calls = 1.5 MiB of inputs; peak delta must stay << 4 KiB (0 payload copies!)
         assert (peak_after - peak_before) < 4096
 
 
-def test_batch_bounds_partial_done_close_release_and_int_validation() -> None:
-    """P1-01, P1-05, P1-07, P1-08 regression checks."""
-    # P1-08: Reject bool, float, negative, and out-of-range integers
+def test_batch_partial_done_close_release_and_int_validation() -> None:
     with pytest.raises((TypeError, ValueError)):
-        serval.Options(window_packets=True)._to_c()  # type: ignore[arg-type]
+        serval.StreamParams(window_packets=True)._to_c()  # type: ignore[arg-type]
     with pytest.raises((TypeError, ValueError)):
-        serval.Options(window_packets=-1)._to_c()
+        serval.StreamParams(window_packets=-1)._to_c()
     with pytest.raises((TypeError, ValueError)):
-        serval.Options(window_packets=1 << 32)._to_c()
+        serval.StreamParams(window_packets=1 << 32)._to_c()
     with pytest.raises((TypeError, ValueError)):
-        serval.Options(epoch=1 << 64)._to_c()
+        serval.StreamParams(epoch=1 << 64)._to_c()
     with pytest.raises((TypeError, ValueError)):
         serval.Request(span=-5)._to_c()
     with pytest.raises((TypeError, ValueError)):
         serval.Request(max_source_bytes=1 << 32)._to_c()
 
-    opts = serval.Options(window_packets=64, max_packet_bytes=128)
-    max_rep = opts.repair_max_bytes()
+    params = serval.StreamParams(window_packets=64, max_packet_bytes=128)
+    max_rep = params.max_repair_bytes()
 
-    # P1-07: Deterministic workspace release on close() / context exit
-    enc = serval.Encoder(opts)
-    dec = serval.Decoder(opts)
+    enc = serval.Encoder(params)
+    dec = serval.Decoder(params)
     assert enc._ws_raw is not None and dec._ws_raw is not None
     ws_ref = weakref.ref(enc._ws_raw)
     enc.close()
-    enc.close()  # idempotent
+    enc.close()
     dec.close()
     assert enc._ws_raw is None and dec._ws_raw is None
     assert ws_ref() is None
 
-    with serval.Encoder(opts) as enc2, serval.Decoder(opts) as dec2:
+    with serval.Encoder(params) as enc2, serval.Decoder(params) as dec2:
         with pytest.raises(ValueError):
-            enc2.add_source(1 << 64, b"abc")
+            dec2.add_source(1 << 64, b"abc")
         with pytest.raises(TypeError):
-            enc2.add_source(True, b"abc")  # type: ignore[arg-type]
+            dec2.add_source(True, b"abc")  # type: ignore[arg-type]
 
-        enc2.add_source(0, b"pkt-0")
-        enc2.add_source(1, b"pkt-1")
+        enc2.add_source(b"pkt-0")
+        enc2.add_source(b"pkt-1")
 
-        # P1-05: emit_repair_batch_into preserves partial done when buffer fits only 1 of 2 frames
-        frames2 = serval.make_frame_array(2)
-        short_dst = bytearray(max_rep + 4)  # fits 1 frame at stride=max_rep, fails on 2nd
+        # Partial done==1 when 2nd destination span is undersized
         with pytest.raises(serval.ServalError) as exc_emit:
-            enc2.emit_repair_batch_into(short_dst, max_rep, frames2, serval.Request(scope=serval.Scope.TAIL))
+            enc2.emit_repair_batch_into(
+                [bytearray(max_rep), bytearray(4)],
+                serval.Request(scope=serval.Scope.TAIL),
+            )
         assert exc_emit.value.code == serval.Status.SIZE
         assert exc_emit.value.done == 1
 
-        # Emit 2 valid frames, then corrupt 2nd frame end=0 so add_repair_batch fails after done==1!
-        full_dst = bytearray(2 * max_rep)
-        assert enc2.emit_repair_batch_into(full_dst, max_rep, frames2, serval.Request(scope=serval.Scope.TAIL)) == 2
+        # Partial done==1 when 2nd repair wire buffer is corrupt/truncated
+        good_dsts = [bytearray(max_rep), bytearray(max_rep)]
+        frs = enc2.emit_repair_batch_into(good_dsts, serval.Request(scope=serval.Scope.TAIL))
+        assert len(frs) == 2
+        with pytest.raises(serval.ServalError) as exc_add_sz:
+            dec2.add_repair_batch([good_dsts[0][: frs[0].bytes], b"bad"])
+        assert exc_add_sz.value.code == serval.Status.SIZE
+        assert exc_add_sz.value.done == 1
 
-        # P1-01: count > len(frames) rejected before entering C
-        with pytest.raises(ValueError, match="exceeds len"):
-            dec2.add_repair_batch(full_dst, max_rep, frames2, count=3)
-        with pytest.raises(ValueError):
-            dec2.add_repair_batch(full_dst, -1, frames2)
-
-        frames2[1].end = 0  # invalid end on index 1 after index 0 succeeds!
-        with pytest.raises(serval.ServalError) as exc_add:
-            dec2.add_repair_batch(full_dst, max_rep, frames2)
-        assert exc_add.value.code == serval.Status.INVALID
-        assert exc_add.value.done == 1
+        bad_wire = bytearray(good_dsts[1][: frs[1].bytes])
+        bad_wire[0] |= 0xC0
+        with pytest.raises(serval.ServalError) as exc_add_inc:
+            dec2.add_repair_batch([good_dsts[1][: frs[1].bytes], bad_wire])
+        assert exc_add_inc.value.code == serval.Status.INCONSISTENT
+        assert exc_add_inc.value.done == 1
 
 
 def test_strict_enum_type_checking_and_concurrent_handle_safety() -> None:
     import threading
 
-    # P2-R2-02: Fractional floats and booleans must raise TypeError on all enum-like parameters!
     with pytest.raises(TypeError):
         serval.isa_supported(True)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         serval.isa_supported(1.5)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        serval.Options(isa=True)._to_c()  # type: ignore[arg-type]
+        serval.DecoderLimits(isa=True)._to_c()  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        serval.Options(isa=0.75)._to_c()  # type: ignore[arg-type]
+        serval.StreamParams(mode=0.75)._to_c()  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         serval.Request(scope=1.25)._to_c()  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         serval.Request(scope=False)._to_c()  # type: ignore[arg-type]
 
-    opts = serval.Options(window_packets=64, max_packet_bytes=256, enable_priority=True)
-    max_rep = opts.repair_max_bytes()
-    enc = serval.Encoder(opts)
-    dec = serval.Decoder(opts)
+    params = serval.StreamParams(
+        window_packets=64,
+        max_packet_bytes=256,
+        mode=serval.Mode.PRIORITY,
+    )
+    max_rep = params.max_repair_bytes()
+    enc = serval.Encoder(params)
+    dec = serval.Decoder(params)
 
     with pytest.raises(TypeError):
-        enc.add_source(0, b"hi", priority=1.5)  # type: ignore[arg-type]
+        enc.add_source(b"hi", priority=1.5)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         dec.add_source(0, b"hi", priority=1.5)  # type: ignore[arg-type]
 
-    # P1-R2-05 & P2-R3-01: Concurrent threads sharing Encoder & Decoder + concurrent close()
-    # with verified pre-close success count (> 0), zero masked pre-close errors, and bounded joins!
     for s in range(16):
-        enc.add_source(s, bytes([s]) * 64, priority=serval.Priority.HIGH)
+        enc.add_source(bytes([s]) * 64, priority=serval.Priority.HIGH)
 
     start_barrier = threading.Barrier(8, timeout=10.0)
     close_barrier = threading.Barrier(8, timeout=10.0)
@@ -257,10 +319,9 @@ def test_strict_enum_type_checking_and_concurrent_handle_safety() -> None:
             wbuf = bytearray(max_rep)
             pbuf = bytearray(256)
             start_barrier.wait()
-            # Phase 1: strictly open handles -> ZERO ServalError suppression allowed!
             for _ in range(15):
                 fr = enc.emit_repair_into(wbuf)
-                dec.add_repair(fr.end, memoryview(wbuf)[:fr.bytes])
+                dec.add_repair(memoryview(wbuf)[: fr.bytes])
                 dec.peek_recovered()
                 while dec.pop_recovered_into(pbuf) is not None:
                     pass
@@ -268,7 +329,6 @@ def test_strict_enum_type_checking_and_concurrent_handle_safety() -> None:
                 ok_counts[tid] += 1
 
             close_barrier.wait()
-            # Phase 2: concurrent close() race -> only closed-handle Status.INVALID permitted after closing.set()!
             for it in range(15):
                 if tid == 0 and it == 3:
                     closing.set()
@@ -276,13 +336,16 @@ def test_strict_enum_type_checking_and_concurrent_handle_safety() -> None:
                     dec.close()
                 try:
                     fr = enc.emit_repair_into(wbuf)
-                    dec.add_repair(fr.end, memoryview(wbuf)[:fr.bytes])
+                    dec.add_repair(memoryview(wbuf)[: fr.bytes])
                     dec.peek_recovered()
                     dec.pop_recovered_into(pbuf)
                     dec.stats()
                     ok_counts[tid] += 1
                 except serval.ServalError as exc:
-                    if not (closing.is_set() and exc.status == serval.Status.INVALID):
+                    if not (
+                        closing.is_set()
+                        and exc.status in (serval.Status.INVALID, serval.Status.DRAIN)
+                    ):
                         raise
         except BaseException as exc:  # noqa: BLE001
             errs.append(exc)

@@ -252,6 +252,8 @@ fn main() {
                 "-mno-rdrnd",
                 "-mno-rdseed",
                 "-mno-cx16",
+                "-mno-pclmul",
+                "-mno-vpclmulqdq",
             ],
         );
         let clang18_unroll: Vec<String> = if is_clang && is_non_apple_clang_lt19(compiler.path()) {
@@ -267,7 +269,7 @@ fn main() {
             v
         };
 
-        if all_supported(&root, is_msvc, &["-mssse3", "-mpclmul"]) {
+        if all_supported(&root, is_msvc, &["-mssse3"]) {
             let mut extra = mk_extra(&[
                 "-march=x86-64",
                 "-mno-sse4.1",
@@ -295,12 +297,12 @@ fn main() {
                 tier: "SSSE3",
                 core_defs: &["SERVAL_HAS_SSSE3_KERNELS"],
                 tu_defs: &["SERVAL_TU_SSSE3"],
-                req_flags: &["-mssse3", "-mpclmul"],
+                req_flags: &["-mssse3"],
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx", "-mssse3", "-mpclmul"]) {
+        if all_supported(&root, is_msvc, &["-mavx", "-mssse3"]) {
             let mut extra = mk_extra(&[
                 "-march=x86-64",
                 "-mprefer-vector-width=128",
@@ -335,12 +337,12 @@ fn main() {
                 tier: "AVX128",
                 core_defs: &["SERVAL_HAS_AVX128_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX128"],
-                req_flags: &["-mavx", "-mssse3", "-mpclmul"],
+                req_flags: &["-mavx", "-mssse3"],
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx2", "-mssse3", "-mpclmul"]) {
+        if all_supported(&root, is_msvc, &["-mavx2", "-mssse3"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mno-gfni",
@@ -360,12 +362,12 @@ fn main() {
                 tier: "AVX2",
                 core_defs: &["SERVAL_HAS_AVX2_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX2"],
-                req_flags: &["-mavx2", "-mssse3", "-mpclmul"],
+                req_flags: &["-mavx2", "-mssse3"],
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx2", "-mgfni", "-mvpclmulqdq"]) {
+        if all_supported(&root, is_msvc, &["-mavx2", "-mgfni"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mno-avx512f",
@@ -383,7 +385,7 @@ fn main() {
                 tier: "AVX2_GFNI",
                 core_defs: &["SERVAL_HAS_AVX2_GFNI_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX2_GFNI", "SERVAL_ENABLE_GFNI"],
-                req_flags: &["-mavx2", "-mgfni", "-mvpclmulqdq"],
+                req_flags: &["-mavx2", "-mgfni"],
                 extra_flags: extra,
             });
         }
@@ -410,7 +412,7 @@ fn main() {
         if all_supported(
             &root,
             is_msvc,
-            &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni", "-mvpclmulqdq"],
+            &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni"],
         ) {
             let extra = mk_extra(&[
                 "-march=x86-64",
@@ -423,7 +425,7 @@ fn main() {
                 tier: "AVX512_GFNI",
                 core_defs: &["SERVAL_HAS_AVX512_GFNI_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX512_GFNI", "SERVAL_ENABLE_GFNI"],
-                req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni", "-mvpclmulqdq"],
+                req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni"],
                 extra_flags: extra,
             });
         }

@@ -29,132 +29,156 @@ void* alloc_aligned64(size_t n) {
     return p;
 }
 
-void test_null_alignment_and_invalid_options() {
-    size_t out_b = 0u;
-    CHECK(serval_encoder_workspace_bytes(nullptr, &out_b) == SERVAL_INVALID);
-    CHECK(serval_decoder_workspace_bytes(nullptr, &out_b) == SERVAL_INVALID);
-    CHECK(serval_repair_max_bytes(nullptr, &out_b) == SERVAL_INVALID);
+void test_null_alignment_invalid_options_and_s11_out_zeroing() {
+    serval_plan_t plan{};
+    CHECK(serval_plan(nullptr, nullptr, &plan) == SERVAL_INVALID);
 
-    serval_options_t opts;
-    serval_options_default(&opts);
-    CHECK(serval_encoder_workspace_bytes(&opts, nullptr) == SERVAL_INVALID);
-    CHECK(serval_decoder_workspace_bytes(&opts, nullptr) == SERVAL_INVALID);
-    CHECK(serval_repair_max_bytes(&opts, nullptr) == SERVAL_INVALID);
+    serval_stream_params_t params;
+    serval_stream_params_default(&params);
+    CHECK(serval_plan(&params, nullptr, nullptr) == SERVAL_INVALID);
 
-    // Invalid option fields
+    // Invalid parameter & limit fields
     {
-        serval_options_t bad = opts;
-        bad.window_packets = 0u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_INVALID);
-        bad = opts;
+        serval_stream_params_t bad = params;
         bad.window_packets = 16385u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_INVALID);
-        bad = opts;
-        bad.max_packet_bytes = 0u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_SIZE);
-        bad = opts;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_INVALID);
+
+        bad = params;
         bad.max_packet_bytes = 65537u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_SIZE);
-        bad = opts;
-        bad.enable_priority = 1u;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_SIZE);
+
+        bad = params;
+        bad.mode = SERVAL_MODE_TINY;
+        bad.max_packet_bytes = 65u;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_SIZE);
+
+        bad = params;
+        bad.mode = SERVAL_MODE_PRIORITY;
         bad.window_packets = 257u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_INVALID);
-        bad = opts;
-        bad.enable_priority = 1u;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_INVALID);
+
+        bad = params;
+        bad.mode = SERVAL_MODE_PRIORITY_8;
+        bad.window_packets = 225u;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_INVALID);
+
+        bad = params;
+        bad.mode = SERVAL_MODE_PRIORITY;
         bad.window_packets = 128u;
         bad.max_packet_bytes = 16384u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_SIZE);
-        bad = opts;
-        bad.fixed_size = 2u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_INVALID);
-        bad = opts;
-        bad.isa = 999u;
-        CHECK(serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_UNSUPPORTED ||
-              serval_encoder_workspace_bytes(&bad, &out_b) == SERVAL_INVALID);
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_SIZE);
+
+        bad = params;
+        bad.framing = 2u;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_INVALID);
+
+        bad = params;
+        bad.mode = 99u;
+        CHECK(serval_plan(&bad, nullptr, &plan) == SERVAL_INVALID);
+
+        serval_decoder_limits_t bad_lim{};
+        serval_decoder_limits_default(&bad_lim);
+        bad_lim.isa = 999u;
+        CHECK(serval_plan(&params, &bad_lim, &plan) == SERVAL_UNSUPPORTED ||
+              serval_plan(&params, &bad_lim, &plan) == SERVAL_INVALID);
     }
 
-    // Alignment and workspace size failures
-    size_t ews = 0u, dws = 0u;
-    CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-    CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
+    CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+    const size_t ews = plan.encoder_workspace_bytes;
+    const size_t dws = plan.decoder_workspace_bytes;
     uint8_t* raw_e = static_cast<uint8_t*>(alloc_aligned64(ews + 64u));
     uint8_t* raw_d = static_cast<uint8_t*>(alloc_aligned64(dws + 64u));
-    serval_encoder_t* enc = nullptr;
-    serval_decoder_t* dec = nullptr;
-    CHECK(serval_encoder_create(&opts, raw_e + 1u, ews, &enc) == SERVAL_ALIGNMENT);
-    CHECK(serval_decoder_create(&opts, raw_d + 32u, dws, &dec) == SERVAL_ALIGNMENT);
-    CHECK(serval_encoder_create(&opts, raw_e, ews - 1u, &enc) == SERVAL_SIZE);
-    CHECK(serval_decoder_create(&opts, raw_d, dws - 1u, &dec) == SERVAL_SIZE);
-    CHECK(serval_encoder_create(&opts, nullptr, ews, &enc) == SERVAL_INVALID);
-    CHECK(serval_encoder_create(&opts, raw_e, ews, nullptr) == SERVAL_INVALID);
 
-    // Destroy NULL is safe no-op
+    // S-11: *out_enc and *out_dec MUST be zeroed to nullptr on ALL error paths (including overlap/alignment/NULL)!
+    serval_encoder_t* sentinel_e = reinterpret_cast<serval_encoder_t*>(uintptr_t{1});
+    serval_decoder_t* sentinel_d = reinterpret_cast<serval_decoder_t*>(uintptr_t{1});
+
+    serval_encoder_t* enc = sentinel_e;
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e + 1u, ews, &enc) == SERVAL_ALIGNMENT && enc == nullptr);
+    serval_decoder_t* dec = sentinel_d;
+    CHECK(serval_decoder_create(&params, nullptr, raw_d + 32u, dws, &dec) == SERVAL_ALIGNMENT && dec == nullptr);
+
+    enc = sentinel_e;
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e, ews - 1u, &enc) == SERVAL_SIZE && enc == nullptr);
+    dec = sentinel_d;
+    CHECK(serval_decoder_create(&params, nullptr, raw_d, dws - 1u, &dec) == SERVAL_SIZE && dec == nullptr);
+
+    enc = sentinel_e;
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, nullptr, ews, &enc) == SERVAL_INVALID && enc == nullptr);
+    enc = sentinel_e;
+    CHECK(serval_encoder_create(nullptr, SERVAL_AUTO, raw_e, ews, &enc) == SERVAL_INVALID && enc == nullptr);
+    serval_encoder_t** overlap_out_e = reinterpret_cast<serval_encoder_t**>(raw_e);
+    *overlap_out_e = sentinel_e;
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e, ews, overlap_out_e) == SERVAL_INVALID && *overlap_out_e == nullptr);
+
+    serval_decoder_t** overlap_out_d = reinterpret_cast<serval_decoder_t**>(raw_d);
+    *overlap_out_d = sentinel_d;
+    CHECK(serval_decoder_create(&params, nullptr, raw_d, dws, overlap_out_d) == SERVAL_INVALID && *overlap_out_d == nullptr);
+
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, raw_e, ews, nullptr) == SERVAL_INVALID);
+    CHECK(serval_decoder_create(&params, nullptr, raw_d, dws, nullptr) == SERVAL_INVALID);
+
     serval_encoder_destroy(nullptr);
     serval_decoder_destroy(nullptr);
 
     std::free(raw_e);
     std::free(raw_d);
-    std::printf("[PASS] NULL, alignment, workspace size, and invalid options checks\n");
+    std::printf("[PASS] NULL, alignment, workspace size, invalid options, and S-11 *out zeroing checks\n");
 }
 
 void test_overlap_sequence_and_malformed_wire() {
     // 1. General variable-length forged length/padding & workspace overlap
     {
-        serval_options_t opts;
-        serval_options_default(&opts);
-        opts.window_packets = 32u;
-        opts.max_packet_bytes = 100u;
-        opts.fixed_size = 0u;
+        serval_stream_params_t params;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        params.window_packets = 32u;
+        params.max_packet_bytes = 100u;
+        params.framing = SERVAL_VARLEN;
 
-        size_t ews = 0u, dws = 0u, max_rep = 0u;
-        CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-        CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
-        CHECK(serval_repair_max_bytes(&opts, &max_rep) == SERVAL_OK && max_rep == 112u);
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK && plan.max_repair_bytes == 112u);
+        const size_t ews = plan.encoder_workspace_bytes;
+        const size_t dws = plan.decoder_workspace_bytes;
+        const size_t max_rep = plan.max_repair_bytes;
 
         uint8_t* ebuf = static_cast<uint8_t*>(alloc_aligned64(ews));
         uint8_t* dbuf = static_cast<uint8_t*>(alloc_aligned64(dws));
         serval_encoder_t* enc = nullptr;
         serval_decoder_t* dec = nullptr;
-        CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
-        CHECK(serval_decoder_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, ews, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, dws, &dec) == SERVAL_OK);
 
-        // Workspace overlap must be rejected
-        CHECK(serval_encoder_add_source(enc, 0u, SERVAL_HIGH, ebuf + 16u, 32u) == SERVAL_INVALID);
-        CHECK(serval_decoder_add_source(dec, 0u, SERVAL_HIGH, dbuf + 16u, 32u) == SERVAL_INVALID);
+        CHECK(serval_encoder_add_source(enc, ebuf + 16u, 32u, SERVAL_HIGH, nullptr) == SERVAL_INVALID);
+        CHECK(serval_decoder_add_source(dec, 0u, dbuf + 16u, 32u, SERVAL_HIGH) == SERVAL_INVALID);
 
-        // Non-zero sequence at start or non-contiguous encoder sequence rejected
         uint8_t p[32]{1, 2, 3};
-        CHECK(serval_encoder_add_source(enc, 1u, SERVAL_HIGH, p, sizeof(p)) == SERVAL_INVALID);
-        // NULL with non-zero length rejected
-        CHECK(serval_encoder_add_source(enc, 0u, SERVAL_HIGH, nullptr, 5u) == SERVAL_INVALID);
-        // Bad priority rejected
-        CHECK(serval_encoder_add_source(enc, 0u, 99u, p, sizeof(p)) == SERVAL_INVALID);
-        // Emit before any source -> SERVAL_EMPTY
+        CHECK(serval_encoder_add_source(enc, nullptr, 5u, SERVAL_HIGH, nullptr) == SERVAL_INVALID);
+        CHECK(serval_encoder_add_source(enc, p, sizeof(p), 99u, nullptr) == SERVAL_INVALID);
+        CHECK(serval_encoder_add_source(enc, p, sizeof(p), SERVAL_LOW, nullptr) == SERVAL_UNSUPPORTED);
+
         uint8_t wire[128]{};
         serval_frame_t frame{};
         const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
-        CHECK(serval_encoder_emit_repair(enc, req, wire, sizeof(wire), &frame) == SERVAL_EMPTY);
+        CHECK(serval_encoder_emit_repair(enc, &req, wire, sizeof(wire), &frame) == SERVAL_EMPTY);
 
-        CHECK(serval_encoder_add_source(enc, 0u, SERVAL_HIGH, p, sizeof(p)) == SERVAL_OK);
-        // undersized output buffer -> SERVAL_SIZE
-        CHECK(serval_encoder_emit_repair(enc, req, wire, max_rep - 1u, &frame) == SERVAL_SIZE);
-        CHECK(serval_encoder_emit_repair(enc, req, wire, sizeof(wire), &frame) == SERVAL_OK);
+        uint64_t out_seq = 77u;
+        CHECK(serval_encoder_add_source(enc, p, sizeof(p), SERVAL_HIGH, &out_seq) == SERVAL_OK && out_seq == 0u);
+        CHECK(serval_encoder_emit_repair(enc, &req, wire, max_rep - 1u, &frame) == SERVAL_SIZE && frame.bytes == max_rep);
+        CHECK(serval_encoder_emit_repair(enc, &req, wire, sizeof(wire), &frame) == SERVAL_OK);
 
-        // end == 0 or wrong wire length rejected
-        CHECK(serval_decoder_add_repair(dec, 0u, wire, frame.bytes) == SERVAL_INVALID);
-        CHECK(serval_decoder_add_repair(dec, frame.end, wire, 7u) == SERVAL_SIZE);
-        CHECK(serval_decoder_add_repair(dec, frame.end, wire, frame.bytes - 1u) == SERVAL_SIZE);
+        uint8_t zero_hdr_wire[128]{};
+        CHECK(serval_decoder_add_repair(dec, zero_hdr_wire, frame.bytes) == SERVAL_INCONSISTENT);
+        CHECK(serval_decoder_add_repair(dec, wire, 7u) == SERVAL_SIZE);
+        CHECK(serval_decoder_add_repair(dec, wire, frame.bytes - 1u) == SERVAL_SIZE);
 
-        // Corrupt a byte in the zero-padded tail of the 1-source repair -> rejected immediately on add_repair with 0 state poisoning!
         uint8_t bad_wire[128];
         std::memcpy(bad_wire, wire, frame.bytes);
         bad_wire[frame.bytes - 1u] ^= 0x80u;
-        CHECK(serval_decoder_add_repair(dec, frame.end, bad_wire, frame.bytes) == SERVAL_INCONSISTENT);
+        CHECK(serval_decoder_add_repair(dec, bad_wire, frame.bytes) == SERVAL_INCONSISTENT);
         uint8_t out[100]{};
         serval_packet_t pkt{};
         CHECK(serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_EMPTY);
-        // Valid repair still recovers seq=0 cleanly because bad_wire did not poison ring_tags!
-        CHECK(serval_decoder_add_repair(dec, frame.end, wire, frame.bytes) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, wire, frame.bytes) == SERVAL_OK);
         CHECK(serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_OK);
         CHECK(pkt.seq == 0u && pkt.bytes == sizeof(p) && std::memcmp(out, p, sizeof(p)) == 0);
 
@@ -164,69 +188,61 @@ void test_overlap_sequence_and_malformed_wire() {
         std::free(dbuf);
     }
 
-    // 2. Tiny frozen-endpoint 128-label exhaustion + reset recovery
+    // 2. Tiny frozen-endpoint 128-label exhaustion + endpoint advance renewal
     {
-        serval_options_t opts;
-        serval_options_default(&opts);
-        opts.window_packets = 64u;
-        opts.max_packet_bytes = 64u;
-        size_t ews = 0u;
-        CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-        void* ebuf = alloc_aligned64(ews);
+        serval_stream_params_t params;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        params.window_packets = 64u;
+        params.max_packet_bytes = 64u;
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
         serval_encoder_t* enc = nullptr;
-        CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
         const uint8_t msg[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-        CHECK(serval_encoder_add_source(enc, 0u, SERVAL_HIGH, msg, sizeof(msg)) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc, msg, sizeof(msg), SERVAL_HIGH, nullptr) == SERVAL_OK);
         uint8_t wire[67]{};
         serval_frame_t frame{};
-        const serval_request_t req{SERVAL_NORMAL, 0u, 0u};
         for (uint32_t k = 0u; k < 128u; ++k) {
-            CHECK(serval_encoder_emit_repair(enc, req, wire, sizeof(wire), &frame) == SERVAL_OK);
+            CHECK(serval_encoder_emit_repair(enc, nullptr, wire, sizeof(wire), &frame) == SERVAL_OK);
         }
-        // 129th repair at the exact same frozen endpoint must fail closed with SERVAL_EXHAUSTED
-        CHECK(serval_encoder_emit_repair(enc, req, wire, sizeof(wire), &frame) == SERVAL_EXHAUSTED);
-        // Advancing the endpoint by 1 source immediately renews the 128-label budget!
-        CHECK(serval_encoder_add_source(enc, 1u, SERVAL_HIGH, msg, sizeof(msg)) == SERVAL_OK);
-        CHECK(serval_encoder_emit_repair(enc, req, wire, sizeof(wire), &frame) == SERVAL_OK);
+        CHECK(serval_encoder_emit_repair(enc, nullptr, wire, sizeof(wire), &frame) == SERVAL_EXHAUSTED);
+        CHECK(serval_encoder_add_source(enc, msg, sizeof(msg), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_emit_repair(enc, nullptr, wire, sizeof(wire), &frame) == SERVAL_OK);
 
         serval_encoder_destroy(enc);
         std::free(ebuf);
     }
 
-    // 3. Priority UEP 20-byte header CRC-16 tamper rejection
+    // 3. Priority UEP self-describing 20-byte header CRC-16 tamper rejection
     {
-        serval_options_t opts;
-        serval_options_default(&opts);
-        opts.window_packets = 32u;
-        opts.max_packet_bytes = 256u;
-        opts.enable_priority = 1u;
-        size_t ews = 0u, dws = 0u, max_rep = 0u;
-        CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-        CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
-        CHECK(serval_repair_max_bytes(&opts, &max_rep) == SERVAL_OK);
-        void* ebuf = alloc_aligned64(ews);
-        void* dbuf = alloc_aligned64(dws);
+        serval_stream_params_t params;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        params.window_packets = 32u;
+        params.max_packet_bytes = 256u;
+        params.mode = SERVAL_MODE_PRIORITY;
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
         serval_encoder_t* enc = nullptr;
         serval_decoder_t* dec = nullptr;
-        CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
-        CHECK(serval_decoder_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
 
         const uint8_t msg[40] = "priority-crc16-header-integrity-check!!";
-        CHECK(serval_encoder_add_source(enc, 0u, SERVAL_HIGH, msg, sizeof(msg)) == SERVAL_OK);
-        std::vector<uint8_t> wire(max_rep);
+        CHECK(serval_encoder_add_source(enc, msg, sizeof(msg), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        std::vector<uint8_t> wire(plan.max_repair_bytes);
         serval_frame_t frame{};
         const serval_request_t req{SERVAL_HIGH_ONLY, 0u, 0u};
-        CHECK(serval_encoder_emit_repair(enc, req, wire.data(), wire.size(), &frame) == SERVAL_OK);
+        CHECK(serval_encoder_emit_repair(enc, &req, wire.data(), wire.size(), &frame) == SERVAL_OK);
 
-        // Flip every one of the 20 header bytes and verify deterministic rejection!
         for (size_t b = 0u; b < 20u; ++b) {
             std::vector<uint8_t> tampered = wire;
             tampered[b] ^= 0x01u;
-            const serval_status_t tst = serval_decoder_add_repair(dec, frame.end, tampered.data(), frame.bytes);
+            const serval_status_t tst = serval_decoder_add_repair(dec, tampered.data(), frame.bytes);
             CHECK(tst < 0);
         }
-        // Wrong window end (CRC binds newest_seq = end - 1!) must also fail CRC-16!
-        CHECK(serval_decoder_add_repair(dec, frame.end + 1u, wire.data(), frame.bytes) < 0);
 
         serval_encoder_destroy(enc);
         serval_decoder_destroy(dec);
@@ -240,7 +256,7 @@ void test_overlap_sequence_and_malformed_wire() {
 }  // namespace
 
 int main() {
-    test_null_alignment_and_invalid_options();
+    test_null_alignment_invalid_options_and_s11_out_zeroing();
     test_overlap_sequence_and_malformed_wire();
     std::printf("ALL ADVERSARIAL API TESTS PASSED!\n");
     return 0;

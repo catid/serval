@@ -83,6 +83,16 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
                                                        size_t out_cap,
                                                        size_t* out_bytes) noexcept;
 
+[[nodiscard]] serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
+                                                           uint64_t seq,
+                                                           const uint8_t* raw_data,
+                                                           size_t raw_bytes,
+                                                           bool write_len_header,
+                                                           bool& out_fast_empty) noexcept;
+
+[[nodiscard]] serval_status_t m2_decoder_peek_packet(const M2Decoder* dec,
+                                                     serval_packet_t* out_pkt) noexcept;
+
 [[nodiscard]] serval_status_t m2_decoder_pop_packet(M2Decoder* dec,
                                                     uint8_t* out_data,
                                                     size_t out_cap,
@@ -99,5 +109,18 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
 // Explicitly replay all lazy-horizon-staged repairs (`valid == 2u`) in ascending
 // `(newest_seq, repair_ord)` order (e.g., at end-of-stream / talkspurt flush).
 [[nodiscard]] serval_status_t m2_decoder_flush_horizon(M2Decoder* dec) noexcept;
+
+// S-20: Closed-form O(e^2) Schechter pure-Cauchy frozen/tail burst solver.
+// Returns true iff the batch [0..count) matched an exact e x e Cauchy burst (e >= 8) and
+// completed deterministically with `out_status` (SERVAL_OK or SERVAL_INCONSISTENT); returns
+// false with zero state mutation when the caller should fall back to sequential add_repair.
+[[nodiscard]] bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
+                                               const serval_span_t* repairs,
+                                               size_t count,
+                                               bool has_any_seen,
+                                               uint64_t high_end_seen,
+                                               uint64_t& out_resolved_end,
+                                               serval_status_t& out_status,
+                                               bool& out_fast_empty) noexcept;
 
 }  // namespace serval::v2::stream

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// C99 22-Symbol ABI boundary & batch fuzzer for Unified Serval Codec.
+// C99 21-Symbol ABI boundary & scatter-gather batch fuzzer for Unified Serval Codec.
 
 #include "serval/serval.hpp"
 
@@ -11,44 +11,53 @@
 #include <vector>
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
-    if (size < sizeof(serval_options_t)) return 0;
+    if (size < sizeof(serval_stream_params_t) + 8u) return 0;
 
-    serval::Options opts;
-    std::memcpy(&opts, data, sizeof(serval_options_t));
-    opts.window_packets = (opts.window_packets % 260u);
-    opts.max_packet_bytes = (opts.max_packet_bytes % 1028u);
-    opts.max_active_erasures = (opts.max_active_erasures % 260u);
-    opts.reorder_packets = (opts.reorder_packets & 1u) ? SERVAL_AUTO : (opts.reorder_packets % 66u);
-    opts.pending_repairs = (opts.pending_repairs & 1u) ? SERVAL_AUTO : (opts.pending_repairs % 66u);
-    opts.isa = (opts.isa & 1u) ? SERVAL_AUTO : (opts.isa % 9u);
-    opts.enable_priority &= 3u;
-    opts.fixed_size &= 3u;
+    serval::StreamParams params{};
+    std::memcpy(&params, data, sizeof(serval_stream_params_t));
+    params.window_packets = params.window_packets % 260u;
+    params.max_packet_bytes = params.max_packet_bytes % 1028u;
+    params.mode = params.mode % 7u;
+    params.framing = params.framing & 3u;
 
-    size_t max_rep = 0u;
-    if (opts.repair_max_bytes(max_rep) != SERVAL_OK) {
+    const uint8_t* meta = data + sizeof(serval_stream_params_t);
+    serval::DecoderLimits lim{};
+    lim.max_active_erasures = static_cast<uint32_t>(meta[0]) + (static_cast<uint32_t>(meta[1] & 1u) << 8u);
+    lim.reorder_packets = (meta[2] == 255u) ? SERVAL_NONE : (meta[2] % 66u);
+    lim.pending_repairs = (meta[3] == 255u) ? SERVAL_NONE : (meta[3] % 66u);
+    lim.isa = meta[4] % 10u;
+
+    serval::Plan plan{};
+    if (serval::make_plan(params, plan, &lim) != SERVAL_OK) {
         return 0;
     }
 
-    serval::Encoder enc(opts);
-    serval::Decoder dec(opts);
-    if (!enc || !dec) return 0;
+    serval::Encoder enc(params, lim.isa);
+    serval::Decoder dec;
+    if (!enc || dec.init(params, &lim) != SERVAL_OK) return 0;
 
-    const size_t rem = size - sizeof(serval_options_t);
-    const uint8_t* body = data + sizeof(serval_options_t);
-    const size_t plen = opts.fixed_size ? opts.max_packet_bytes : std::min<size_t>(rem, opts.max_packet_bytes);
+    const size_t rem = size - (sizeof(serval_stream_params_t) + 8u);
+    const uint8_t* body = data + sizeof(serval_stream_params_t) + 8u;
+    const size_t plen = (plan.framing == SERVAL_FIXED_SIZE)
+                            ? plan.max_packet_bytes
+                            : std::min<size_t>(rem, plan.max_packet_bytes);
     std::vector<uint8_t> pkt(plen, 0x42u);
     if (rem > 0u && plen > 0u) {
         std::memcpy(pkt.data(), body, std::min(rem, plen));
     }
-    (void)enc.add_source(0u, pkt, SERVAL_HIGH);
+    (void)enc.add_source(pkt, SERVAL_HIGH);
 
-    std::vector<uint8_t> batch(2u * max_rep);
+    std::vector<uint8_t> r0(plan.max_repair_bytes), r1(plan.max_repair_bytes);
+    const serval::MutSpan dsts[2] = {{r0.data(), r0.size()}, {r1.data(), r1.size()}};
     serval::Frame frames[2]{};
     size_t done = 0u;
-    if (enc.emit_repair_batch(batch, max_rep, frames, done) == SERVAL_OK && done > 0u) {
+    if (enc.emit_repair_batch(dsts, frames, done) == SERVAL_OK && done > 0u) {
+        serval::Span reps[2] = {{r0.data(), frames[0].bytes}, {r1.data(), frames[1].bytes}};
         size_t ddone = 0u;
-        (void)dec.add_repair_batch(batch, max_rep, std::span<const serval::Frame>(frames, done), ddone);
-        std::vector<uint8_t> out(opts.max_packet_bytes);
+        (void)dec.add_repair_batch(std::span<const serval::Span>(reps, done), ddone);
+        serval::Packet ppeek{};
+        (void)dec.peek_recovered(ppeek);
+        std::vector<uint8_t> out(plan.max_packet_bytes);
         serval::Packet rpkt{};
         (void)dec.pop_recovered(out, rpkt);
     }

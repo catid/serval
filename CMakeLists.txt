@@ -340,10 +340,10 @@ if(SERVAL_ARCH_X86_64)
         )
 
         set(SERVAL_SSSE3_FLAGS
-            -march=x86-64 -mssse3 -mpclmul
+            -march=x86-64 -mssse3 -mno-pclmul
             -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2
             -mno-avx512f -mno-avx512vl -mno-avx512bw -mno-avx512dq -mno-avx512cd
-            -mno-avx512vbmi -mno-avx512vbmi2 -mno-gfni -mno-vpclmulqdq
+            -mno-avx512vbmi -mno-avx512vbmi2 -mno-gfni -mno-pclmul -mno-vpclmulqdq
             -mno-popcnt -mno-fma -mno-f16c
             ${_sv_x86_simd_neg}
         )
@@ -355,10 +355,10 @@ if(SERVAL_ARCH_X86_64)
         endif()
 
         set(SERVAL_AVX128_FLAGS
-            -march=x86-64 -mavx -mssse3 -mpclmul -mprefer-vector-width=128
+            -march=x86-64 -mavx -mssse3 -mno-pclmul -mprefer-vector-width=128
             -mno-avx2
             -mno-avx512f -mno-avx512vl -mno-avx512bw -mno-avx512dq -mno-avx512cd
-            -mno-avx512vbmi -mno-avx512vbmi2 -mno-gfni -mno-vpclmulqdq
+            -mno-avx512vbmi -mno-avx512vbmi2 -mno-gfni -mno-pclmul -mno-vpclmulqdq
             -mno-fma -mno-f16c
             ${_sv_x86_simd_neg}
         )
@@ -372,9 +372,9 @@ if(SERVAL_ARCH_X86_64)
         endif()
 
         set(SERVAL_AVX2_FLAGS
-            -march=x86-64 -mavx2 -mssse3 -mpclmul
+            -march=x86-64 -mavx2 -mssse3 -mno-pclmul
             -mno-avx512f -mno-avx512vl -mno-avx512bw -mno-avx512dq -mno-avx512cd
-            -mno-avx512vbmi -mno-avx512vbmi2 -mno-gfni -mno-vpclmulqdq
+            -mno-avx512vbmi -mno-avx512vbmi2 -mno-gfni -mno-pclmul -mno-vpclmulqdq
             -mno-fma -mno-f16c
             ${_sv_x86_simd_neg}
         )
@@ -383,7 +383,7 @@ if(SERVAL_ARCH_X86_64)
         endif()
 
         set(SERVAL_AVX2_GFNI_FLAGS
-            -march=x86-64 -mavx2 -mgfni -mvpclmulqdq
+            -march=x86-64 -mavx2 -mgfni -mno-pclmul -mno-vpclmulqdq
             -mno-avx512f -mno-avx512vl -mno-avx512bw -mno-avx512dq -mno-avx512cd
             -mno-avx512vbmi -mno-avx512vbmi2
             -mno-fma -mno-f16c
@@ -396,7 +396,7 @@ if(SERVAL_ARCH_X86_64)
         set(SERVAL_AVX512_FLAGS
             -march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq
             -mprefer-vector-width=512
-            -mno-gfni -mno-vpclmulqdq -mno-avx512vbmi -mno-avx512vbmi2
+            -mno-gfni -mno-pclmul -mno-vpclmulqdq -mno-avx512vbmi -mno-avx512vbmi2
             ${_sv_x86_simd_neg}
         )
         if(SERVAL_TUNE_FLAG)
@@ -405,7 +405,7 @@ if(SERVAL_ARCH_X86_64)
 
         set(SERVAL_AVX512_GFNI_FLAGS
             -march=x86-64 -mavx512f -mavx512bw -mavx512vl -mavx512dq
-            -mgfni -mvpclmulqdq -mprefer-vector-width=512
+            -mgfni -mno-pclmul -mno-vpclmulqdq -mprefer-vector-width=512
             -mno-avx512vbmi -mno-avx512vbmi2
             ${_sv_x86_simd_neg}
         )
@@ -1029,6 +1029,7 @@ Name: serval
 Description: ${PROJECT_DESCRIPTION}
 Version: ${PROJECT_VERSION}
 Libs: -L\${libdir} -lserval
+Libs.private: -lpthread
 Cflags: -I\${includedir}
 ")
     install(FILES "${_serval_pc}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")

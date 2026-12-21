@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 // BSD-3-Clause License — see License.md.
 //
-// AVX2 + GFNI (VEX-only, zero EVEX/AVX-512) compute kernels for cheetah-rateless.
-// Compiled with: -mavx2 -mgfni -mvpclmulqdq
+// AVX2 + GFNI (VEX-only, zero EVEX/AVX-512) compute kernels for Serval.
+// Compiled with: -mavx2 -mgfni -mno-pclmul -mno-vpclmulqdq
 // Zero heap allocations, zero exceptions, zero RTTI, zero weak COMDAT exports,
 // and ZERO YMM stack spills in inner Fused Radix-8 / Radix-4 / Radix-2 / Matmul loops.
 

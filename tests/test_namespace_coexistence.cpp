@@ -30,25 +30,27 @@ int main() {
         return 1;
     }
 
-    serval::Options opts;
-    opts.window_packets = 64u;
-    opts.max_packet_bytes = 64u;
-    serval::Encoder enc(opts);
-    serval::Decoder dec(opts);
+    serval::StreamParams params{};
+    params.window_packets = 64u;
+    params.max_packet_bytes = 64u;
+    serval::Encoder enc(params);
+    serval::Decoder dec(params);
     if (!enc || !dec || enc.status() != SERVAL_OK || dec.status() != SERVAL_OK) {
         std::fprintf(stderr, "Encoder/Decoder create failed\n");
         return 1;
     }
 
     const uint8_t msg[19] = "serval-unified-abi";
-    if (enc.add_source(0u, serval::In(msg, sizeof(msg))) != SERVAL_OK) return 1;
+    uint64_t seq0 = 99u;
+    if (enc.add_source(msg, SERVAL_HIGH, &seq0) != SERVAL_OK || seq0 != 0u) return 1;
     uint8_t wire[128]{};
     serval::Frame frame{};
-    if (enc.emit_repair(serval::Out(wire, sizeof(wire)), frame) != SERVAL_OK) return 1;
-    if (dec.add_repair(frame.end, serval::In(wire, frame.bytes)) != SERVAL_OK) return 1;
+    if (enc.emit_repair(wire, frame) != SERVAL_OK) return 1;
+    if (dec.add_repair({wire, frame.bytes}) != SERVAL_OK) return 1;
     uint8_t rec[64]{};
     serval::Packet pkt{};
-    if (dec.pop_recovered(serval::Out(rec, sizeof(rec)), pkt) != SERVAL_OK) return 1;
+    if (dec.peek_recovered(pkt) != SERVAL_OK || pkt.seq != 0u || pkt.bytes != sizeof(msg)) return 1;
+    if (dec.pop_recovered(rec, pkt) != SERVAL_OK) return 1;
     if (pkt.seq != 0u || pkt.bytes != sizeof(msg) || std::memcmp(rec, msg, sizeof(msg)) != 0) {
         return 1;
     }

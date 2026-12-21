@@ -253,7 +253,22 @@ static SERVAL_FORCE_INLINE typename Ops::Lut lut_lanes_of(const uint8_t cs[Ops::
 }
 
 template <typename Ops>
+static inline void vec_copy_range(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+    if constexpr (requires { Ops::copy_bytes(dst, src, n); }) {
+        Ops::copy_bytes(dst, src, n);
+    } else {
+        if (dst != src && n > 0u) {
+            std::memcpy(dst, src, n);
+        }
+    }
+}
+
+template <typename Ops>
 static inline void vec_zero_range(uint8_t* dst, size_t n) noexcept {
+    if constexpr (requires { Ops::zero_bytes(dst, n); }) {
+        Ops::zero_bytes(dst, n);
+        return;
+    }
     const typename Ops::Vec z = Ops::zero();
     size_t off = 0u;
     for (; off + Ops::kW <= n; off += Ops::kW) {
@@ -289,14 +304,14 @@ static inline void vec_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_t c
                                      size_t n, bool accumulate) noexcept {
     if (n == 0u) return;
     if (c == 0u) {
-        if (!accumulate) std::memset(dst, 0, n);
+        if (!accumulate) vec_zero_range<Ops>(dst, n);
         return;
     }
     if (c == 1u) {
         if (accumulate) {
             vec_xor_range<Ops>(dst, src, n);
         } else if (dst != src) {
-            std::memcpy(dst, src, n);
+            vec_copy_range<Ops>(dst, src, n);
         }
         return;
     }
@@ -505,18 +520,42 @@ static inline void finish_gf32_64b_lanes(uint8_t* dst,
     Ops::storeu16(dst + 48u, y3);
 }
 
+
+template <typename Ops>
+SERVAL_FORCE_INLINE void nibble_zero64(uint8_t* dst) noexcept {
+    if constexpr (requires { Ops::zero_bytes(dst, 64u); }) {
+        Ops::zero_bytes(dst, 64u);
+        return;
+    }
+    const auto z = Ops::zero();
+    for (size_t off = 0u; off < 64u; off += Ops::kW) {
+        Ops::storeu(dst + off, z);
+    }
+}
+
+template <typename Ops>
+SERVAL_FORCE_INLINE void nibble_copy64(uint8_t* dst, const uint8_t* src) noexcept {
+    if constexpr (requires { Ops::copy_bytes(dst, src, 64u); }) {
+        Ops::copy_bytes(dst, src, 64u);
+        return;
+    }
+    for (size_t off = 0u; off < 64u; off += Ops::kW) {
+        Ops::storeu(dst + off, Ops::loadu(src + off));
+    }
+}
+
 template <typename Ops>
 static inline void impl_tiny_scale_gf32_64b(uint8_t* dst, const uint8_t* src,
                                             uint32_t c32, bool accumulate) noexcept {
     if (c32 == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
+        if (!accumulate) nibble_zero64<Ops>(dst);
         return;
     }
     if (c32 == 1u) {
         if (accumulate) {
             vec_xor_range<Ops>(dst, src, 64u);
         } else if (dst != src) {
-            std::memcpy(dst, src, 64u);
+            nibble_copy64<Ops>(dst, src);
         }
         return;
     }
@@ -538,7 +577,7 @@ static inline void impl_tiny_dot_gf32_64b(uint8_t* dst, const uint8_t* const* sr
                                           const uint32_t* coeffs, uint32_t cnt,
                                           bool accumulate) noexcept {
     if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
+        if (!accumulate) nibble_zero64<Ops>(dst);
         return;
     }
     if (cnt == 1u) {
@@ -570,7 +609,7 @@ static inline void impl_tiny_dot_gf32_64b_indexed(uint8_t* dst, const uint8_t* c
                                                   const uint8_t* z_idx, uint32_t cnt,
                                                   bool accumulate) noexcept {
     if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, 64u);
+        if (!accumulate) nibble_zero64<Ops>(dst);
         return;
     }
     using V = typename Ops::Vec;
@@ -963,7 +1002,7 @@ static inline void impl_stream_dot_gf16_1dst(uint8_t* dst, const uint8_t* const*
                                              size_t coded_bytes, bool accumulate) noexcept {
     if (coded_bytes == 0u) return;
     if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, coded_bytes);
+        if (!accumulate) vec_zero_range<Ops>(dst, coded_bytes);
         return;
     }
     const size_t half = coded_bytes >> 1u;
@@ -1015,8 +1054,8 @@ static inline void impl_stream_dot_gf16_1dst(uint8_t* dst, const uint8_t* const*
                         vec_xor_range<Ops>(d0, s0, sl_len);
                         vec_xor_range<Ops>(d1, s0 + half, sl_len);
                     } else {
-                        if (d0 != s0) std::memcpy(d0, s0, sl_len);
-                        if (d1 != s0 + half) std::memcpy(d1, s0 + half, sl_len);
+                        if (d0 != s0) vec_copy_range<Ops>(d0, s0, sl_len);
+                        if (d1 != s0 + half) vec_copy_range<Ops>(d1, s0 + half, sl_len);
                         acc_cur = true;
                     }
                     continue;
@@ -1106,8 +1145,8 @@ static SERVAL_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const uin
                         vec_xor_range<Ops>(d0, base_a, sl_len);
                         vec_xor_range<Ops>(d1, base_a + half, sl_len);
                     } else {
-                        std::memcpy(d0, base_a, sl_len);
-                        std::memcpy(d1, base_a + half, sl_len);
+                        vec_copy_range<Ops>(d0, base_a, sl_len);
+                        vec_copy_range<Ops>(d1, base_a + half, sl_len);
                         acc_cur = true;
                     }
                     continue;
@@ -1157,8 +1196,8 @@ static SERVAL_NOINLINE void impl_stream_m2_eval_cache_d1(uint8_t* dst, const uin
             acc_cur = true;
         }
         if (!acc_cur) {
-            std::memset(dst + sl, 0, sl_len);
-            std::memset(dst_hi + sl, 0, sl_len);
+            vec_zero_range<Ops>(dst + sl, sl_len);
+            vec_zero_range<Ops>(dst_hi + sl, sl_len);
         }
     }
 }
@@ -1662,8 +1701,8 @@ static SERVAL_NOINLINE void m2_eval_cache_strip_fallback(
             }
         }
         if (!acc_cur) {
-            std::memset(d0, 0, sl_len);
-            std::memset(d1, 0, sl_len);
+            vec_zero_range<Ops>(d0, sl_len);
+            vec_zero_range<Ops>(d1, sl_len);
         }
     }
 }
@@ -1675,7 +1714,7 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
                                              size_t coded_bytes, size_t cache_stride) noexcept {
     if (coded_bytes == 0u || A == 0u) return;
     if (d == 0u) {
-        std::memset(dst, 0, coded_bytes);
+        vec_zero_range<Ops>(dst, coded_bytes);
         return;
     }
     if (d == 1u) {
@@ -1690,7 +1729,7 @@ static inline void impl_stream_m2_eval_cache(uint8_t* dst, const uint8_t* cache_
         }
     }
     if (!any_nz) {
-        std::memset(dst, 0, coded_bytes);
+        vec_zero_range<Ops>(dst, coded_bytes);
         return;
     }
 
@@ -1750,7 +1789,7 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
         }
     }
     if (!any_nz) {
-        std::memset(dst, 0, coded_bytes);
+        vec_zero_range<Ops>(dst, coded_bytes);
         return;
     }
     const size_t half = coded_bytes >> 1u;
@@ -1904,8 +1943,8 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
             acc_cur = true;
         }
         if (!acc_cur) {
-            std::memset(d0, 0, sl_len);
-            std::memset(d1, 0, sl_len);
+            vec_zero_range<Ops>(d0, sl_len);
+            vec_zero_range<Ops>(d1, sl_len);
         }
     }
 }
@@ -3146,10 +3185,10 @@ static SERVAL_NOINLINE void vec_mul_gf32_hoisted_range(
                         vec_xor_range<Ops>(dp + q2 + off, tmp + 2u * kTile, chunk);
                         vec_xor_range<Ops>(dp + q3 + off, tmp + 3u * kTile, chunk);
                     } else {
-                        std::memcpy(dp + off, tmp, chunk);
-                        std::memcpy(dp + q + off, tmp + kTile, chunk);
-                        std::memcpy(dp + q2 + off, tmp + 2u * kTile, chunk);
-                        std::memcpy(dp + q3 + off, tmp + 3u * kTile, chunk);
+                        vec_copy_range<Ops>(dp + off, tmp, chunk);
+                        vec_copy_range<Ops>(dp + q + off, tmp + kTile, chunk);
+                        vec_copy_range<Ops>(dp + q2 + off, tmp + 2u * kTile, chunk);
+                        vec_copy_range<Ops>(dp + q3 + off, tmp + 3u * kTile, chunk);
                     }
                 }
             }
@@ -3316,10 +3355,10 @@ static inline void vec_mul_gf32_c32_slab(uint8_t* dp, const uint8_t* sp,
             vec_xor_range<Ops>(dp + q * 2u, sp + q * 2u, n);
             vec_xor_range<Ops>(dp + q * 3u, sp + q * 3u, n);
         } else if (dp != sp) {
-            std::memcpy(dp, sp, n);
-            std::memcpy(dp + q, sp + q, n);
-            std::memcpy(dp + q * 2u, sp + q * 2u, n);
-            std::memcpy(dp + q * 3u, sp + q * 3u, n);
+            vec_copy_range<Ops>(dp, sp, n);
+            vec_copy_range<Ops>(dp + q, sp + q, n);
+            vec_copy_range<Ops>(dp + q * 2u, sp + q * 2u, n);
+            vec_copy_range<Ops>(dp + q * 3u, sp + q * 3u, n);
         }
         return;
     }
@@ -3351,7 +3390,7 @@ static inline void impl_stream_dot_gf32_1dst(uint8_t* dst, const uint8_t* const*
                                              size_t coded_bytes, bool accumulate) noexcept {
     if (coded_bytes == 0u) return;
     if (cnt == 0u) {
-        if (!accumulate) std::memset(dst, 0, coded_bytes);
+        if (!accumulate) vec_zero_range<Ops>(dst, coded_bytes);
         return;
     }
     const size_t q = coded_bytes >> 2u;
@@ -3701,10 +3740,10 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
     const size_t ps3 = ps * 3u;
     if (cnt == 0u) {
         if (!accumulate) {
-            std::memset(dst, 0, q_simd);
-            std::memset(dst + ps, 0, q_simd);
-            std::memset(dst + ps2, 0, q_simd);
-            std::memset(dst + ps3, 0, q_simd);
+            vec_zero_range<Ops>(dst, q_simd);
+            vec_zero_range<Ops>(dst + ps, q_simd);
+            vec_zero_range<Ops>(dst + ps2, q_simd);
+            vec_zero_range<Ops>(dst + ps3, q_simd);
         }
         return;
     }

@@ -19,10 +19,11 @@
 //     repair_ord != UINT64_MAX) after create/reset. The Mode 2A ceil(W / scan_steps) incremental
 //     scan bound (<= 14 for W <= 1024, 18 for W = 4096, 36 for W = 8192, 72 for W = 16384) applies to consecutive
 //     sequential repair_ord emissions (non-contiguous ordinal jumps perform catch-up or rebuild).
-//   - Wide-window (W in {4096, 8192, 16384}, L = 255) moment-rank note: within a single R4 bank
-//     (m = 4 moments), any set of > 4 erasures sharing the exact same residue mod 255 has
-//     single-bank moment rank <= 4 (resolved deterministically at the first repair of the next
-//     bank once the moving origin shifts).
+//   - Wide-window (W in {4096, 8192, 16384}, L = 255) equal-residue rank bound: for any erasure
+//     set sharing a single residue mod L, shifting the characteristic-2 polynomial origin preserves
+//     the 4-moment span, so repairs across B distinct bank base frequencies achieve rank at most
+//     4 + B on that residue class (arbitrary > 4 equal-residue bursts are closed by GF(2^32) Cauchy
+//     overflow / SERVAL_TAIL rows).
 
 #include <cstddef>
 #include <cstdint>
@@ -64,11 +65,24 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept;
                                                      size_t out_cap,
                                                      size_t* out_written) noexcept;
 
+[[nodiscard]] serval_status_t r4_encoder_add_source_framed(
+    R4Encoder* enc,
+    uint64_t seq,
+    const uint8_t* raw_data,
+    size_t raw_bytes,
+    bool write_len_header) noexcept;
+
 [[nodiscard]] serval_status_t r4_encoder_emit_cauchy_overflow(
     R4Encoder* enc,
     uint32_t cauchy_k,
     uint8_t* out_body,
     size_t out_cap) noexcept;
+
+[[nodiscard]] serval_status_t r4_encoder_emit_cauchy_batch(
+    R4Encoder* enc,
+    const uint32_t* cauchy_ks,
+    uint8_t* const* out_bodies,
+    uint32_t batch_count) noexcept;
 
 [[nodiscard]] uint64_t r4_encoder_source_count(const R4Encoder* enc) noexcept;
 [[nodiscard]] bool r4_encoder_has_rolling(const R4Encoder* enc) noexcept;

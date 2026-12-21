@@ -127,6 +127,35 @@ void batch_matmul_gf32_1dst(const serval::KernelTable& kt,
     dispatch_stream_dot_gf32_1dst(kt.isa, dst, srcs, coeffs, num_src, coded_bytes, accumulate);
 }
 
+
+inline void divmod_r4_L(uint64_t x, uint32_t L, uint64_t& q, uint32_t& r) noexcept {
+#if defined(__SIZEOF_INT128__)
+    if (x <= 0xFFFFFFFFULL) {
+        const uint32_t x32 = static_cast<uint32_t>(x);
+        if (L == 15u) {
+            const uint32_t q32 = static_cast<uint32_t>((static_cast<uint64_t>(x32) * 0x88888889ULL) >> 35u);
+            q = q32;
+            r = x32 - q32 * 15u;
+            return;
+        }
+        if (L == 85u) {
+            const uint32_t q32 = static_cast<uint32_t>((static_cast<uint64_t>(x32) * 0xC0C0C0C1ULL) >> 38u);
+            q = q32;
+            r = x32 - q32 * 85u;
+            return;
+        }
+        if (L == 255u) {
+            const uint32_t q32 = static_cast<uint32_t>((static_cast<uint64_t>(x32) * 0x80808081ULL) >> 39u);
+            q = q32;
+            r = x32 - q32 * 255u;
+            return;
+        }
+    }
+#endif
+    q = x / static_cast<uint64_t>(L);
+    r = static_cast<uint32_t>(x - q * static_cast<uint64_t>(L));
+}
+
 struct R4EncLayout {
     size_t hdr_bytes = 0u;
     size_t raw_off = 0u;
@@ -162,7 +191,7 @@ struct alignas(64) R4Encoder {
     uint32_t m_mom = 4u;
     uint32_t r_delay = 4u;      // 4 for W in {64, 1024} (W % L == 4); 0 otherwise
     uint32_t fifo_cap = 3u;     // D = 3 (LAW_DEFAULT / R6) or D = 5 (LAW_R4_D5)
-    bool has_rolling = true;    // True iff W is one of {64, 128, 256, 1024, 4096, 8192, 16384}
+    bool has_rolling = true;    // True iff W is one of the 9 power-of-two profiles {64..16384}
     bool lazy_mode = false;     // Mode 2B copy-only add_source (or Cauchy-only non-profile W)
     bool ref_shake128 = false;
     uint32_t raw_cursor = 0u;   // Division-free ring cursor [0..W)
@@ -1315,7 +1344,7 @@ serval_status_t r4_encoder_add_source(R4Encoder* enc,
         enc->delay_res[dslot] = static_cast<uint16_t>(seq_mod_L);
         enc->delay_valid_slot[dslot] = 1u;
     } else {
-        // General r_delay == 0 path (W in {128, 4096, 8192, 16384}).
+        // General r_delay == 0 path (W in {128, 256, 512, 2048, 4096, 8192, 16384}).
         const uint32_t seq_ev_mod_L =
             (seq_mod_L >= enc->w_mod_L) ? (seq_mod_L - enc->w_mod_L) : (seq_mod_L + L - enc->w_mod_L);
         if (has_eviction) {
@@ -1373,8 +1402,9 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
             const uint32_t W = enc->r4.w;
             const uint32_t A = enc->r4.A;
             const uint32_t n = enc->r4.scan_steps;
-            const uint64_t q_r = repair_ord / static_cast<uint64_t>(L);
-            const uint32_t j_r = static_cast<uint32_t>(repair_ord % static_cast<uint64_t>(L));
+            uint64_t q_r = 0u;
+            uint32_t j_r = 0u;
+            divmod_r4_L(repair_ord, L, q_r, j_r);
             if (q_r != enc->cur_q) {
                 enc->cur_q = q_r;
                 enc->cur_gen = ++enc->gen_counter;
@@ -1429,9 +1459,9 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
         j_r = enc->cached_j_r;
         h_r = enc->cached_h_r;
     } else {
-        q_r = repair_ord / static_cast<uint64_t>(L);
-        j_r = static_cast<uint32_t>(repair_ord % static_cast<uint64_t>(L));
-        h_r = j_r % d;
+        divmod_r4_L(repair_ord, L, q_r, j_r);
+        h_r = (d == 3u) ? static_cast<uint32_t>((j_r * 0xAAABu) >> 17u) : static_cast<uint32_t>((j_r * 0xCCCDu) >> 18u);
+        h_r = j_r - h_r * d;
     }
     {
         uint64_t nq = q_r;
@@ -1555,34 +1585,21 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
     }
 
     // Consume L1D-hot moments + delay_slot + D-FIFO BEFORE streaming nxt_bank scan/fold through L1D!
-    // 1. Apply transposed scalar map + ONE batched matmul_gf32 for all m_mom shifted moments (accum=false).
-    uint32_t a_prime[6]{};
-    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
-    const uint8_t* mom_ptrs[6];
-    for (uint32_t i = 0u; i < enc->m_mom; ++i) {
-        mom_ptrs[i] = moment_slot(enc, i);
-    }
-    batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
-
-    // 2. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3]
-    //    directly into ONE GF16 dot-product (ZERO D-FIFO bank drains on emit_repair!).
+    // 1. Gather live A folded cur_bank bins + live L1D-hot D-FIFO slots + valid delay_ring[0..3]
+    //    into ONE GF16 dot-product, staging the m_mom GF(2^32) moments in 64B-aligned L1D scratch_slot(0)
+    //    when out_wire is unaligned (e.g. dst + 8 B wire header) so out_wire is written ONCE (0 split RMWs!).
     const uint8_t* gf16_srcs[64];
     uint16_t gf16_w[64];
     uint32_t cnt16 = 0u;
     const uint32_t j_step_L = mod65535_u32(j_r * step_L);
-    const bool fuse_ones = true;
 
     uint32_t exp_ja = 0u;
     for (uint32_t a_i = 0u; a_i < A; ++a_i) {
         const uint32_t slot = a_i * d + h_r;
         if (bank_tag(enc, enc->cur_bank, slot) == enc->cur_gen) {
-            if (exp_ja == 0u && !fuse_ones) {
-                enc->kt->xor_buf(out_wire, bank_slot(enc, enc->cur_bank, slot), S);
-            } else {
-                gf16_srcs[cnt16] = bank_slot(enc, enc->cur_bank, slot);
-                gf16_w[cnt16] = tbl.exp_table[exp_ja];
-                ++cnt16;
-            }
+            gf16_srcs[cnt16] = bank_slot(enc, enc->cur_bank, slot);
+            gf16_w[cnt16] = tbl.exp_table[exp_ja];
+            ++cnt16;
         }
         exp_ja += j_step_L;
         if (exp_ja >= 65535u) exp_ja -= 65535u;
@@ -1592,13 +1609,9 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
         for (uint32_t f = 0u; f < enc->fifo_count; ++f) {
             const uint32_t bin_r = enc->fifo_res[fslot];
             const uint32_t exp_jf = mod65535_u32(bin_r * j_step_L);
-            if (exp_jf == 0u && !fuse_ones) {
-                enc->kt->xor_buf(out_wire, fifo_slot(enc, fslot), S);
-            } else {
-                gf16_srcs[cnt16] = fifo_slot(enc, fslot);
-                gf16_w[cnt16] = tbl.exp_table[exp_jf];
-                ++cnt16;
-            }
+            gf16_srcs[cnt16] = fifo_slot(enc, fslot);
+            gf16_w[cnt16] = tbl.exp_table[exp_jf];
+            ++cnt16;
             if (++fslot == enc->fifo_cap) fslot = 0u;
         }
     }
@@ -1609,16 +1622,20 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
             }
             const uint32_t bin_r = enc->delay_res[i];
             const uint32_t exp_jb = mod65535_u32(bin_r * j_step_L);
-            if (exp_jb == 0u && !fuse_ones) {
-                enc->kt->xor_buf(out_wire, delay_slot(enc, i), S);
-            } else {
-                gf16_srcs[cnt16] = delay_slot(enc, i);
-                gf16_w[cnt16] = tbl.exp_table[exp_jb];
-                ++cnt16;
-            }
+            gf16_srcs[cnt16] = delay_slot(enc, i);
+            gf16_w[cnt16] = tbl.exp_table[exp_jb];
+            ++cnt16;
         }
     }
 
+    uint32_t a_prime[6]{};
+    eval_shifted_moment_coeffs(tbl, a_coef, enc->m_mom, enc->moment_origin, a_prime);
+    const uint8_t* mom_ptrs[6];
+    for (uint32_t i = 0u; i < enc->m_mom; ++i) {
+        mom_ptrs[i] = moment_slot(enc, i);
+    }
+
+    batch_matmul_gf32_1dst(*enc->kt, out_wire, mom_ptrs, enc->m_mom, a_prime, S, /*accumulate=*/false);
     uint8_t* out_dst[1] = {out_wire};
     if (cnt16 > 0u) {
         batch_matmul_gf16(*enc->kt, out_dst, 1u, gf16_srcs, cnt16, gf16_w, S, /*accumulate=*/true);
@@ -1682,6 +1699,122 @@ serval_status_t r4_encoder_emit_cauchy_overflow(R4Encoder* enc,
         batch_matmul_gf32_1dst(*enc->kt, out_body, ptrs, chunk, coeffs, S, acc);
         acc = true;
         s += chunk;
+    }
+    return SERVAL_STATUS_OK;
+}
+
+
+serval_status_t r4_encoder_add_source_framed(R4Encoder* enc,
+                                             uint64_t seq,
+                                             const uint8_t* raw_data,
+                                             size_t raw_bytes,
+                                             bool write_len_header) noexcept {
+    if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kR4EncMagic ||
+                        (raw_bytes > 0u && raw_data == nullptr) ||
+                        seq == std::numeric_limits<uint64_t>::max())) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    const size_t hdr_b = write_len_header ? 4u : 0u;
+    const size_t S = enc->coded_bytes;
+    if (SERVAL_UNLIKELY(hdr_b + raw_bytes > S)) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
+    if (enc->t_count == 0u) {
+        if (seq != 0u) return SERVAL_STATUS_INVALID_ARGUMENT;
+        enc->base_seq = 0u;
+        enc->next_seq = 0u;
+    } else if (seq != enc->next_seq) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+
+    auto write_framed = [&](uint8_t* dst) noexcept {
+        if (write_len_header) {
+            store_le32(dst, static_cast<uint32_t>(raw_bytes));
+        }
+        if (raw_bytes > 0u) {
+            std::memcpy(dst + hdr_b, raw_data, raw_bytes);
+        }
+        const size_t used = hdr_b + raw_bytes;
+        if (used < S) {
+            std::memset(dst + used, 0, S - used);
+        }
+    };
+
+    const uint32_t W = enc->r4.w;
+    if (enc->lazy_mode) {
+        uint32_t phys = 0u;
+        if (enc->has_rolling) {
+            phys = static_cast<uint32_t>(seq & static_cast<uint64_t>(W - 1u));
+        } else {
+            phys = enc->raw_cursor;
+            if (++enc->raw_cursor == W) enc->raw_cursor = 0u;
+        }
+        write_framed(raw_slot(enc, phys));
+        enc->raw_tags[phys] = seq + 1u;
+        ++enc->t_count;
+        enc->next_seq = enc->base_seq + enc->t_count;
+        return SERVAL_STATUS_OK;
+    }
+
+    // Mode 2A has 8 allocated scratch slots (slot 7 is strictly free during add_source).
+    uint8_t* const framed_tmp = scratch_slot(enc, 7u);
+    write_framed(framed_tmp);
+    return r4_encoder_add_source(enc, seq, framed_tmp, S);
+}
+
+serval_status_t r4_encoder_emit_cauchy_batch(R4Encoder* enc,
+                                             const uint32_t* cauchy_ks,
+                                             uint8_t* const* out_bodies,
+                                             uint32_t batch_count) noexcept {
+    if (enc == nullptr || enc->magic != kR4EncMagic ||
+        cauchy_ks == nullptr || out_bodies == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (batch_count == 0u) {
+        return SERVAL_STATUS_OK;
+    }
+    if (batch_count == 1u) {
+        return r4_encoder_emit_cauchy_overflow(enc, cauchy_ks[0], out_bodies[0], enc->coded_bytes);
+    }
+    if (enc->t_count == 0u) {
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
+
+    const uint32_t W = enc->r4.w;
+    const size_t S = enc->coded_bytes;
+    const auto& tbl = *enc->gf16_tbl;
+    const uint64_t win_lo = (enc->t_count > static_cast<uint64_t>(W))
+                                ? (enc->next_seq - static_cast<uint64_t>(W))
+                                : enc->base_seq;
+    uint32_t phys = enc->has_rolling
+                        ? static_cast<uint32_t>(win_lo & static_cast<uint64_t>(W - 1u))
+                        : static_cast<uint32_t>(win_lo % static_cast<uint64_t>(W));
+
+    // S-14: L1D-strip-mined 1-dst Cauchy batch encoder!
+    // Each 32-packet source strip (~45 KiB at S=1408, <= 48 KiB L1D) is loaded into L1D ONCE
+    // and reused across all `batch_count` output rows via register-pinned `stream_dot_gf32_1dst`
+    // and 8-lookup direct tower Cauchy inversion!
+    const uint32_t strip_cap = (S <= 1536u) ? 32u : ((S <= 4096u) ? 16u : 8u);
+    bool acc = false;
+    uint64_t s = win_lo;
+    while (s < enc->next_seq) {
+        const uint32_t sc = static_cast<uint32_t>(std::min<uint64_t>(strip_cap, enc->next_seq - s));
+        const uint8_t* ptrs[32];
+        for (uint32_t i = 0u; i < sc; ++i) {
+            ptrs[i] = raw_slot(enc, phys);
+            if (++phys == W) phys = 0u;
+        }
+        for (uint32_t r = 0u; r < batch_count; ++r) {
+            const uint32_t ck = cauchy_ks[r];
+            uint32_t coeffs[32];
+            for (uint32_t i = 0u; i < sc; ++i) {
+                coeffs[i] = cauchy_coeff_gf32(tbl, ck, s + i);
+            }
+            dispatch_stream_dot_gf32_1dst(
+                enc->kt->isa, out_bodies[r], ptrs, coeffs, sc, S, acc);
+        }
+        acc = true;
+        s += sc;
     }
     return SERVAL_STATUS_OK;
 }

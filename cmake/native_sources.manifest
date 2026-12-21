@@ -15,6 +15,7 @@ BASELINE|src/serval_c.cpp
 SSSE3|src/internal/kernels/kernels_ssse3.cpp
 SSSE3|src/internal/v2_stream/v2_stream_ssse3.cpp
 AVX128|src/internal/kernels/kernels_avx128.cpp
+AVX128|src/internal/v2_stream/v2_stream_avx128.cpp
 AVX2|src/internal/kernels/kernels_avx2.cpp
 AVX2|src/internal/v2_stream/v2_stream_avx2.cpp
 AVX2_GFNI|src/internal/kernels/kernels_avx2_gfni.cpp

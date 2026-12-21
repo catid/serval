@@ -3,7 +3,7 @@
 //
 // Unified Serval Streaming FEC Example:
 //   - Demonstrates variable-length zero-delay causal sliding-window streaming FEC
-//     across staggered bursts and frozen-window tail recovery using serval/serval.hpp.
+//     across staggered bursts and self-describing repair frames using serval/serval.hpp.
 
 #include "serval/serval.hpp"
 
@@ -12,18 +12,18 @@
 #include <vector>
 
 int main() {
-    serval::Options opts{};
-    opts.window_packets = 128u;
-    opts.max_packet_bytes = 1409u;  // Arbitrary variable-length max payload
+    serval::StreamParams params{};
+    params.window_packets = 128u;
+    params.max_packet_bytes = 1409u;  // Arbitrary variable-length max payload
 
-    size_t max_repair = 0u;
-    if (opts.repair_max_bytes(max_repair) != SERVAL_OK) {
-        std::fprintf(stderr, "repair_max_bytes failed\n");
+    serval::Plan plan{};
+    if (serval::make_plan(params, plan) != SERVAL_OK) {
+        std::fprintf(stderr, "make_plan failed\n");
         return 1;
     }
 
-    serval::Encoder enc(opts);
-    serval::Decoder dec(opts);
+    serval::Encoder enc(params);
+    serval::Decoder dec(params);
     if (!enc || !dec) {
         std::fprintf(stderr, "Failed to initialize Serval handles\n");
         return 1;
@@ -32,26 +32,25 @@ int main() {
     constexpr uint64_t kTotalPackets = 320u;
     std::vector<std::vector<uint8_t>> truth(kTotalPackets);
     std::vector<uint8_t> received(kTotalPackets, 0u);
-    std::vector<uint8_t> repair_buf(max_repair);
-    std::vector<uint8_t> rx_buf(opts.max_packet_bytes);
+    std::vector<uint8_t> repair_buf(plan.max_repair_bytes);
+    std::vector<uint8_t> rx_buf(params.max_packet_bytes);
 
     auto drain_recovered = [&]() -> bool {
         for (;;) {
-            serval::Packet pkt{};
-            const serval::Status pst = dec.pop_recovered(rx_buf, pkt);
-            if (pst == SERVAL_EMPTY) {
-                return true;
+            serval::Status pst = SERVAL_OK;
+            const auto pkt = dec.pop(rx_buf, &pst);
+            if (!pkt) {
+                return pst == SERVAL_EMPTY;
             }
-            if (pst != SERVAL_OK || pkt.seq >= kTotalPackets ||
-                pkt.bytes != truth[pkt.seq].size() ||
-                (pkt.bytes > 0u &&
-                 std::memcmp(rx_buf.data(), truth[pkt.seq].data(), pkt.bytes) != 0)) {
-                std::fprintf(stderr, "Recovered mismatch at seq=%llu st=%s\n",
-                             static_cast<unsigned long long>(pkt.seq),
-                             serval::status_string(pst));
+            if (pkt->seq >= kTotalPackets ||
+                pkt->bytes != truth[pkt->seq].size() ||
+                (pkt->bytes > 0u &&
+                 std::memcmp(rx_buf.data(), truth[pkt->seq].data(), pkt->bytes) != 0)) {
+                std::fprintf(stderr, "Recovered mismatch at seq=%llu\n",
+                             static_cast<unsigned long long>(pkt->seq));
                 return false;
             }
-            received[pkt.seq] = 1u;
+            received[pkt->seq] = 1u;
         }
     };
 
@@ -63,7 +62,8 @@ int main() {
             truth[seq][i] = static_cast<uint8_t>((seq * 97u) ^ (i * 31u) ^ 0xA5u);
         }
 
-        if (enc.add_source(seq, truth[seq]) != SERVAL_OK) {
+        uint64_t out_seq = 0u;
+        if (enc.add_source(truth[seq], SERVAL_HIGH, &out_seq) != SERVAL_OK || out_seq != seq) {
             std::fprintf(stderr, "enc.add_source failed\n");
             return 1;
         }
@@ -72,19 +72,27 @@ int main() {
         if (lost) {
             ++dropped;
         } else {
-            if (dec.add_source(seq, truth[seq]) != SERVAL_OK || !drain_recovered()) {
+            serval::Status ast = dec.add_source(seq, truth[seq]);
+            if (ast == SERVAL_DRAIN) {
+                if (!drain_recovered()) return 1;
+                ast = dec.add_source(seq, truth[seq]);
+            }
+            if (ast < 0 || !drain_recovered()) {
                 return 1;
             }
             received[seq] = 1u;
         }
 
         if ((seq & 1u) == 1u) {
-            serval::Frame fr{};
-            if (enc.emit_repair(repair_buf, fr) != SERVAL_OK) {
+            const auto fr = enc.try_emit_repair(repair_buf);
+            if (!fr) {
                 return 1;
             }
-            const serval::Status ast =
-                dec.add_repair(fr.end, {repair_buf.data(), fr.bytes});
+            serval::Status ast = dec.add_repair({repair_buf.data(), fr->bytes});
+            if (ast == SERVAL_DRAIN) {
+                if (!drain_recovered()) return 1;
+                ast = dec.add_repair({repair_buf.data(), fr->bytes});
+            }
             if (ast < 0 || !drain_recovered()) {
                 return 1;
             }

@@ -29,7 +29,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
 get_filename_component(_sim_default_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(SERVAL_REPO_ROOT "${_sim_default_repo_root}" CACHE PATH
-    "Path to Serval (cheetah-rateless) repository root")
+    "Path to Serval repository root")
 
 option(SIM_ENABLE_COMPETITORS "Build optional competitor adapters when deps are present" ON)
 option(SIM_REQUIRE_COMPETITORS "Fail configure with FATAL_ERROR if any competitor is missing or fails probes" OFF)

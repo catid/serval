@@ -8,7 +8,7 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
        Runs deterministic in-memory positive & negative self-tests proving seeded
        instruction-count, paired-A/B throughput, M2-DEC stack-usage (> 1,824 B),
        UEP stack-usage (>= 4,096 B), library stack-usage (> 12,288 B),
-       .text (<= 1.5 MB) / .rodata (<= 320 KB) budgets, exact 22-symbol SERVAL_1.0 ABI,
+       .text (<= 1.5 MB) / .rodata (<= 320 KB) budgets, exact 21-symbol SERVAL_1.0 ABI,
        strict single-block `src/serval.map` & `.gnu.version_d` section matching,
        banned 0x11B / block-fountain / legacy v1-v2-cheetah_rateless / exception / RTTI symbols,
        hot-path heap allocations, dead or drifted 17-op v2_stream kernel-dispatch slots,
@@ -18,7 +18,7 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
        pinned historical portability L99 exemptions, normalized duplicate numeric/decimal keys,
        >5% CSV regressions, and <0.70x L99 loss cliffs all FAIL CLOSED.
   2. `--check-source [repo_root]`:
-       Enforces AGENTS.md Repo Spec Anchor synchronization, 22-symbol SERVAL_1.0 manifest
+       Enforces AGENTS.md Repo Spec Anchor synchronization, 21-symbol SERVAL_1.0 manifest
        equality across `include/serval/serval.h`, `cmake/c_api.cmake`, and `src/serval.map`,
        0 banned legacy/fountain/0x11B/exception/RTTI symbols, 0 hot-path heap allocations,
        exact 9 KernelTable slots across all 8 ISA TUs with 0 nullptr bindings, exact 17
@@ -26,7 +26,7 @@ Mechanically enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regres
        in src/ for every documented engine & fastpath.
   3. `--check-build <build_dir>` (and optional `--baseline-build <base_dir>`):
        - Invokes `tests/audit_isa.py --build-dir <build_dir> --hooks-off --require-shared --check-linked-elfs`
-         and verifies `22/22` `SERVAL_1.0` exports and complete `libserval.a`.
+         and verifies `21/21` `SERVAL_1.0` exports and complete `libserval.a`.
        - Verifies compiled object relocation/symbol reachability from `serval_c.cpp.o` to all
          unified backends (`R4` + Cauchy overflow, `M2-DEC`, `T32`, `UEP`).
        - Enforces `-fstack-usage <= 1,824 B` across `*m2_dec*.su`, `< 4,096 B` across `*uep_stream*.su`,
@@ -64,7 +64,7 @@ FROZEN_LOSS_CLIFF_MIN_RATIO = 0.70
 M2_DEC_MAX_STACK_BYTES_EXCLUSIVE = 1825       # Tightened unified M2-DEC bound: <= 1,824 B
 UEP_STREAM_MAX_STACK_BYTES_EXCLUSIVE = 4096   # Strictly < 4,096 B on uep_stream.cpp
 ALL_TU_MAX_STACK_BYTES_EXCLUSIVE = 12289      # <= 12,288 B across all library TUs
-EXPECTED_ABI_EXPORTS = 22
+EXPECTED_ABI_EXPORTS = 21
 EXPECTED_KERNEL_TABLE_SLOTS = 9
 EXPECTED_STREAM_DISPATCH_OPS = 17
 DEFAULT_TEXT_MAX_BYTES = 1_500_000            # Unified reachable x86/ARM64 .text <= 1.5 MB
@@ -515,7 +515,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
         ("T32", r"\bT32\b"),
         ("UEP", r"\bUEP\b"),
         ("Cauchy", r"\bCauchy\b"),
-        ("22-symbol SERVAL_1.0 C99 ABI", r"\bexact\s+`?22`?-symbol\s+`?SERVAL_1\.0`?\s+C99\s+ABI\b"),
+        ("21-symbol SERVAL_1.0 C99 ABI", r"\bexact\s+`?21`?-symbol\s+`?SERVAL_1\.0`?\s+C99\s+ABI\b"),
         ("SERVAL_1.0", r"\bSERVAL_1\.0\b"),
         ("audit_isa.py command", r"audit_isa\.py --hooks-off --require-shared --check-linked-elfs"),
         ("block-fountain", r"\bblock-fountain\b"),
@@ -542,7 +542,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
         if legacy_path.exists():
             raise GateFailure(f"Forbidden legacy header path present: {legacy_path}")
 
-    # Verify 22-symbol SERVAL_1.0 manifest parity across serval.h, cmake/c_api.cmake, and src/serval.map
+    # Verify 21-symbol SERVAL_1.0 manifest parity across serval.h, cmake/c_api.cmake, and src/serval.map
     audit_mod = _load_audit_isa_module(repo_root)
     if audit_mod is not None and (repo_root / "cmake" / "c_api.cmake").is_file():
         try:
@@ -698,7 +698,7 @@ def check_source_tree(repo_root: Path) -> List[str]:
 
     notes.append(
         f"Source clean ({len(cpp_files)} files, {len(isa_table_tus)} ISA tables x {len(kt_slots)} slots, "
-        f"{len(dispatch_fns)}/{EXPECTED_STREAM_DISPATCH_OPS} stream dispatch slots live, 22/22 SERVAL_1.0 ABI)"
+        f"{len(dispatch_fns)}/{EXPECTED_STREAM_DISPATCH_OPS} stream dispatch slots live, 21/21 SERVAL_1.0 ABI)"
     )
     return notes
 
@@ -2389,12 +2389,12 @@ def run_self_tests(repo_root: Path) -> List[str]:
         )
         passed.append("10_tightened_1_5mb_text_rodata_and_0b_zero_growth_enforced")
 
-        # Case 11: Seeded ABI symbol export mismatch (21/22 or 101/101) fails closed
-        if parse_audit_isa_abi_count("PASS: libserval.so=22/22 exports") != 22:
-            raise GateFailure("Expected 22 exports")
+        # Case 11: Seeded ABI symbol export mismatch (20/21 or 101/101) fails closed
+        if parse_audit_isa_abi_count("PASS: libserval.so=21/21 exports") != 21:
+            raise GateFailure("Expected 21 exports")
         expect_gate_failure(
-            "11a_abi_21",
-            lambda: parse_audit_isa_abi_count("PASS: libserval.so=21/22 exports"),
+            "11a_abi_20",
+            lambda: parse_audit_isa_abi_count("PASS: libserval.so=20/21 exports"),
             "ABI export count mismatch",
         )
         expect_gate_failure(
@@ -2793,10 +2793,10 @@ def run_self_tests(repo_root: Path) -> List[str]:
 
         ag_p = fix / "AGENTS.md"
         orig_ag = ag_p.read_text(encoding="utf-8")
-        ag_p.write_text(orig_ag.replace("`22`-symbol", "`101`-symbol"), encoding="utf-8")
-        expect_gate_failure("17d_anchor_abi_22", lambda: check_source_tree(fix), "22-symbol SERVAL_1.0 C99 ABI")
+        ag_p.write_text(orig_ag.replace("`21`-symbol", "`101`-symbol"), encoding="utf-8")
+        expect_gate_failure("17d_anchor_abi_21", lambda: check_source_tree(fix), "21-symbol SERVAL_1.0 C99 ABI")
         ag_p.write_text(orig_ag, encoding="utf-8")
-        passed.append("17_verdef_cli_su_and_22_symbol_anchor_enforced")
+        passed.append("17_verdef_cli_su_and_21_symbol_anchor_enforced")
 
     return passed
 

@@ -375,7 +375,10 @@ bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
             out.base_scale = 257u;
             out.scan_steps = 12u;  // last 3 steps fold 2,2,1 = 5 classes
             break;
+        case 256u:
+        case 512u:
         case 1024u:
+        case 2048u:
             out.w = w;
             out.L = 85u;
             out.A = 17u;

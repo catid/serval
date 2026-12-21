@@ -1,4 +1,4 @@
-"""Zero-CMake setuptools build for Serval (SERVAL_1.0, exact 22 C99 exports) Python bindings."""
+"""Zero-CMake setuptools build for Serval (SERVAL_1.0, exact 21 C99 exports) Python bindings."""
 
 from __future__ import annotations
 
@@ -84,8 +84,8 @@ def parse_exported_c_symbols(serval_h: Path) -> list[str]:
     text = re.sub(r"(?m)^[ \t]*#[^\n]*", "", text)
     syms = re.findall(r"\bSERVAL_CALL\s+(serval_[A-Za-z0-9_]+)\s*\(", text)
     unique = sorted(set(syms))
-    if len(unique) != 22:
-        raise RuntimeError(f"Expected 22 SERVAL_1.0 symbols in {serval_h}, parsed {len(unique)}")
+    if len(unique) != 21:
+        raise RuntimeError(f"Expected 21 SERVAL_1.0 symbols in {serval_h}, parsed {len(unique)}")
     return unique
 
 
@@ -171,6 +171,8 @@ class ServalBuildExt(build_ext):
             simd_neg = filter_supported(
                 cxx,
                 [
+                    "-mno-pclmul",
+                    "-mno-vpclmulqdq",
                     "-mno-bmi",
                     "-mno-bmi2",
                     "-mno-lzcnt",
@@ -195,13 +197,12 @@ class ServalBuildExt(build_ext):
                 for idx, src in enumerate(manifest_by_tier.get(tier, [])):
                     leaf_jobs.append((f"{tier.lower()}_{idx}_{src.stem}", src, fl))
 
-            if supports_flags(cxx, ["-mssse3", "-mpclmul"]):
+            if supports_flags(cxx, ["-mssse3"]):
                 core_defs.append("-DSERVAL_HAS_SSSE3_KERNELS=1")
                 fl = [
                     "-DSERVAL_TU_SSSE3=1",
                     "-march=x86-64",
                     "-mssse3",
-                    "-mpclmul",
                     *filter_supported(
                         cxx,
                         [
@@ -217,7 +218,6 @@ class ServalBuildExt(build_ext):
                             "-mno-avx512vbmi",
                             "-mno-avx512vbmi2",
                             "-mno-gfni",
-                            "-mno-vpclmulqdq",
                             "-mno-popcnt",
                             "-mno-fma",
                             "-mno-f16c",
@@ -229,7 +229,7 @@ class ServalBuildExt(build_ext):
                 ]
                 add_tier("SSSE3", fl)
 
-            if supports_flags(cxx, ["-mavx", "-mssse3", "-mpclmul"]):
+            if supports_flags(cxx, ["-mavx", "-mssse3"]):
                 core_defs.append("-DSERVAL_HAS_AVX128_KERNELS=1")
                 vec_off = (
                     ["-fno-tree-loop-vectorize", "-fno-tree-slp-vectorize"]
@@ -241,7 +241,6 @@ class ServalBuildExt(build_ext):
                     "-march=x86-64",
                     "-mavx",
                     "-mssse3",
-                    "-mpclmul",
                     *filter_supported(
                         cxx,
                         [
@@ -255,7 +254,6 @@ class ServalBuildExt(build_ext):
                             "-mno-avx512vbmi",
                             "-mno-avx512vbmi2",
                             "-mno-gfni",
-                            "-mno-vpclmulqdq",
                             "-mno-fma",
                             "-mno-f16c",
                         ],
@@ -266,19 +264,17 @@ class ServalBuildExt(build_ext):
                 ]
                 add_tier("AVX128", fl)
 
-            if supports_flags(cxx, ["-mavx2", "-mssse3", "-mpclmul"]):
+            if supports_flags(cxx, ["-mavx2", "-mssse3"]):
                 core_defs.append("-DSERVAL_HAS_AVX2_KERNELS=1")
                 fl = [
                     "-DSERVAL_TU_AVX2=1",
                     "-march=x86-64",
                     "-mavx2",
                     "-mssse3",
-                    "-mpclmul",
                     *filter_supported(
                         cxx,
                         [
                             "-mno-gfni",
-                            "-mno-vpclmulqdq",
                             "-mno-avx512f",
                             "-mno-avx512vl",
                             "-mno-avx512bw",
@@ -295,7 +291,7 @@ class ServalBuildExt(build_ext):
                 ]
                 add_tier("AVX2", fl)
 
-            if supports_flags(cxx, ["-mavx2", "-mgfni", "-mvpclmulqdq"]):
+            if supports_flags(cxx, ["-mavx2", "-mgfni"]):
                 core_defs.append("-DSERVAL_HAS_AVX2_GFNI_KERNELS=1")
                 fl = [
                     "-DSERVAL_TU_AVX2_GFNI=1",
@@ -303,7 +299,6 @@ class ServalBuildExt(build_ext):
                     "-march=x86-64",
                     "-mavx2",
                     "-mgfni",
-                    "-mvpclmulqdq",
                     *filter_supported(
                         cxx,
                         [
@@ -337,7 +332,6 @@ class ServalBuildExt(build_ext):
                         [
                             "-mprefer-vector-width=512",
                             "-mno-gfni",
-                            "-mno-vpclmulqdq",
                             "-mno-avx512vbmi",
                             "-mno-avx512vbmi2",
                         ],
@@ -349,7 +343,7 @@ class ServalBuildExt(build_ext):
 
             if supports_flags(
                 cxx,
-                ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni", "-mvpclmulqdq"],
+                ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni"],
             ):
                 core_defs.append("-DSERVAL_HAS_AVX512_GFNI_KERNELS=1")
                 fl = [
@@ -361,7 +355,6 @@ class ServalBuildExt(build_ext):
                     "-mavx512vl",
                     "-mavx512dq",
                     "-mgfni",
-                    "-mvpclmulqdq",
                     *filter_supported(
                         cxx,
                         ["-mprefer-vector-width=512", "-mno-avx512vbmi", "-mno-avx512vbmi2"],
@@ -404,7 +397,7 @@ class ServalBuildExt(build_ext):
             subprocess.run(cmd, check=True)
             return obj
 
-        max_workers = min(16, max(1, os.cpu_count() or 1), len(compile_jobs))
+        max_workers = min(8, max(1, os.cpu_count() or 1), len(compile_jobs))
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             objs = list(ex.map(run_compile, compile_jobs))
 

@@ -7,8 +7,8 @@
 //   2. All three 25-hole W=1024 rank-24 witness masks (kFirstMask, kSharedMask, kDistinctSingularMask):
 //      351/351 2-deletion multicast subsets achieve full rank 25 under BOTH SERVAL_TAIL and
 //      Hybrid Rolling(4)+Cauchy(23), plus end-to-end 1408 B packet recovery!
-//   3. Arbitrary frozen e-bursts (e=1..256), sticky SERVAL_TAIL -> add_source reset,
-//      arbitrary non-profile W={1, 17, 100, 300, 1000}, residue-concentrated erasures, and bank rollovers.
+//   3. Arbitrary frozen e-bursts, sticky SERVAL_TAIL vs S-11 non-latching 5th SERVAL_NORMAL Cauchy overflow,
+//      non-profile W={1, 17, 100, 300, 1000}, and residue-concentrated erasures.
 
 #include "serval/serval.h"
 #include "internal/core/tower.hpp"
@@ -69,26 +69,31 @@ uint32_t gf32_matrix_rank(std::vector<std::vector<uint32_t>> mat) {
     return rank;
 }
 
-// 1. Permanent Mixed Rolling + Cauchy Collision Counterexample (W=16384, holes {4121, 12791})
+inline uint64_t expected_gen_hdr(bool is_cauchy, uint64_t win_end, uint32_t ord31) noexcept {
+    return (is_cauchy ? (uint64_t{1u} << 63u) : 0ULL) |
+           ((win_end & 0xFFFFFFFFULL) << 31u) |
+           static_cast<uint64_t>(ord31 & 0x7FFFFFFFu);
+}
+
 void test_mixed_rolling_cauchy_collision_counterexample() {
     constexpr uint32_t W = 16384u;
-    constexpr uint32_t S = 68u;  // > 64 -> General R4 + M2-DEC engine, multiple of 4
+    constexpr uint32_t S = 68u;
     constexpr uint64_t H0 = 4121u;
     constexpr uint64_t H1 = 12791u;
 
-    serval_options_t opts;
-    serval_options_default(&opts);
-    opts.window_packets = W;
-    opts.max_packet_bytes = S;
-    opts.fixed_size = 1u;
-    opts.epoch = 0u;
-    std::memset(opts.code_seed, 0, sizeof(opts.code_seed));
+    serval_stream_params_t params;
+    serval_plan_t plan;
+    serval_stream_params_default(&params);
+    params.window_packets = W;
+    params.max_packet_bytes = S;
+    params.framing = SERVAL_FIXED_SIZE;
+    params.epoch = 0u;
+    std::memset(params.code_seed, 0, sizeof(params.code_seed));
 
-    // Verify algebraic 2x2 determinant == 0 for Rolling r=0 + Cauchy k=60, != 0 for k=61
     R4ProfileParams r4p{};
     CHECK(r4_get_profile_params(W, r4p));
-    const uint32_t r0_h0 = r4_coeff(false, 4u, r4p, opts.code_seed, opts.epoch, 0u, H0);
-    const uint32_t r0_h1 = r4_coeff(false, 4u, r4p, opts.code_seed, opts.epoch, 0u, H1);
+    const uint32_t r0_h0 = r4_coeff(false, 4u, r4p, params.code_seed, params.epoch, 0u, H0);
+    const uint32_t r0_h1 = r4_coeff(false, 4u, r4p, params.code_seed, params.epoch, 0u, H1);
     const uint32_t c60_h0 = cauchy_coeff_gf32(60u, H0);
     const uint32_t c60_h1 = cauchy_coeff_gf32(60u, H1);
     const uint32_t c61_h0 = cauchy_coeff_gf32(61u, H0);
@@ -96,15 +101,13 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
     CHECK((gf32_mul(r0_h0, c60_h1) ^ gf32_mul(r0_h1, c60_h0)) == 0u);
     CHECK((gf32_mul(r0_h0, c61_h1) ^ gf32_mul(r0_h1, c61_h0)) != 0u);
 
-    size_t ews = 0u, dws = 0u;
-    CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-    CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
-    void* ebuf = alloc_aligned64(ews);
-    void* dbuf = alloc_aligned64(dws);
+    CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+    void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+    void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
     serval_encoder_t* enc = nullptr;
     serval_decoder_t* dec = nullptr;
-    CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
-    CHECK(serval_decoder_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+    CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+    CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
 
     uint8_t exp_h0[S]{}, exp_h1[S]{};
     for (uint32_t s = 0u; s < W; ++s) {
@@ -114,44 +117,43 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
         }
         if (s == H0) std::memcpy(exp_h0, pkt, S);
         if (s == H1) std::memcpy(exp_h1, pkt, S);
-        CHECK(serval_encoder_add_source(enc, s, SERVAL_HIGH, pkt, S) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc, pkt, S, SERVAL_HIGH, nullptr) == SERVAL_OK);
         if (s != H0 && s != H1) {
-            CHECK(serval_decoder_add_source(dec, s, SERVAL_HIGH, pkt, S) == SERVAL_OK);
+            CHECK(serval_decoder_add_source(dec, s, pkt, S, SERVAL_HIGH) == SERVAL_OK);
         }
     }
 
-    // 1. Emit Rolling r=0 via public API -> accepted by decoder!
     uint8_t wire_r0[S + 8u]{};
     serval_frame_t f_r0{};
-    CHECK(serval_encoder_emit_repair(enc, serval_request_t{SERVAL_NORMAL, 0u, 0u}, wire_r0, sizeof(wire_r0), &f_r0) == SERVAL_OK);
+    const serval_request_t req_norm{SERVAL_NORMAL, 0u, 0u};
+    CHECK(serval_encoder_emit_repair(enc, &req_norm, wire_r0, sizeof(wire_r0), &f_r0) == SERVAL_OK);
     CHECK(f_r0.bytes == S + 8u && f_r0.end == W);
-    CHECK(load_be64(wire_r0) == 0ULL);
-    CHECK(serval_decoder_add_repair(dec, f_r0.end, wire_r0, f_r0.bytes) == SERVAL_OK);
+    CHECK(load_be64(wire_r0) == expected_gen_hdr(false, W, 0u));
+    CHECK(serval_decoder_add_repair(dec, wire_r0, f_r0.bytes) == SERVAL_OK);
 
-
-
-    // Emit 3 more rolling repairs? No — switch straight to SERVAL_TAIL so Cauchy starts at k=0, then advance to k=60 & k=61!
-    // Emitting 62 SERVAL_TAIL repairs in one batch takes < 15 ms with AVX-512+GFNI 64-source dot kernels!
     std::vector<uint8_t> tail_batch(62u * (S + 8u));
+    std::vector<serval_mut_span_t> tail_dsts(62u);
+    for (size_t i = 0u; i < 62u; ++i) {
+        tail_dsts[i].data = tail_batch.data() + i * (S + 8u);
+        tail_dsts[i].bytes = S + 8u;
+    }
     std::vector<serval_frame_t> tail_frames(62u);
     size_t tail_done = 0u;
+    const serval_request_t req_tail{SERVAL_TAIL, 0u, 0u};
     CHECK(serval_encoder_emit_repair_batch(
-              enc, serval_request_t{SERVAL_TAIL, 0u, 0u},
-              tail_batch.data(), tail_batch.size(), S + 8u, tail_frames.data(), 62u, &tail_done) == SERVAL_OK);
+              enc, &req_tail, tail_dsts.data(), 62u, tail_frames.data(), &tail_done) == SERVAL_OK);
     CHECK(tail_done == 62u);
     const uint8_t* wire_c60 = tail_batch.data() + 60u * (S + 8u);
     const uint8_t* wire_c61 = tail_batch.data() + 61u * (S + 8u);
-    CHECK(load_be64(wire_c60) == ((uint64_t{1u} << 63u) | 60ULL));
-    CHECK(load_be64(wire_c61) == ((uint64_t{1u} << 63u) | 61ULL));
+    CHECK(load_be64(wire_c60) == expected_gen_hdr(true, W, 60u));
+    CHECK(load_be64(wire_c61) == expected_gen_hdr(true, W, 61u));
 
-    // 2. Feed colliding Cauchy k=60 -> MUST be detected as SERVAL_DEPENDENT with 0 false deliveries!
-    CHECK(serval_decoder_add_repair(dec, W, wire_c60, S + 8u) == SERVAL_DEPENDENT);
+    CHECK(serval_decoder_add_repair(dec, wire_c60, S + 8u) == SERVAL_DEPENDENT);
     uint8_t pop_buf[S]{};
     serval_packet_t pkt{};
     CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_EMPTY);
 
-    // 3. Feed independent Cauchy k=61 -> completes 2x2 solve and pops both 4121 and 12791 bit-exact!
-    CHECK(serval_decoder_add_repair(dec, W, wire_c61, S + 8u) == SERVAL_OK);
+    CHECK(serval_decoder_add_repair(dec, wire_c61, S + 8u) == SERVAL_OK);
     CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_OK);
     CHECK(pkt.seq == H0 && pkt.bytes == S && std::memcmp(pop_buf, exp_h0, S) == 0);
     CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_OK);
@@ -169,7 +171,6 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
     std::printf("[PASS] Mixed Rolling(r=0) + Cauchy(k=60) W=16384 collision detected & resolved via k=61\n");
 }
 
-// 2. All Three 25-Hole W=1024 Rank-24 Witness Masks: 351/351 2-Loss Pairs Full Rank 25
 void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
     constexpr uint64_t kFirstMask[25] = {
         5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
@@ -191,10 +192,7 @@ void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
 
     for (int m = 0; m < 3; ++m) {
         const uint64_t* holes = masks[m];
-
-        // A: 27 pure SERVAL_TAIL Cauchy rows (k = 0..26) -> 351/351 pairs must have rank 25
         std::vector<std::vector<uint32_t>> tail_rows(27u, std::vector<uint32_t>(25u));
-        // B: 4 Rolling (r = 0..3) + 23 Cauchy overflow (k = 0..22) -> check all 351 pairs
         std::vector<std::vector<uint32_t>> hyb_rows(27u, std::vector<uint32_t>(25u));
 
         for (uint32_t r = 0u; r < 27u; ++r) {
@@ -227,24 +225,22 @@ void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
         CHECK(tail_ok_pairs == 351u);
         CHECK(hyb_ok_pairs == 351u);
 
-        // Live 1408 B packet-level recovery on the historical {25, 26} deleted pair under BOTH schedules!
         for (int use_tail = 0; use_tail < 2; ++use_tail) {
-            serval_options_t opts;
-            serval_options_default(&opts);
-            opts.window_packets = 1024u;
-            opts.max_packet_bytes = 1408u;
-            opts.fixed_size = 1u;
-            size_t ews = 0u, dws = 0u, max_rep = 0u;
-            CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-            CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
-            CHECK(serval_repair_max_bytes(&opts, &max_rep) == SERVAL_OK && max_rep == 1416u);
+            serval_stream_params_t params;
+            serval_plan_t plan;
+            serval_stream_params_default(&params);
+            params.window_packets = 1024u;
+            params.max_packet_bytes = 1408u;
+            params.framing = SERVAL_FIXED_SIZE;
+            CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK && plan.max_repair_bytes == 1416u);
+            const size_t max_rep = plan.max_repair_bytes;
 
-            void* ebuf = alloc_aligned64(ews);
-            void* dbuf = alloc_aligned64(dws);
+            void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+            void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
             serval_encoder_t* enc = nullptr;
             serval_decoder_t* dec = nullptr;
-            CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
-            CHECK(serval_decoder_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+            CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+            CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
 
             std::vector<uint8_t> src_pool(1024u * 1408u);
             for (uint32_t s = 0u; s < 1024u; ++s) {
@@ -252,28 +248,37 @@ void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
                 for (size_t b = 0u; b < 1408u; ++b) {
                     p[b] = static_cast<uint8_t>(((s * 97u) + (b * 13u) + m) & 0xFFu);
                 }
-                CHECK(serval_encoder_add_source(enc, s, SERVAL_HIGH, p, 1408u) == SERVAL_OK);
+                CHECK(serval_encoder_add_source(enc, p, 1408u, SERVAL_HIGH, nullptr) == SERVAL_OK);
                 bool is_hole = false;
                 for (uint32_t h = 0u; h < 25u; ++h) {
                     if (holes[h] == s) { is_hole = true; break; }
                 }
                 if (!is_hole) {
-                    CHECK(serval_decoder_add_source(dec, s, SERVAL_HIGH, p, 1408u) == SERVAL_OK);
+                    CHECK(serval_decoder_add_source(dec, s, p, 1408u, SERVAL_HIGH) == SERVAL_OK);
                 }
             }
 
             std::vector<uint8_t> batch(27u * max_rep);
+            std::vector<serval_mut_span_t> dst_spans(27u);
+            std::vector<serval_span_t> rx_spans(25u);
             std::vector<serval_frame_t> frames(27u);
+            for (size_t i = 0u; i < 27u; ++i) {
+                dst_spans[i].data = batch.data() + i * max_rep;
+                dst_spans[i].bytes = max_rep;
+            }
             size_t done = 0u;
             const serval_request_t req{use_tail ? SERVAL_TAIL : SERVAL_NORMAL, 0u, 0u};
             CHECK(serval_encoder_emit_repair_batch(
-                      enc, req, batch.data(), batch.size(), max_rep, frames.data(), 27u, &done) == SERVAL_OK);
+                      enc, &req, dst_spans.data(), 27u, frames.data(), &done) == SERVAL_OK);
             CHECK(done == 27u);
 
-            // Drop repairs 25 and 26, feed the first 25 repairs -> all 25 holes MUST recover bit-exact!
+            for (size_t i = 0u; i < 25u; ++i) {
+                rx_spans[i].data = dst_spans[i].data;
+                rx_spans[i].bytes = frames[i].bytes;
+            }
             size_t dec_done = 0u;
             CHECK(serval_decoder_add_repair_batch(
-                      dec, batch.data(), batch.size(), max_rep, frames.data(), 25u, &dec_done) == SERVAL_OK);
+                      dec, rx_spans.data(), 25u, nullptr, &dec_done) == SERVAL_OK);
             CHECK(dec_done == 25u);
 
             uint32_t rec_cnt = 0u;
@@ -295,57 +300,55 @@ void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
     std::printf("[PASS] All 3 x 351 two-loss subsets (1,053/1,053) full rank 25 + 1408 B packet recovery\n");
 }
 
-// 3. Frozen e-bursts, sticky SERVAL_TAIL, non-profile windows W={1, 17, 100, 300, 1000}, residue-concentrated erasures
 void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
-    // Non-profile windows + sticky SERVAL_TAIL -> add_source reset
-    const uint32_t windows[] = {1u, 17u, 64u, 100u, 300u, 1000u};
+    const uint32_t windows[] = {1u, 17u, 64u, 100u, 256u, 300u, 1000u};
     for (uint32_t W : windows) {
-        serval_options_t opts;
-        serval_options_default(&opts);
-        opts.window_packets = W;
-        opts.max_packet_bytes = 96u;  // > 64 -> General engine
-        opts.fixed_size = 1u;
-        opts.max_active_erasures = W;
+        serval_stream_params_t params;
+        serval_decoder_limits_t lim;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        serval_decoder_limits_default(&lim);
+        params.window_packets = W;
+        params.max_packet_bytes = 96u;
+        params.framing = SERVAL_FIXED_SIZE;
+        lim.max_active_erasures = W;
 
-        size_t ews = 0u, dws = 0u, max_rep = 0u;
-        CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-        CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
-        CHECK(serval_repair_max_bytes(&opts, &max_rep) == SERVAL_OK && max_rep == 104u);
-
-        void* ebuf = alloc_aligned64(ews);
-        void* dbuf = alloc_aligned64(dws);
+        CHECK(serval_plan(&params, &lim, &plan) == SERVAL_OK && plan.max_repair_bytes == 104u);
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
         serval_encoder_t* enc = nullptr;
         serval_decoder_t* dec = nullptr;
-        CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
-        CHECK(serval_decoder_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, &lim, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
 
         const uint32_t burst = (W <= 64u) ? W : 64u;
         for (uint32_t s = 0u; s < W; ++s) {
             uint8_t p[96]{};
             std::memcpy(p, &s, sizeof(s));
             p[95] = static_cast<uint8_t>(s * 5u + 3u);
-            CHECK(serval_encoder_add_source(enc, s, SERVAL_HIGH, p, sizeof(p)) == SERVAL_OK);
+            CHECK(serval_encoder_add_source(enc, p, sizeof(p), SERVAL_HIGH, nullptr) == SERVAL_OK);
             if (s + burst < W) {
-                CHECK(serval_decoder_add_source(dec, s, SERVAL_HIGH, p, sizeof(p)) == SERVAL_OK);
+                CHECK(serval_decoder_add_source(dec, s, p, sizeof(p), SERVAL_HIGH) == SERVAL_OK);
             }
         }
 
-        // First emit SERVAL_TAIL, then SERVAL_NORMAL at the same frozen endpoint -> sticky tail MUST stay Cauchy (bit 63 == 1)!
         uint8_t wire[104]{};
         serval_frame_t frame{};
-        CHECK(serval_encoder_emit_repair(enc, serval_request_t{SERVAL_TAIL, 0u, 0u}, wire, sizeof(wire), &frame) == SERVAL_OK);
+        const serval_request_t req_tail{SERVAL_TAIL, 0u, 0u};
+        const serval_request_t req_norm{SERVAL_NORMAL, 0u, 0u};
+        CHECK(serval_encoder_emit_repair(enc, &req_tail, wire, sizeof(wire), &frame) == SERVAL_OK);
         CHECK((load_be64(wire) >> 63u) == 1u);
-        CHECK(serval_decoder_add_repair(dec, frame.end, wire, frame.bytes) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, wire, frame.bytes) == SERVAL_OK);
 
         for (uint32_t k = 1u; k < burst; ++k) {
-            CHECK(serval_encoder_emit_repair(enc, serval_request_t{SERVAL_NORMAL, 0u, 0u}, wire, sizeof(wire), &frame) == SERVAL_OK);
-            CHECK((load_be64(wire) >> 63u) == 1u);  // sticky Cauchy until next add_source!
-            const serval_status_t st = serval_decoder_add_repair(dec, frame.end, wire, frame.bytes);
+            CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+            CHECK((load_be64(wire) >> 63u) == 1u);
+            const serval_status_t st = serval_decoder_add_repair(dec, wire, frame.bytes);
             if (st == SERVAL_DRAIN) {
                 uint8_t out[96]{};
                 serval_packet_t pkt{};
                 while (serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_OK) {}
-                CHECK(serval_decoder_add_repair(dec, frame.end, wire, frame.bytes) == SERVAL_OK);
+                CHECK(serval_decoder_add_repair(dec, wire, frame.bytes) == SERVAL_OK);
             } else {
                 CHECK(st == SERVAL_OK);
             }
@@ -362,11 +365,18 @@ void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
         }
         CHECK(popped == burst);
 
-        // On profile window W=64, adding a new source unfreezes tail_sticky so rolling resumes (bit 63 == 0)!
-        if (W == 64u) {
+        // S-11: Verify 5 SERVAL_NORMAL repairs (4 rolling + 1 Cauchy overflow) do NOT latch tail_mode!
+        if (W == 64u || W == 256u) {
             uint8_t p[96]{7};
-            CHECK(serval_encoder_add_source(enc, W, SERVAL_HIGH, p, sizeof(p)) == SERVAL_OK);
-            CHECK(serval_encoder_emit_repair(enc, serval_request_t{SERVAL_NORMAL, 0u, 0u}, wire, sizeof(wire), &frame) == SERVAL_OK);
+            CHECK(serval_encoder_add_source(enc, p, sizeof(p), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+                CHECK((load_be64(wire) >> 63u) == 0u);
+            }
+            CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+            CHECK((load_be64(wire) >> 63u) == 1u);
+            CHECK(serval_encoder_add_source(enc, p, sizeof(p), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
             CHECK((load_be64(wire) >> 63u) == 0u);
         }
 
@@ -378,21 +388,21 @@ void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
 
     // Concentrated erasures sharing residue mod 15, 85, and 255 at W=4096
     {
-        serval_options_t opts;
-        serval_options_default(&opts);
-        opts.window_packets = 4096u;
-        opts.max_packet_bytes = 68u;
-        opts.fixed_size = 1u;
-        size_t ews = 0u, dws = 0u;
-        CHECK(serval_encoder_workspace_bytes(&opts, &ews) == SERVAL_OK);
-        CHECK(serval_decoder_workspace_bytes(&opts, &dws) == SERVAL_OK);
-        void* ebuf = alloc_aligned64(ews);
-        void* dbuf = alloc_aligned64(dws);
+        serval_stream_params_t params;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        params.window_packets = 4096u;
+        params.max_packet_bytes = 68u;
+        params.framing = SERVAL_FIXED_SIZE;
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
         serval_encoder_t* enc = nullptr;
         serval_decoder_t* dec = nullptr;
-        CHECK(serval_encoder_create(&opts, ebuf, ews, &enc) == SERVAL_OK);
-        CHECK(serval_decoder_create(&opts, dbuf, dws, &dec) == SERVAL_OK);
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
 
+        const serval_request_t req_norm{SERVAL_NORMAL, 0u, 0u};
         for (uint32_t mod : {15u, 85u, 255u}) {
             CHECK(serval_encoder_reset(enc, mod) == SERVAL_OK);
             CHECK(serval_decoder_reset(dec, mod) == SERVAL_OK);
@@ -400,15 +410,13 @@ void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
             for (uint32_t s = 0u; s < 4096u; ++s) {
                 uint8_t p[68]{};
                 std::memcpy(p, &s, sizeof(s));
-                CHECK(serval_encoder_add_source(enc, s, SERVAL_HIGH, p, sizeof(p)) == SERVAL_OK);
+                CHECK(serval_encoder_add_source(enc, p, sizeof(p), SERVAL_HIGH, nullptr) == SERVAL_OK);
                 if ((s % mod) == 7u && dropped < 16u) {
                     ++dropped;
                 } else {
-                    CHECK(serval_decoder_add_source(dec, s, SERVAL_HIGH, p, sizeof(p)) == SERVAL_OK);
+                    CHECK(serval_decoder_add_source(dec, s, p, sizeof(p), SERVAL_HIGH) == SERVAL_OK);
                 }
             }
-            // Emit 20 hybrid repairs (4 rolling + 16 Cauchy; rolling rows may be dependent on same-residue holes,
-            // so 16 Cauchy overflow rows guarantee full rank 16!)
             uint8_t wire[76]{};
             serval_frame_t frame{};
             uint32_t rec = 0u;
@@ -423,11 +431,11 @@ void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
                 }
             };
             for (uint32_t r = 0u; r < dropped + 4u; ++r) {
-                CHECK(serval_encoder_emit_repair(enc, serval_request_t{SERVAL_NORMAL, 0u, 0u}, wire, sizeof(wire), &frame) == SERVAL_OK);
-                serval_status_t st = serval_decoder_add_repair(dec, frame.end, wire, frame.bytes);
+                CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+                serval_status_t st = serval_decoder_add_repair(dec, wire, frame.bytes);
                 if (st == SERVAL_DRAIN) {
                     drain_mod();
-                    st = serval_decoder_add_repair(dec, frame.end, wire, frame.bytes);
+                    st = serval_decoder_add_repair(dec, wire, frame.bytes);
                 }
                 CHECK(st == SERVAL_OK || st == SERVAL_DEPENDENT);
                 drain_mod();
@@ -441,7 +449,7 @@ void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
         std::free(dbuf);
     }
 
-    std::printf("[PASS] Frozen bursts, sticky SERVAL_TAIL, non-profile windows, and residue-concentrated erasures\n");
+    std::printf("[PASS] Frozen bursts, sticky SERVAL_TAIL, S-11 non-latching NORMAL, non-profile windows, and residue erasures\n");
 }
 
 }  // namespace

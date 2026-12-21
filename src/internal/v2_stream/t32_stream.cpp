@@ -1497,7 +1497,7 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
 
     for (uint64_t s = win_start; s < win_end; ++s) {
         const uint32_t z = (lbl ^ y_s) & 127u;
-        const uint8_t  c8  = kTinyTables.marker_inv_aes[z];
+        const uint8_t  c8  = kTinyTables.marker_inv_gf8[z];
         const uint32_t cur_rslot = rslot;
         if (++rslot == ring_cap) rslot = 0u;
         y_s = (y_s + 1u) & w_mask;
@@ -1592,9 +1592,15 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             min_body_v = slot_v;
             min_body_z = static_cast<uint8_t>(z);
         }
-        flag_unk_vars[flag_unk_cnt] = slot_v;
-        flag_unk_coeff[flag_unk_cnt] = c8;
-        ++flag_unk_cnt;
+        if (dec->opts.max_source_bytes < kT32BodyBytes || dec->opts.fixed_size != 0u) {
+            if (dec->opts.fixed_size != 0u && dec->opts.max_source_bytes == kT32BodyBytes) {
+                stage_marker = static_cast<uint8_t>(stage_marker ^ c8);
+            }
+        } else {
+            flag_unk_vars[flag_unk_cnt] = slot_v;
+            flag_unk_coeff[flag_unk_cnt] = c8;
+            ++flag_unk_cnt;
+        }
     }
 
     // Fast O(1) direct-solve path when solver is empty and 0 or 1 unknowns exist in window!
@@ -1629,12 +1635,21 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             return SERVAL_STATUS_INCONSISTENT_EQUATION;
         }
         // new_var_cnt == 1u: exact 1-unknown direct transactional solve!
-        const uint8_t c8 = flag_unk_coeff[0];
-        if (stage_marker != 0u && stage_marker != c8) {
-            ++dec->stats.inconsistent_rejected;
-            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        uint8_t fval = 0u;
+        if (flag_unk_cnt == 0u) {
+            if (stage_marker != 0u) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            fval = (dec->opts.fixed_size != 0u && dec->opts.max_source_bytes == kT32BodyBytes) ? 1u : 0u;
+        } else {
+            const uint8_t c8 = flag_unk_coeff[0];
+            if (stage_marker != 0u && stage_marker != c8) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            fval = (stage_marker != 0u) ? 1u : 0u;
         }
-        const uint8_t fval = (stage_marker != 0u) ? 1u : 0u;
         std::memcpy(dec->stage_body_rhs, body, kT32BodyBytes);
         if (known_cnt > 0u) {
             batch_matmul_gf32_64b_indexed(*dec->kt, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
@@ -2126,17 +2141,28 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
     }
 
     // Register newly introduced variables.
+    const bool cfg_det_flag = (dec->opts.max_source_bytes < kT32BodyBytes || dec->opts.fixed_size != 0u);
+    const uint8_t cfg_var_flags = cfg_det_flag
+        ? static_cast<uint8_t>(kVarActive | kVarFlagSolved |
+                               ((dec->opts.fixed_size != 0u && dec->opts.max_source_bytes == kT32BodyBytes)
+                                    ? kVarFlagVal
+                                    : 0u))
+        : kVarActive;
     for (uint32_t k = 0u; k < new_var_cnt; ++k) {
         const uint16_t slot_v = new_var_slots[k];
         dec->var_meta[slot_v].seq = new_var_seqs[k];
         dec->var_meta[slot_v].body_piv_row = kInvalidU16;
-        dec->var_meta[slot_v].flags = kVarActive;
+        dec->var_meta[slot_v].flags = cfg_var_flags;
         dec->var_meta[slot_v].body_slot = kInvalidU8;
         bit128_set(dec->active_vars_mask, slot_v);
         ++dec->active_vars;
     }
 
     // Commit staged flag RREF (sparse copy!).
+    if (flag_unk_cnt == 0u && stage_marker != 0u) {
+        ++dec->stats.inconsistent_rejected;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
     if (flag_unk_cnt > 0u) {
         copy_active_flag_rows(dec->flag_mat, dec->stage_flag_mat, dec->flag_row_words, stage_flag_active);
         dec->flag_active = stage_flag_active;
@@ -2499,16 +2525,27 @@ serval_status_t t32_encoder_emit_repair(T32Encoder* enc,
         const uint32_t cnt = static_cast<uint32_t>(enc->next_seq - win_lo);
         const uint8_t* srcs[128];
         uint8_t z_idx[128];
-        uint32_t phys = static_cast<uint32_t>(win_lo & static_cast<uint64_t>(enc->p_phys - 1u));
-        const uint32_t w_mask = enc->p_phys - 1u;
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            const uint32_t z = (lbl ^ phys) & 127u;
-            srcs[i] = enc->ring_bodies + static_cast<size_t>(phys) * kT32BodyBytes;
-            z_idx[i] = static_cast<uint8_t>(z);
-            if (enc->ring_tags[phys].flag != 0u) {
-                marker = static_cast<uint8_t>(marker ^ kTinyTables.marker_inv_aes[z]);
+        if (SERVAL_LIKELY(cnt == enc->p_phys)) {
+            for (uint32_t p = 0u; p < cnt; ++p) {
+                const uint32_t z = (lbl ^ p) & 127u;
+                srcs[p] = enc->ring_bodies + static_cast<size_t>(p) * kT32BodyBytes;
+                z_idx[p] = static_cast<uint8_t>(z);
+                if (enc->ring_tags[p].flag != 0u) {
+                    marker = static_cast<uint8_t>(marker ^ kTinyTables.marker_inv_gf8[z]);
+                }
             }
-            phys = (phys + 1u) & w_mask;
+        } else {
+            uint32_t phys = static_cast<uint32_t>(win_lo & static_cast<uint64_t>(enc->p_phys - 1u));
+            const uint32_t w_mask = enc->p_phys - 1u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t z = (lbl ^ phys) & 127u;
+                srcs[i] = enc->ring_bodies + static_cast<size_t>(phys) * kT32BodyBytes;
+                z_idx[i] = static_cast<uint8_t>(z);
+                if (enc->ring_tags[phys].flag != 0u) {
+                    marker = static_cast<uint8_t>(marker ^ kTinyTables.marker_inv_gf8[z]);
+                }
+                phys = (phys + 1u) & w_mask;
+            }
         }
         batch_matmul_gf32_64b_indexed(*enc->kt, out_wire + 2u, srcs, z_idx, cnt, /*accumulate=*/false);
     } else {
@@ -3122,20 +3159,34 @@ serval_status_t t32_decoder_add_repair(T32Decoder* dec,
 }
 
 serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
-                                            uint64_t newest_seq,
                                             const uint8_t* wire_data,
                                             size_t wire_bytes) noexcept {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kT32DecMagicTag || wire_data == nullptr)) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
     if (SERVAL_UNLIKELY(wire_bytes != kT32WireBytes)) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
-    if (SERVAL_UNLIKELY(newest_seq == std::numeric_limits<uint64_t>::max())) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if ((wire_data[0] & 0x80u) == 0u ||
-        wire_data[1] != static_cast<uint8_t>((newest_seq + 1u) & 0xFFu)) {
+    if ((wire_data[0] & 0x80u) == 0u) {
         ++dec->stats.inconsistent_rejected;
         return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
+    const uint8_t end_lo8 = wire_data[1];
+    uint64_t win_end = 0u;
+    if (!dec->has_any_event) {
+        win_end = (end_lo8 == 0u) ? 256ULL : static_cast<uint64_t>(end_lo8);
+    } else {
+        const uint64_t ref_end = dec->high_end;
+        const uint32_t udelta =
+            static_cast<uint32_t>(static_cast<uint8_t>(end_lo8 - static_cast<uint8_t>(ref_end & 0xFFu)));
+        if (udelta <= 160u) {
+            win_end = ref_end + static_cast<uint64_t>(udelta);
+        } else {
+            const uint64_t back = static_cast<uint64_t>(256u - udelta);
+            win_end = (ref_end > back) ? (ref_end - back) : (ref_end + static_cast<uint64_t>(udelta));
+        }
+    }
+    const uint64_t newest_seq = win_end - 1u;
     const uint64_t lbl = static_cast<uint64_t>(wire_data[0] & 0x7Fu);
     bool deferred = false;
     const serval_status_t st = ingest_t32_repair_core(
@@ -3203,7 +3254,7 @@ serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
     const T32DelivEntry& e = dec->deliv_q[dec->deliv_head];
     *out_seq = e.seq;
     *out_bytes = static_cast<size_t>(e.pkt_len);
-    if (out_data == nullptr || out_cap < static_cast<size_t>(e.pkt_len)) {
+    if ((e.pkt_len > 0u && out_data == nullptr) || out_cap < static_cast<size_t>(e.pkt_len)) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
 
@@ -3232,6 +3283,24 @@ serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
         t32_auto_project_post_commit(dec);
         replay_t32_deferred(dec);
     }
+    return SERVAL_STATUS_OK;
+}
+
+serval_status_t t32_decoder_peek_recovered(const T32Decoder* dec,
+                                           serval_packet_t* out_pkt) noexcept {
+    if (dec == nullptr || dec->magic != kT32DecMagicTag || out_pkt == nullptr) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (dec->deliv_count == 0u) {
+        out_pkt->seq = 0u;
+        out_pkt->bytes = 0u;
+        out_pkt->priority = SERVAL_HIGH;
+        return SERVAL_STATUS_NEED_MORE_PACKETS;
+    }
+    const T32DelivEntry& e = dec->deliv_q[dec->deliv_head];
+    out_pkt->seq = e.seq;
+    out_pkt->bytes = static_cast<uint32_t>(e.pkt_len);
+    out_pkt->priority = SERVAL_HIGH;
     return SERVAL_STATUS_OK;
 }
 

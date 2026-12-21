@@ -7,10 +7,9 @@
 // Key ARM64 / Neoverse-V2 optimizations:
 //   - FEAT_SHA3 (`veor3q_u8` 3-way XOR) fusion across all nibble-LUT & PMULL leaves
 //     when compiled in the runtime-dispatched `+sha3` leaf TU.
-//   - Native 8-byte `vmull_p8` (`poly8x8_t -> poly16x8_t`) deferred mod-0x11D reduction
-//     for T64 (`tiny_dot_gf64_64b*`, `tiny_scale_gf64_64b`) with 16B-aligned `Tw32Pad`
-//     vector loads + `vdup_laneq_u8` lane broadcasts: 7 vector loads/pkt (down from 58!),
-//     0 LUT loads in the packet loop, 0 Q-register stack spills!
+//   - Native 16-byte `vmull_p8` + `vmull_high_p8` delayed mod-0x11D reduction across
+//     GF(2^16) (`stream_dot_gf16_1dst`, `stream_m2_eval_cache*`, `stream_m2_rebuild_chunk`)
+//     with 1 reduction per destination plane instead of per source, 0 Q-register stack spills!
 //   - Native 16-byte `vmull_p8` + `vmull_high_p8` deferred mod-0x11D reduction for T32
 //     (`tiny_dot_gf32_64b*`, `tiny_scale_gf32_64b`) and multi-source GF(2^32) dot products
 //     (`stream_dot_gf32_1dst` with >= 2 active sources): 5 vector loads/pkt, 1 reduction
@@ -436,13 +435,14 @@ static SERVAL_NOINLINE void arm64_stream_dot_gf32_pmull_batch(
     const Arm64Dot32Term* terms32,
     uint32_t n_terms32,
     size_t q,
+    size_t q_len,
     bool accumulate) noexcept {
     const size_t q2 = q * 2u;
     const size_t q3 = q * 3u;
     const uint32_t n_terms_all = n_terms8 + n_terms16 + n_terms32;
 
     size_t off = 0u;
-    for (; off + 16u <= q; off += 16u) {
+    for (; off + 16u <= q_len; off += 16u) {
         uint8x16_t x0, x2, x1, x3;
         if (n_terms_all > 0u) {
             uint8x16_t y0_lo = vdupq_n_u8(0u), y0_hi = vdupq_n_u8(0u);
@@ -569,7 +569,7 @@ static SERVAL_NOINLINE void arm64_stream_dot_gf32_pmull_batch(
         }
     };
 
-    for (; off < q; ++off) {
+    for (; off < q_len; ++off) {
         uint8_t o0 = accumulate ? dst[off] : 0u;
         uint8_t o2 = accumulate ? dst[q + off] : 0u;
         uint8_t o1 = accumulate ? dst[q2 + off] : 0u;
@@ -677,7 +677,242 @@ static inline void arm64_stream_dot_gf32_1dst(uint8_t* dst,
                                           terms8, n_terms8,
                                           terms16, n_terms16,
                                           terms32, n_terms32,
-                                          q, acc_cur);
+                                          q, q, acc_cur);
+        acc_cur = true;
+        any_written = true;
+    }
+    if (!any_written && !accumulate) {
+        std::memset(dst, 0, coded_bytes);
+    }
+}
+
+static inline void arm64_stream_uep_dot_gf32_1dst(uint8_t* dst,
+                                                  const uint8_t* const* srcs,
+                                                  const uint32_t* coeffs,
+                                                  uint32_t cnt,
+                                                  size_t plane_stride,
+                                                  size_t q_simd,
+                                                  bool accumulate) noexcept {
+    if (q_simd == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) {
+            for (uint32_t p = 0u; p < 4u; ++p) std::memset(dst + p * plane_stride, 0, q_simd);
+        }
+        return;
+    }
+    if (cnt == 1u) {
+        vec_mul_gf32_c32_slab<Arm64NibbleOps>(dst, srcs[0], plane_stride, q_simd, coeffs[0], accumulate);
+        return;
+    }
+    bool has_dst_alias = false;
+    uint32_t dst_c = accumulate ? 1u : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            has_dst_alias = true;
+            dst_c ^= coeffs[i];
+        }
+    }
+    if (has_dst_alias) {
+        if (dst_c == 0u) {
+            accumulate = false;
+        } else {
+            if (dst_c != 1u) {
+                vec_mul_gf32_c32_slab<Arm64NibbleOps>(dst, dst, plane_stride, q_simd, dst_c, false);
+            }
+            accumulate = true;
+        }
+    }
+    static constexpr uint32_t kBatch = 32u;
+    bool acc_cur = accumulate;
+    bool any_written = false;
+    for (uint32_t i0 = 0u, end = 0u; i0 < cnt; i0 = end) {
+        end = (cnt - i0 > kBatch) ? (i0 + kBatch) : cnt;
+        const uint8_t* unit_srcs[kBatch];
+        Arm64Dot32Term terms8[kBatch];
+        Arm64Dot32Term terms16[kBatch];
+        Arm64Dot32Term terms32[kBatch];
+        uint32_t n_unit = 0u, n_terms8 = 0u, n_terms16 = 0u, n_terms32 = 0u;
+        uint32_t single_c = 0u;
+        const uint8_t* single_sp = nullptr;
+        for (uint32_t i = i0; i < end; ++i) {
+            const uint32_t c = coeffs[i];
+            if (c == 0u || srcs[i] == dst) continue;
+            single_c = c;
+            single_sp = srcs[i];
+            if (c == 1u) {
+                unit_srcs[n_unit++] = srcs[i];
+            } else {
+                const Tw32Entry e = make_tw32_rt(c);
+                Arm64Dot32Term* tp = ((c >> 8u) == 0u)
+                                         ? &terms8[n_terms8++]
+                                         : (((c >> 16u) == 0u) ? &terms16[n_terms16++] : &terms32[n_terms32++]);
+                std::memset(tp->k, 0, 16u);
+                for (uint32_t m = 0u; m < 9u; ++m) tp->k[m] = e.k[m];
+                tp->sp = srcs[i];
+            }
+        }
+        const uint32_t n_active = n_unit + n_terms8 + n_terms16 + n_terms32;
+        if (n_active == 0u) continue;
+        if (n_active == 1u && i0 == 0u && end == cnt) {
+            vec_mul_gf32_c32_slab<Arm64NibbleOps>(dst, single_sp, plane_stride, q_simd, single_c, acc_cur);
+            return;
+        }
+        arm64_stream_dot_gf32_pmull_batch(dst, unit_srcs, n_unit,
+                                          terms8, n_terms8,
+                                          terms16, n_terms16,
+                                          terms32, n_terms32,
+                                          plane_stride, q_simd, acc_cur);
+        acc_cur = true;
+        any_written = true;
+    }
+    if (!any_written && !accumulate) {
+        for (uint32_t p = 0u; p < 4u; ++p) std::memset(dst + p * plane_stride, 0, q_simd);
+    }
+}
+
+struct alignas(16) Arm64Dot16Term {
+    uint8_t k[16];
+    const uint8_t* sp;
+};
+
+static SERVAL_NOINLINE void arm64_stream_dot_gf16_pmull_batch(
+    uint8_t* dst,
+    const uint8_t* const* unit_srcs,
+    uint32_t n_unit,
+    const Arm64Dot16Term* terms8,
+    uint32_t n_terms8,
+    const Arm64Dot16Term* terms16,
+    uint32_t n_terms16,
+    size_t half,
+    bool accumulate) noexcept {
+    const uint32_t n_terms_all = n_terms8 + n_terms16;
+    size_t off = 0u;
+    for (; off + 16u <= half; off += 16u) {
+        uint8x16_t x0, x1;
+        if (n_terms_all > 0u) {
+            uint8x16_t y0_lo = vdupq_n_u8(0u), y0_hi = vdupq_n_u8(0u);
+            uint8x16_t y1_lo = vdupq_n_u8(0u), y1_hi = vdupq_n_u8(0u);
+            for (uint32_t k = 0u; k < n_terms8; ++k) {
+                const uint8_t* const sp = terms8[k].sp + off;
+                const uint8x16_t tw_v = vld1q_u8(terms8[k].k);
+                const poly8x16_t pc = vreinterpretq_p8_u8(vdupq_laneq_u8(tw_v, 0));
+                arm64_pmull16_acc_c8(y0_lo, y0_hi, vld1q_u8(sp), pc);
+                arm64_pmull16_acc_c8(y1_lo, y1_hi, vld1q_u8(sp + half), pc);
+            }
+            for (uint32_t k = 0u; k < n_terms16; ++k) {
+                const uint8_t* const sp = terms16[k].sp + off;
+                const uint8x16_t tw_v = vld1q_u8(terms16[k].k);
+                const uint8x16_t v0 = vld1q_u8(sp);
+                const uint8x16_t v1 = vld1q_u8(sp + half);
+                uint8x16_t m_lo, m_hi, t_lo, t_hi;
+                arm64_pmull16_lane<0>(v0, tw_v, m_lo, m_hi);
+                arm64_pmull16_lane<1>(v1, tw_v, t_lo, t_hi);
+                y0_lo = arm64_xor3(y0_lo, m_lo, t_lo);
+                y0_hi = arm64_xor3(y0_hi, m_hi, t_hi);
+                arm64_pmull16_lane<2>(veorq_u8(v0, v1), tw_v, t_lo, t_hi);
+                y1_lo = arm64_xor3(y1_lo, m_lo, t_lo);
+                y1_hi = arm64_xor3(y1_hi, m_hi, t_hi);
+            }
+            const NibblePair* red_p = &kNibble.entry[0x1Du];
+#if defined(__GNUC__) || defined(__clang__)
+            asm("" : "+r"(red_p));
+#endif
+            const uint8x16_t red_lo = vld1q_u8(red_p->lo);
+            const uint8x16_t red_hi = vld1q_u8(red_p->hi);
+            const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+            x0 = arm64_reduce_pmull_p8(y0_lo, y0_hi, red_lo, red_hi, mask_0f);
+            x1 = arm64_reduce_pmull_p8(y1_lo, y1_hi, red_lo, red_hi, mask_0f);
+        } else {
+            x0 = vdupq_n_u8(0u);
+            x1 = vdupq_n_u8(0u);
+        }
+        if (accumulate) {
+            x0 = veorq_u8(x0, vld1q_u8(dst + off));
+            x1 = veorq_u8(x1, vld1q_u8(dst + half + off));
+        }
+        for (uint32_t u = 0u; u < n_unit; ++u) {
+            const uint8_t* const sa = unit_srcs[u] + off;
+            x0 = veorq_u8(x0, vld1q_u8(sa));
+            x1 = veorq_u8(x1, vld1q_u8(sa + half));
+        }
+        vst1q_u8(dst + off, x0);
+        vst1q_u8(dst + half + off, x1);
+    }
+    for (; off < half; ++off) {
+        uint8_t o0 = accumulate ? dst[off] : 0u;
+        uint8_t o1 = accumulate ? dst[half + off] : 0u;
+        for (uint32_t u = 0u; u < n_unit; ++u) {
+            const uint8_t* const sa = unit_srcs[u] + off;
+            o0 ^= sa[0];
+            o1 ^= sa[half];
+        }
+        for (uint32_t k = 0u; k < n_terms8; ++k) {
+            const uint8_t c8 = terms8[k].k[0];
+            const uint8_t* const sa = terms8[k].sp + off;
+            o0 ^= gf8_mul_rt(sa[0], c8);
+            o1 ^= gf8_mul_rt(sa[half], c8);
+        }
+        for (uint32_t k = 0u; k < n_terms16; ++k) {
+            const uint8_t* const kk = terms16[k].k;
+            const uint8_t* const sa = terms16[k].sp + off;
+            const uint8_t v0 = sa[0], v1 = sa[half];
+            const uint8_t m = gf8_mul_rt(v0, kk[0]);
+            o0 ^= static_cast<uint8_t>(m ^ gf8_mul_rt(v1, kk[1]));
+            o1 ^= static_cast<uint8_t>(m ^ gf8_mul_rt(static_cast<uint8_t>(v0 ^ v1), kk[2]));
+        }
+        dst[off] = o0;
+        dst[half + off] = o1;
+    }
+}
+
+static inline void arm64_stream_dot_gf16_1dst(uint8_t* dst,
+                                              const uint8_t* const* srcs,
+                                              const uint16_t* coeffs,
+                                              uint32_t cnt,
+                                              size_t coded_bytes,
+                                              bool accumulate) noexcept {
+    if (coded_bytes < 32u || (coded_bytes & 1u) != 0u || cnt <= 1u) {
+        impl_stream_dot_gf16_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+        return;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            impl_stream_dot_gf16_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+            return;
+        }
+    }
+    const size_t half = coded_bytes >> 1u;
+    static constexpr uint32_t kBatch = 32u;
+    bool acc_cur = accumulate;
+    bool any_written = false;
+    for (uint32_t i0 = 0u, end = 0u; i0 < cnt; i0 = end) {
+        end = (cnt - i0 > kBatch) ? (i0 + kBatch) : cnt;
+        const uint8_t* unit_srcs[kBatch];
+        Arm64Dot16Term terms8[kBatch];
+        Arm64Dot16Term terms16[kBatch];
+        uint32_t n_unit = 0u, n_terms8 = 0u, n_terms16 = 0u;
+        for (uint32_t i = i0; i < end; ++i) {
+            const uint16_t c = coeffs[i];
+            if (c == 0u) continue;
+            if (c == 1u) {
+                unit_srcs[n_unit++] = srcs[i];
+            } else if ((c >> 8u) == 0u) {
+                Arm64Dot16Term& tp = terms8[n_terms8++];
+                std::memset(tp.k, 0, 16u);
+                tp.k[0] = static_cast<uint8_t>(c);
+                tp.sp = srcs[i];
+            } else {
+                const Tw32Entry e = make_tw32_rt(static_cast<uint32_t>(c));
+                Arm64Dot16Term& tp = terms16[n_terms16++];
+                std::memset(tp.k, 0, 16u);
+                tp.k[0] = e.k[0];
+                tp.k[1] = e.k[1];
+                tp.k[2] = e.k[2];
+                tp.sp = srcs[i];
+            }
+        }
+        if (n_unit + n_terms8 + n_terms16 == 0u) continue;
+        arm64_stream_dot_gf16_pmull_batch(dst, unit_srcs, n_unit, terms8, n_terms8, terms16, n_terms16, half, acc_cur);
         acc_cur = true;
         any_written = true;
     }

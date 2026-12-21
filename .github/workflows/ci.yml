@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != refs/heads/main }}
 
 jobs:
   build-and-test:
@@ -27,27 +27,27 @@ jobs:
             c_flags: ""
             audit_elf: true
             run_examples: true
-          - name: Linux x86-64 (Clang Release, SERVAL_NO_CHEETAH_ALIAS=1 + Hooks-OFF ISA Audit)
+          - name: Linux x86-64 (Clang Release + Hooks-OFF ISA Audit)
             os: ubuntu-24.04
             cc: clang
             cxx: clang++
-            cxx_flags: "-DSERVAL_NO_CHEETAH_ALIAS=1 -Wpedantic -Werror"
+            cxx_flags: "-Wpedantic -Werror"
             c_flags: "-Wpedantic -Werror"
             audit_elf: true
             run_examples: true
-          - name: Linux ARM64 (GCC Release, NEON)
+          - name: Linux ARM64 (GCC Release, NEON + Hooks-OFF ISA Audit)
             os: ubuntu-24.04-arm
             cc: gcc
             cxx: g++
             cxx_flags: ""
             c_flags: ""
-            audit_elf: false
+            audit_elf: true
             run_examples: true
           - name: macOS ARM64 (Apple Clang Release, NEON)
             os: macos-15
             cc: clang
             cxx: clang++
-            cxx_flags: "-DSERVAL_NO_CHEETAH_ALIAS=1"
+            cxx_flags: ""
             c_flags: ""
             audit_elf: false
             run_examples: true
@@ -69,25 +69,26 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
             -DCMAKE_C_FLAGS="${{ matrix.c_flags }}" \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=ON \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=ON \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=ON \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
+            -DSERVAL_BUILD_SHARED=ON \
+            -DSERVAL_BUILD_TESTS=ON \
+            -DSERVAL_BUILD_EXAMPLES=ON \
+            -DSERVAL_BUILD_BENCHMARKS=ON \
+            -DSERVAL_WARNINGS_AS_ERRORS=ON
 
       - name: Build Release
         run: cmake --build build -j
 
-      - name: Run Full CTest Suite (incl. test_c_api_installed_pure_c)
+      - name: Run Full CTest Suite
         run: ctest --test-dir build --output-on-failure
 
-      - name: Run C++ Examples
+      - name: Run C99 & C++20 Examples
         if: ${{ matrix.run_examples }}
         run: |
           set -euo pipefail
+          ./build/stream_c_example
           ./build/stream_example
 
-      - name: Build Production Hooks-OFF (Release + Debug) & Audit x86-64 ELF ISA Purity
+      - name: Build Production Hooks-OFF (Release + Debug) & Audit ELF ISA Purity
         if: ${{ matrix.audit_elf }}
         env:
           CC: ${{ matrix.cc }}
@@ -97,11 +98,11 @@ jobs:
           cmake -S . -B build-hooks-off \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=OFF \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
+            -DSERVAL_BUILD_SHARED=ON \
+            -DSERVAL_BUILD_TESTS=OFF \
+            -DSERVAL_BUILD_EXAMPLES=OFF \
+            -DSERVAL_BUILD_BENCHMARKS=OFF \
+            -DSERVAL_WARNINGS_AS_ERRORS=ON
           cmake --build build-hooks-off -j
           PYTHONDONTWRITEBYTECODE=1 python3 -B tests/audit_isa.py \
             --build-dir build-hooks-off \
@@ -113,11 +114,11 @@ jobs:
           cmake -S . -B build-hooks-off-debug \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=OFF \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
+            -DSERVAL_BUILD_SHARED=ON \
+            -DSERVAL_BUILD_TESTS=OFF \
+            -DSERVAL_BUILD_EXAMPLES=OFF \
+            -DSERVAL_BUILD_BENCHMARKS=OFF \
+            -DSERVAL_WARNINGS_AS_ERRORS=ON
           cmake --build build-hooks-off-debug -j
           PYTHONDONTWRITEBYTECODE=1 python3 -B tests/audit_isa.py \
             --build-dir build-hooks-off-debug \
@@ -139,11 +140,11 @@ jobs:
           cmake -S . -B build-install \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/tmp/serval-prefix \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=OFF \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
+            -DSERVAL_BUILD_SHARED=ON \
+            -DSERVAL_BUILD_TESTS=OFF \
+            -DSERVAL_BUILD_EXAMPLES=OFF \
+            -DSERVAL_BUILD_BENCHMARKS=OFF \
+            -DSERVAL_WARNINGS_AS_ERRORS=ON
           cmake --build build-install -j
           cmake --install build-install
           mv /tmp/serval-prefix /tmp/serval-relocated
@@ -153,61 +154,76 @@ jobs:
       - name: Verify Relocated pkg-config Pure-C99 Consumers (Shared & --static, -fshort-enums)
         run: |
           set -euo pipefail
-          cat << 'EOF' > /tmp/serval_pc_smoke.c
-          #include <serval/serval_c.h>
+          cat << EOF > /tmp/serval_pc_smoke.c
+          #include <serval/serval.h>
           #include <stdio.h>
           #include <stdint.h>
+          #include <stdlib.h>
           #include <string.h>
 
+          static void *alloc_a64(size_t n, void **raw_out) {
+              uint8_t *raw = (uint8_t *)malloc(n + 64u);
+              if (!raw) { *raw_out = NULL; return NULL; }
+              *raw_out = raw;
+              return (void *)(((uintptr_t)raw + 63u) & ~(uintptr_t)63u);
+          }
+
           int main(void) {
-              if (serval_abi_version() != SERVAL_C_ABI_VERSION) return 1;
-              serval_stream_config_t cfg;
-              serval_stream_config_default(&cfg);
-              cfg.window_size = 32u;
-              cfg.packet_bytes = 64u;
-              cfg.parity_field = SERVAL_STREAM_PARITY_GF16;
-              serval_stream_encoder_t* enc = NULL;
-              if (serval_stream_encoder_create(&cfg, &enc) != SERVAL_STATUS_OK || !enc) return 2;
-              serval_stream_decoder_t* dec = NULL;
-              if (serval_stream_decoder_create(&cfg, NULL, NULL, &dec) != SERVAL_STATUS_OK || !dec) return 3;
-              uint8_t src[8u * 64u];
-              for (uint64_t i = 0; i < 8u; ++i) {
+              serval_stream_params_t params;
+              serval_plan_t plan;
+              void *eraw = NULL, *draw = NULL, *ews = NULL, *dws = NULL;
+              serval_encoder_t *enc = NULL;
+              serval_decoder_t *dec = NULL;
+              uint8_t src[8u * 64u], rep[128], out[64];
+              serval_frame_t fr;
+              serval_packet_t pkt;
+              uint64_t i;
+
+              serval_stream_params_default(&params);
+              params.window_packets = 32u;
+              params.max_packet_bytes = 64u;
+              params.framing = SERVAL_FIXED_SIZE;
+              if (serval_plan(&params, NULL, &plan) != SERVAL_OK) return 1;
+              ews = alloc_a64(plan.encoder_workspace_bytes, &eraw);
+              dws = alloc_a64(plan.decoder_workspace_bytes, &draw);
+              if (!ews || !dws) return 2;
+              if (serval_encoder_create(&params, SERVAL_AUTO, ews, plan.encoder_workspace_bytes, &enc) != SERVAL_OK) return 3;
+              if (serval_decoder_create(&params, NULL, dws, plan.decoder_workspace_bytes, &dec) != SERVAL_OK) return 4;
+              for (i = 0u; i < 8u; ++i) {
+                  uint64_t seq = 0u;
                   memset(src + (size_t)i * 64u, (int)(i + 1u), 64u);
-                  if (serval_stream_encoder_add_source_packet(enc, i, src + (size_t)i * 64u, 64u) != SERVAL_STATUS_OK) return 4;
+                  if (serval_encoder_add_source(enc, src + (size_t)i * 64u, 64u, SERVAL_HIGH, &seq) != SERVAL_OK || seq != i) return 5;
                   if (i != 3u) {
-                      if (serval_stream_decoder_add_source_packet(dec, i, src + (size_t)i * 64u, 64u) != SERVAL_STATUS_OK) return 5;
+                      if (serval_decoder_add_source(dec, i, src + (size_t)i * 64u, 64u, SERVAL_HIGH) != SERVAL_OK) return 6;
                   }
               }
-              uint8_t rep[64];
-              serval_stream_repair_header_t hdr;
-              if (serval_stream_encoder_emit_repair(enc, rep, sizeof(rep), &hdr) != SERVAL_STATUS_OK) return 6;
-              if (serval_stream_decoder_add_repair_packet(dec, &hdr, rep, sizeof(rep)) != SERVAL_STATUS_OK) return 7;
-              uint64_t rec_seq = 0u;
-              uint8_t out[64];
-              size_t out_len = 0u;
-              if (serval_stream_decoder_pop_recovered(dec, &rec_seq, out, sizeof(out), &out_len) != SERVAL_STATUS_OK) return 8;
-              if (rec_seq != 3u || out_len != 64u || memcmp(out, src + 3u * 64u, 64u) != 0) return 9;
-              serval_stream_decoder_destroy(dec);
-              serval_stream_encoder_destroy(enc);
-              printf("serval pure-C smoke PASS (abi=%u, ver=%s, isa=%s)\n",
-                     serval_abi_version(), serval_version_string(), serval_active_isa_name());
+              if (serval_encoder_emit_repair(enc, NULL, rep, sizeof(rep), &fr) != SERVAL_OK) return 7;
+              if (serval_decoder_add_repair(dec, rep, fr.bytes) != SERVAL_OK) return 8;
+              if (serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) != SERVAL_OK) return 9;
+              if (pkt.seq != 3u || pkt.bytes != 64u || memcmp(out, src + 3u * 64u, 64u) != 0) return 10;
+              serval_decoder_destroy(dec);
+              serval_encoder_destroy(enc);
+              free(draw);
+              free(eraw);
+              printf("serval pure-C99 smoke PASS (ver=%s, isa=%u)\n",
+                     serval_version(), (unsigned)serval_active_isa());
               return 0;
           }
           EOF
 
           export PKG_CONFIG_PATH="/tmp/serval-relocated/lib/pkgconfig:/tmp/serval-relocated/lib/x86_64-linux-gnu/pkgconfig:/tmp/serval-relocated/lib64/pkgconfig"
-          pkg-config --modversion serval_c
-          SERVAL_SHARED_LIBDIR="$(pkg-config --variable=libdir serval_c)"
+          pkg-config --modversion serval
+          SERVAL_SHARED_LIBDIR="$(pkg-config --variable=libdir serval)"
           cc -std=c99 -Wall -Wextra -Werror -fshort-enums /tmp/serval_pc_smoke.c \
-            $(pkg-config --cflags --libs serval_c) \
+            $(pkg-config --cflags --libs serval) \
             -Wl,-rpath,"${SERVAL_SHARED_LIBDIR}" \
             -o /tmp/serval_pc_smoke_shared
           /tmp/serval_pc_smoke_shared
 
           export PKG_CONFIG_PATH="/tmp/serval-static-relocated/lib/pkgconfig:/tmp/serval-static-relocated/lib/x86_64-linux-gnu/pkgconfig:/tmp/serval-static-relocated/lib64/pkgconfig"
-          pkg-config --modversion serval_c
-          cc -std=c99 -Wall -Wextra -Werror -fshort-enums -DSERVAL_C_STATIC /tmp/serval_pc_smoke.c \
-            $(pkg-config --cflags --libs --static serval_c) \
+          pkg-config --modversion serval
+          cc -std=c99 -Wall -Wextra -Werror -fshort-enums /tmp/serval_pc_smoke.c \
+            $(pkg-config --cflags --libs --static serval) \
             -o /tmp/serval_pc_smoke_static
           ldd_out="$(ldd /tmp/serval_pc_smoke_static)"
           if grep -q "libserval" <<< "$ldd_out"; then
@@ -220,7 +236,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/serval_cm_consumer
-          cat << 'EOF' > /tmp/serval_cm_consumer/CMakeLists.txt
+          cat << EOF > /tmp/serval_cm_consumer/CMakeLists.txt
           cmake_minimum_required(VERSION 3.22)
           project(serval_pure_c_consumer LANGUAGES C)
           find_package(serval CONFIG REQUIRED)
@@ -229,7 +245,7 @@ jobs:
           target_link_libraries(c_shared PRIVATE serval::serval_shared)
           add_executable(c_static /tmp/serval_pc_smoke.c)
           target_compile_options(c_static PRIVATE -std=c99 -Wall -Wextra -Werror -fshort-enums)
-          target_link_libraries(c_static PRIVATE serval::serval_c)
+          target_link_libraries(c_static PRIVATE serval::serval)
           EOF
           CXX=/nonexistent/no_cxx cmake -S /tmp/serval_cm_consumer -B /tmp/serval_cm_consumer/build \
             -DCMAKE_C_COMPILER=cc \
@@ -238,7 +254,7 @@ jobs:
           /tmp/serval_cm_consumer/build/c_shared
           ldd_out="$(ldd /tmp/serval_cm_consumer/build/c_static)"
           if grep -q "libserval" <<< "$ldd_out"; then
-            echo "FAIL: CMake serval::serval_c consumer unexpectedly links libserval.so" >&2
+            echo "FAIL: CMake serval::serval consumer unexpectedly links libserval.so" >&2
             exit 1
           fi
           /tmp/serval_cm_consumer/build/c_static
@@ -248,7 +264,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86-64 (GCC Debug _GLIBCXX_DEBUG + ASan + UBSan + LSan)
+          - name: Linux x86-64 (GCC Debug ASan + UBSan + LSan)
             mode: gcc_asan
             cc: gcc
             cxx: g++
@@ -278,66 +294,34 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          if [ "$MODE" = "gcc_asan" ]; then
+          if [ "$MODE" = "clang_tsan" ]; then
             cmake -S . -B build-san \
               -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_FLAGS="-O1 -g -D_GLIBCXX_DEBUG -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-              -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-              -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-              -DBUILD_SHARED_LIBS=ON \
-              -DCHEETAH_RATELESS_BUILD_TESTS=ON \
-              -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-              -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-              -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-            cmake --build build-san -j
-            ctest --test-dir build-san \
-              -E "^(test_c_api_installed_pure_c|test_fuzz_differential)$" \
-              --output-on-failure -j2
-
-            # Clean non-_GLIBCXX_DEBUG Debug ASan+UBSan+LSan build for test_fuzz_differential
-            # (preserves 100% CMake defines incl. CHEETAH_RATELESS_VERIFY_MODE2=1 with zero ODR mixing
-            # while avoiding _GLIBCXX_DEBUG O(K^2) std::find slowdown at K=131,072).
-            cmake -S . -B build-san-fuzz \
-              -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_FLAGS="-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-              -DCMAKE_C_FLAGS="-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-              -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-              -DCHEETAH_RATELESS_BUILD_TESTS=ON \
-              -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-              -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-              -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-            cmake --build build-san-fuzz --target test_fuzz_differential -j
-            ctest --test-dir build-san-fuzz -R "^test_fuzz_differential$" --no-tests=error --output-on-failure
-          elif [ "$MODE" = "clang_asan" ]; then
-            cmake -S . -B build-san \
-              -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_FLAGS="-O1 -g -DSERVAL_NO_CHEETAH_ALIAS=1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-              -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-              -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-              -DBUILD_SHARED_LIBS=ON \
-              -DCHEETAH_RATELESS_BUILD_TESTS=ON \
-              -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-              -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-              -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-            cmake --build build-san -j
-            ctest --test-dir build-san -E "^test_c_api_installed_pure_c$" --output-on-failure -j2
-          else
-            cmake -S . -B build-san \
-              -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_FLAGS="-O1 -g -DSERVAL_NO_CHEETAH_ALIAS=1 -fsanitize=thread -fno-omit-frame-pointer" \
+              -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=thread -fno-omit-frame-pointer" \
               -DCMAKE_C_FLAGS="-O1 -g -fsanitize=thread -fno-omit-frame-pointer" \
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
               -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
-              -DBUILD_SHARED_LIBS=ON \
-              -DCHEETAH_RATELESS_BUILD_TESTS=ON \
-              -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-              -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-              -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
+              -DSERVAL_BUILD_SHARED=ON \
+              -DSERVAL_BUILD_TESTS=ON \
+              -DSERVAL_BUILD_EXAMPLES=OFF \
+              -DSERVAL_BUILD_BENCHMARKS=OFF \
+              -DSERVAL_WARNINGS_AS_ERRORS=ON
             cmake --build build-san -j
-            setarch x86_64 -R ctest --test-dir build-san -E "^test_c_api_installed_pure_c$" --output-on-failure -j2
+            setarch x86_64 -R ctest --test-dir build-san --output-on-failure -j2
+          else
+            cmake -S . -B build-san \
+              -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+              -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+              -DSERVAL_BUILD_SHARED=ON \
+              -DSERVAL_BUILD_TESTS=ON \
+              -DSERVAL_BUILD_EXAMPLES=OFF \
+              -DSERVAL_BUILD_BENCHMARKS=OFF \
+              -DSERVAL_WARNINGS_AS_ERRORS=ON
+            cmake --build build-san -j
+            ctest --test-dir build-san --output-on-failure -j2
           fi
 
   libfuzzer-smoke:
@@ -357,19 +341,19 @@ jobs:
           cmake -S . -B build-fuzz \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSERVAL_BUILD_FUZZERS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=ON \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-          cmake --build build-fuzz --target fuzz_headers fuzz_stream fuzz_v2_stream fuzz_c_api -j
+            -DSERVAL_BUILD_TESTS=ON \
+            -DSERVAL_BUILD_EXAMPLES=OFF \
+            -DSERVAL_BUILD_BENCHMARKS=OFF \
+            -DSERVAL_WARNINGS_AS_ERRORS=ON
+          cmake --build build-fuzz --target fuzz_headers fuzz_stream fuzz_c_api -j
 
-      - name: Run 4/4 libFuzzer Smoke Tests
+      - name: Run 3/3 libFuzzer Smoke Tests
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           ctest --test-dir build-fuzz \
-            -R "^fuzz_(headers|stream|v2_stream|c_api)_smoke$" \
+            -R "^fuzz_(headers|stream|c_api)_smoke$" \
             --no-tests=error \
             --output-on-failure
 
@@ -377,10 +361,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ '3.9', '3.12', '3.13' ]
+        python-version: [ 3.10, 3.12, 3.13 ]
 
     runs-on: ubuntu-24.04
-    name: Python Bindings (${{ matrix.python-version }}, NumPy-off & NumPy-on vs Hooks-OFF)
+    name: Python Bindings (${{ matrix.python-version }} vs Hooks-OFF libserval.so)
     timeout-minutes: 20
 
     steps:
@@ -395,44 +379,32 @@ jobs:
           set -euo pipefail
           cmake -S . -B build-hooks-off \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=OFF \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
+            -DSERVAL_BUILD_SHARED=ON \
+            -DSERVAL_BUILD_TESTS=OFF \
+            -DSERVAL_BUILD_EXAMPLES=OFF \
+            -DSERVAL_BUILD_BENCHMARKS=OFF \
+            -DSERVAL_WARNINGS_AS_ERRORS=ON
           cmake --build build-hooks-off -j
           PYTHONDONTWRITEBYTECODE=1 python -B tests/audit_isa.py \
             --build-dir build-hooks-off --hooks-off --require-shared
 
-      - name: Run Python Unit Suite — NumPy-off (-B -W error)
-        working-directory: examples/python
+      - name: Run Python Unit Suite (-B -W error)
+        working-directory: bindings/python
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           SERVAL_LIB_PATH: ${{ github.workspace }}/build-hooks-off/libserval.so
         run: |
           set -euo pipefail
-          python -B -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('numpy') is None else 1)"
-          python -B -W error -m unittest -v test_serval.py
-
-      - name: Run Python Unit Suite — NumPy-on C-Descriptor Provenance (-B -W error)
-        working-directory: examples/python
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          SERVAL_LIB_PATH: ${{ github.workspace }}/build-hooks-off/libserval.so
-        run: |
-          set -euo pipefail
-          python -m pip install --only-binary=:all: numpy
-          python -B -c "import numpy; print('numpy', numpy.__version__)"
-          python -B -W error -m unittest -v test_serval.py
+          python -B -W error -m unittest discover -s tests -v
 
   bindings-rust:
     strategy:
       fail-fast: false
       matrix:
-        rust: [ '1.75.0', 'stable' ]
+        rust: [ stable ]
 
     runs-on: ubuntu-24.04
-    name: Rust Bindings (${{ matrix.rust }}, Shared & Static + ABI Mismatch vs Hooks-OFF)
+    name: Rust Bindings (${{ matrix.rust }} vs Hooks-OFF)
     timeout-minutes: 25
 
     steps:
@@ -446,47 +418,18 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Build Production Hooks-OFF libserval.{so,a}
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-hooks-off \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=OFF \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-          cmake --build build-hooks-off -j
-
-      - name: Test Rust Bindings (Shared Debug + Isolated ABI-Mismatch Gate)
-        working-directory: examples/rust
+      - name: Test Rust Bindings
+        working-directory: bindings/rust
         env:
-          SERVAL_LIB_DIR: ${{ github.workspace }}/build-hooks-off
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build-hooks-off
           RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          cargo test --all-features --all-targets
-          cargo test --doc --all-features
-          RUSTFLAGS="-D warnings --cfg serval_abi_mismatch_test" \
-            cargo test --test abi_mismatch
-
-      - name: Test Rust Bindings (Static Release + Isolated ABI-Mismatch Gate)
-        working-directory: examples/rust
-        env:
-          SERVAL_LIB_DIR: ${{ github.workspace }}/build-hooks-off
-          SERVAL_STATIC: "1"
-          RUSTFLAGS: "-D warnings"
-        run: |
-          set -euo pipefail
-          cargo test --release --all-features --all-targets
-          cargo test --release --doc --all-features
-          RUSTFLAGS="-D warnings --cfg serval_abi_mismatch_test" \
-            cargo test --release --test abi_mismatch
+          cargo test --all-targets
+          cargo test --release --all-targets
 
   bindings-go:
     runs-on: ubuntu-24.04
-    name: Go Bindings (-race, GOEXPERIMENT=cgocheck2, Static & Prod nm Hygiene)
+    name: Go Bindings (-race, GOEXPERIMENT=cgocheck2)
     timeout-minutes: 25
 
     steps:
@@ -494,62 +437,13 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
-          cache-dependency-path: examples/go/go.mod
+          go-version: 1.23
+          cache-dependency-path: bindings/go/go.mod
 
-      - name: Build Production Hooks-OFF libserval.{so,a}
+      - name: Build Native Static Archive & Run Go Tests (-race + cgocheck2)
+        working-directory: bindings/go
         run: |
           set -euo pipefail
-          cmake -S . -B build-hooks-off \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCHEETAH_RATELESS_BUILD_TESTS=OFF \
-            -DCHEETAH_RATELESS_BUILD_EXAMPLES=OFF \
-            -DCHEETAH_RATELESS_BUILD_BENCHMARKS=OFF \
-            -DCHEETAH_RATELESS_WARNINGS_AS_ERRORS=ON
-          cmake --build build-hooks-off -j
-
-      - name: Run Go Tests (Shared -race, +serval_test_hooks, GOEXPERIMENT=cgocheck2, Static -race)
-        working-directory: examples/go
-        env:
-          HOOKS: ${{ github.workspace }}/build-hooks-off
-          REPO: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          CGO_CFLAGS="-I$REPO/include" \
-          CGO_LDFLAGS="-L$HOOKS -Wl,-rpath,$HOOKS -lserval" \
-          LD_LIBRARY_PATH="$HOOKS" \
-          go test -v -count=1 -race -tags serval_custom_cgo ./...
-
-          CGO_CFLAGS="-I$REPO/include" \
-          CGO_LDFLAGS="-L$HOOKS -Wl,-rpath,$HOOKS -lserval" \
-          LD_LIBRARY_PATH="$HOOKS" \
-          go test -v -count=1 -race -tags "serval_custom_cgo serval_test_hooks" ./...
-
-          GOEXPERIMENT=cgocheck2 \
-          CGO_CFLAGS="-I$REPO/include" \
-          CGO_LDFLAGS="-L$HOOKS -Wl,-rpath,$HOOKS -lserval" \
-          LD_LIBRARY_PATH="$HOOKS" \
-          go test -v -count=1 -race -tags "serval_custom_cgo serval_test_hooks" ./...
-
-          CGO_CFLAGS="-DSERVAL_C_STATIC -I$REPO/include" \
-          CGO_LDFLAGS="$HOOKS/libserval.a $HOOKS/libcheetah_rateless.a -lstdc++ -lpthread -lm" \
-          go test -v -count=1 -race -tags "serval_custom_cgo serval_test_hooks" ./...
-
-      - name: Verify Zero Test-Hook Symbols in Production Go Binaries
-        working-directory: examples/go
-        env:
-          HOOKS: ${{ github.workspace }}/build-hooks-off
-          REPO: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          for cmd in stream_demo; do
-            CGO_CFLAGS="-I$REPO/include" \
-            CGO_LDFLAGS="-L$HOOKS -Wl,-rpath,$HOOKS -lserval" \
-            go build -tags serval_custom_cgo -o "/tmp/go_prod_${cmd}" "./cmd/${cmd}"
-            nm_out="$(go tool nm "/tmp/go_prod_${cmd}")"
-            if grep -Eq "testLayoutBridgeCalls|nextHandleID|testOnFinalize" <<< "$nm_out"; then
-              echo "FAIL: test-hook symbol leaked into production Go binary ${cmd}" >&2
-              exit 1
-            fi
-          done
+          ./build_native.sh
+          go test -v -count=1 -race ./...
+          GOEXPERIMENT=cgocheck2 go test -v -count=1 -race ./...

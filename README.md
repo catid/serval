@@ -8,8 +8,8 @@
 
 Traditional block codes pause to gather a batch of packets before sending parity, while naive sliding-window codes re-scan thousands of old packets for every repair. Serval eliminates both bottlenecks behind one unified `serval_*` / `serval::` API, routing regimes in strict precedence (**Priority** $`\to`$ **Tiny** $`\to`$ **General**):
 
-- **Hybrid rolling summaries + sticky Cauchy overflow:** On the six rolling profile windows (`W in {64, 128, 1024, 4096, 8192, 16384}`), the sender maintains compact odd-order DFT bins and four moving-origin polynomial moments over `GF(2^8)` (`0x11D`) stacked to `GF(2^32)`. Emitting more than `min(4, E, W)` repairs on a stationary window, configuring a non-profile window width, or explicitly requesting `SERVAL_TAIL` for a frozen-window tail or blackout burst emits top-bit-separated `GF(2^32)` Cauchy equations (`2^31` ordinal budget, configurable `max_active_erasures <= 16,384`).
-- **Built-in 3-tier priority media & automatic tiny-packet framing:** Setting `enable_priority = 1` (`16 <= W <= 256`, `1 <= max_packet_bytes <= 16,383`) tags variable-length media packets (`0..max_packet_bytes`) as `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` without padding (`20 B` `CRC-16/CCITT`-protected support header) and recovers `SERVAL_HIGH` keyframes first via an incremental H-first Schur solver — using `15`-row `GF(2^8)` normalized Cauchy when `W <= 240` under default pending-repair settings (`W + 2 * effective_pending_repairs <= 240`) with automatic lossless `GF(2^8) -> GF(2^32)` promotion on `SERVAL_TAIL` or 15-row endpoint exhaustion, or `GF(2^16)` Cauchy (`32,768` ordinals/endpoint) when `W > 240` or `W + 2 * effective_pending_repairs > 240`. When `enable_priority = 0`, `1 <= max_packet_bytes <= 64`, and `1 <= window_packets <= 128`, streams switch automatically to `67`-byte shifted-Cauchy framing with continuous label renewal.
+- **Hybrid rolling summaries + sticky Cauchy overflow:** Across all nine power-of-two rolling profile windows (`W in {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}`), the sender maintains compact odd-order DFT bins and four moving-origin polynomial moments over `GF(2^8)` (`0x11D`) stacked to `GF(2^32)` inside self-describing `8 + S`-byte wire frames. Emitting more than `min(4, E, W)` repairs on a stationary window, configuring a non-profile window width, or explicitly requesting `SERVAL_TAIL` for a frozen-window tail or blackout burst emits top-bit-separated `GF(2^32)` Cauchy equations (`2^31` monotonic ordinal cursor, multi-row GEMM batch emission, and closed-form Schechter batch burst decoding up to `max_active_erasures <= 16,384`).
+- **Built-in 3-tier priority media & automatic tiny-packet framing:** Setting `mode = SERVAL_MODE_PRIORITY` (`16 <= W <= 256`, `1 <= max_packet_bytes <= 16,383`) tags variable-length media packets (`0..max_packet_bytes`) as `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` without padding (`20 B` self-describing `CRC-16/CCITT`-protected support header) and recovers `SERVAL_HIGH` keyframes first via an incremental H-first Schur solver — using `64`-row (`W <= 128`, `W + 2Q <= 192`) or `15`-row (`129 <= W <= 176` auto, up to `W <= 224` explicit `SERVAL_MODE_PRIORITY_8`, `W + 2Q <= 240`) `GF(2^8)` normalized Cauchy with automatic lossless `GF(2^8) -> GF(2^32)` promotion on `SERVAL_TAIL` or `GF(2^8)` endpoint row exhaustion, and `GF(2^16)` Cauchy (`32,768` ordinals/endpoint) for wider priority windows up to `W = 256` (`SERVAL_MODE_PRIORITY_16`). Under default `SERVAL_MODE_AUTO` with `1 <= max_packet_bytes <= 64` and `1 <= window_packets <= 128`, streams switch automatically to self-describing `67`-byte shifted-Cauchy framing (`SERVAL_MODE_TINY`) with continuous label renewal.
 - **Incremental receiver caching & multi-ISA parity:** The receiver caches known-source contributions (`30 ns` median in-order source ingest) and maintains a rectangular Gauss–Jordan RREF tableau inside a caller-owned workspace with zero steady-state native heap allocations, auto-dispatching bit-identically across x86-64 (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` (`ARMv8.0-A` + `ARMv8.2-A+SHA3`), and portable `Scalar`.
 
 Mathematical derivations, wire layouts, and `31` machine-checked Lean 4 theorems live in **[math.md](math.md)**, **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-paradigms-and-tower.md)), **[code_math.md](code_math.md)**, and **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)**.
@@ -35,7 +35,7 @@ On fixed-size `1,408`-byte packets (`1` core), rolling repair emission runs in *
 
 **Voice calls (VoIP), multiplayer games & robotics**
 
-At `W = 64` with variable-length `0` to `64`-byte packets (`fixed_size = 0`; `W <= 128` supported), automatic `67`-byte shifted-Cauchy framing emits repairs in **`110 ns` `p50`** (`120–121 ns` `p99`) and ingests repairs across `1`–`3` packet loss bursts in **`160–270 ns` median per-repair latency** (`140 ns` emit / `190–291 ns` per-repair ingest on `AVX2+GFNI`) inside **`30.56 KiB`** caller workspace (`5.44 + 25.125 KiB`; layout-calculated `42.06 KiB` at `W = 128`).
+At `W = 64` with variable-length `0` to `64`-byte packets (`SERVAL_VARLEN`; `W <= 128` supported), automatic `67`-byte shifted-Cauchy framing emits repairs in **`110 ns` `p50`** (`120–121 ns` `p99`) and ingests repairs across `1`–`3` packet loss bursts in **`160–270 ns` median per-repair latency** (`140 ns` emit / `190–291 ns` per-repair ingest on `AVX2+GFNI`) inside **`30.56 KiB`** caller workspace (`5.44 + 25.125 KiB`; layout-calculated `42.06 KiB` at `W = 128`).
 
 ## Streaming Multi-ISA Portability & External Competitor Comparison
 
@@ -58,41 +58,43 @@ Send two live variable-length packets in C++20 (`#include <serval/serval.hpp>`),
 #include <vector>
 
 int main() {
-    serval::Options opts{};
-    opts.window_packets = 128u;
-    opts.max_packet_bytes = 1200u;
+    serval::StreamParams params = serval::default_stream_params();
+    params.window_packets = 128u;
+    params.max_packet_bytes = 1200u;
 
-    size_t max_repair = 0u;
-    if (opts.repair_max_bytes(max_repair) != SERVAL_OK) return 1;
+    serval::Plan plan{};
+    if (serval::make_plan(params, plan) != SERVAL_OK) return 1;
 
-    serval::Encoder enc(opts);
-    serval::Decoder dec(opts);
+    serval::Encoder enc(params);
+    serval::Decoder dec(params);
     if (!enc || !dec) return 1;
 
     const std::vector<uint8_t> p0(900u, 0xA5u), p1(1137u, 0x5Au);
-    std::vector<uint8_t> wire(max_repair), out(opts.max_packet_bytes);
-    serval::Frame frame{};
-    serval::Packet rebuilt{};
+    std::vector<uint8_t> wire(plan.max_repair_bytes), out(params.max_packet_bytes);
+    uint64_t s0 = 0u, s1 = 0u;
 
-    if (enc.add_source(0u, p0) != SERVAL_OK || enc.add_source(1u, p1) != SERVAL_OK) return 1;
-    if (enc.emit_repair(wire, frame) != SERVAL_OK) return 1;
+    if (enc.add_source(p0, SERVAL_HIGH, &s0) != SERVAL_OK ||
+        enc.add_source(p1, SERVAL_HIGH, &s1) != SERVAL_OK) return 1;
+    auto frame = enc.emit_repair(wire);
+    if (!frame) return 1;
 
-    if (dec.add_source(0u, p0) != SERVAL_OK) return 1;
-    /* Packet 1 is dropped on the network — feed the rolling repair frame instead: */
-    if (dec.add_repair(frame.end, {wire.data(), frame.bytes}) < 0) return 1;
-    if (dec.pop_recovered(out, rebuilt) != SERVAL_OK || rebuilt.seq != 1u ||
-        rebuilt.bytes != p1.size() || std::memcmp(out.data(), p1.data(), p1.size()) != 0) return 1;
+    if (dec.add_source(s0, p0) < 0) return 1;
+    /* Packet 1 is dropped on the network — feed the self-describing rolling repair frame: */
+    if (dec.add_repair({wire.data(), frame->bytes}) < 0) return 1;
+    auto rebuilt = dec.pop_recovered(out);
+    if (!rebuilt || rebuilt->seq != s1 || rebuilt->bytes != p1.size() ||
+        std::memcmp(out.data(), p1.data(), p1.size()) != 0) return 1;
 
-    std::printf("Recovered packet #%llu (%zu bytes)\n",
-                static_cast<unsigned long long>(rebuilt.seq), rebuilt.bytes);
+    std::printf("Recovered packet #%llu (%u bytes)\n",
+                static_cast<unsigned long long>(rebuilt->seq), rebuilt->bytes);
     return 0;
 }
 ```
 
-Pure C99 applications (`#include <serval/serval.h>`) size and reuse 64-byte-aligned caller workspaces directly (`serval_encoder_workspace_bytes`, `serval_decoder_workspace_bytes`, `serval_encoder_create`, `serval_decoder_create` — see [`examples/stream_c_example.c`](examples/stream_c_example.c)).
+Pure C99 applications (`#include <serval/serval.h>`, `21` exports) query resolved workspace sizes via `serval_plan(&params, &limits, &plan)` and reuse 64-byte-aligned caller workspaces directly (`serval_encoder_create`, `serval_decoder_create` — see [`examples/stream_c_example.c`](examples/stream_c_example.c)).
 
 > **Production tips:**
-> - **Preallocate one 64-byte-aligned workspace per stream:** Native encode/decode paths perform zero heap allocations after handle creation (Python wrappers construct only tiny descriptor/result objects), and `fixed_size = 1` skips length-framing copies on 4-byte-aligned General payloads.
+> - **Preallocate one 64-byte-aligned workspace per stream:** Native encode/decode paths perform zero heap allocations after handle creation (Python wrappers construct only tiny descriptor/result objects), and `framing = SERVAL_FIXED_SIZE` skips length-framing copies on 4-byte-aligned General payloads.
 > - **Request `SERVAL_TAIL` for stationary bursts and authenticate UDP transport:** Pass `SERVAL_TAIL` from the first repair of any frozen-window burst, and run Serval inside QUIC, DTLS, SRTP, or WireGuard (`CRC-16` is not a cryptographic MAC; see [`serval.h`](include/serval/serval.h) / [`serval.hpp`](include/serval/serval.hpp)).
 
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, priority scopes, **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)**, and CMake (`serval::serval`).

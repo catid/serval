@@ -49,8 +49,8 @@ inline constexpr serval_status_t SERVAL_STATUS_INCONSISTENT_EQUATION = SERVAL_IN
 inline constexpr serval_status_t SERVAL_STATUS_UNSUPPORTED           = SERVAL_UNSUPPORTED;
 inline constexpr serval_status_t SERVAL_STATUS_EXHAUSTED             = SERVAL_EXHAUSTED;
 
-inline constexpr uint32_t SERVAL_V2_ISA_AUTO      = SERVAL_AUTO;
-inline constexpr uint32_t SERVAL_ISA_AVX512_GFNI  = SERVAL_AVX512_GFNI;
+inline constexpr uint32_t SERVAL_V2_ISA_AUTO      = UINT32_MAX;
+inline constexpr uint32_t SERVAL_ISA_AVX512_GFNI  = 7u;
 
 using serval_wire_profile_t = uint32_t;
 inline constexpr serval_wire_profile_t SERVAL_WIRE_V2_STREAM_R4  = 2u;
@@ -81,7 +81,7 @@ struct InternalStreamOptions {
     serval_wire_profile_t profile = SERVAL_WIRE_V2_STREAM_R4;
     uint32_t role = SERVAL_V2_ROLE_UNSPECIFIED;
     uint32_t flags = 0u;
-    uint32_t isa = SERVAL_AUTO;
+    uint32_t isa = SERVAL_V2_ISA_AUTO;
     uint32_t w = 128u;
     uint32_t packet_bytes = 1408u;       // coded bytes (or max_packet_bytes on T32/UEP)
     uint32_t max_source_bytes = 1408u;   // user max_packet_bytes
@@ -291,21 +291,21 @@ inline constexpr uint32_t kT32ShiftT = 0x80000000u;
 // Exact constexpr lookup tables for T32 and 1-byte variable-length marker (0 .init_array).
 struct TinyTables {
     uint32_t c32[128]{};
-    uint8_t marker_inv_aes[128]{};
+    uint8_t marker_inv_gf8[128]{};
 };
 
 constexpr TinyTables make_tiny_tables() noexcept {
     TinyTables t{};
     for (uint32_t z = 0u; z < 128u; ++z) {
         t.c32[z] = serval::gf32_inv(kT32ShiftT ^ z);
-        t.marker_inv_aes[z] = serval::gf8_inv(static_cast<uint8_t>(0x80u ^ z));
+        t.marker_inv_gf8[z] = serval::gf8_inv(static_cast<uint8_t>(0x80u ^ z));
     }
     return t;
 }
 
 inline constexpr TinyTables kTinyTables = make_tiny_tables();
 static_assert(serval::gf32_mul(kT32ShiftT ^ 0u, kTinyTables.c32[0]) == 1u);
-static_assert(serval::gf8_mul(0x80u ^ 42u, kTinyTables.marker_inv_aes[42]) == 1u);
+static_assert(serval::gf8_mul(0x80u ^ 42u, kTinyTables.marker_inv_gf8[42]) == 1u);
 
 static_assert(cauchy_coeff_gf32(60u, 4121u) == 0xc398e5b6u);
 static_assert(cauchy_coeff_gf32(60u, 12791u) == 0x9af17028u);

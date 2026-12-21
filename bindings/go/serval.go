@@ -1,5 +1,5 @@
 // Package serval provides safe, zero-allocation Go cgo bindings for the unified
-// Serval streaming erasure codec (SERVAL_1.0, exact 22 C99 exports).
+// Serval streaming erasure codec (SERVAL_1.0, exact 21 C99 exports).
 package serval
 
 //go:generate ./build_native.sh
@@ -17,16 +17,14 @@ import "C"
 import "unsafe"
 
 const (
-	Auto           uint32 = C.SERVAL_AUTO
+	NoneLimit      uint32 = C.SERVAL_NONE
 	AlignmentBytes int    = C.SERVAL_ALIGNMENT_BYTES
 )
 
-// Error represents a non-OK serval_status_t code.
+// Error represents a negative serval_status_t code (< 0: not consumed or error).
 type Error int32
 
 const (
-	ErrEmpty        Error = C.SERVAL_EMPTY
-	ErrDrain        Error = C.SERVAL_DRAIN
 	ErrInvalid      Error = C.SERVAL_INVALID
 	ErrSize         Error = C.SERVAL_SIZE
 	ErrAlignment    Error = C.SERVAL_ALIGNMENT
@@ -35,6 +33,8 @@ const (
 	ErrUnsupported  Error = C.SERVAL_UNSUPPORTED
 	ErrExhausted    Error = C.SERVAL_EXHAUSTED
 	ErrNoMemory     Error = C.SERVAL_NO_MEMORY
+	ErrEmpty        Error = C.SERVAL_EMPTY
+	ErrDrain        Error = C.SERVAL_DRAIN
 )
 
 func (e Error) Error() string {
@@ -48,10 +48,11 @@ func checkStatus(rc C.serval_status_t) error {
 	return Error(rc)
 }
 
-// ISA identifies a Serval runtime SIMD instruction set.
+// ISA identifies a Serval runtime SIMD instruction set (0 = ISAAuto).
 type ISA uint32
 
 const (
+	ISAAuto       ISA = C.SERVAL_AUTO
 	ISAScalar     ISA = C.SERVAL_SCALAR
 	ISANEON       ISA = C.SERVAL_NEON
 	ISASSSE3      ISA = C.SERVAL_SSSE3
@@ -60,10 +61,29 @@ const (
 	ISAAVX2GFNI   ISA = C.SERVAL_AVX2_GFNI
 	ISAAVX512     ISA = C.SERVAL_AVX512
 	ISAAVX512GFNI ISA = C.SERVAL_AVX512_GFNI
-	ISAAuto       ISA = ISA(C.SERVAL_AUTO)
 )
 
-// Priority identifies packet importance when Options.EnablePriority is true.
+// Mode selects the peer-shared wire coding mode (0 = ModeAuto).
+type Mode uint32
+
+const (
+	ModeAuto       Mode = C.SERVAL_MODE_AUTO
+	ModeGeneral    Mode = C.SERVAL_MODE_GENERAL
+	ModeTiny       Mode = C.SERVAL_MODE_TINY
+	ModePriority   Mode = C.SERVAL_MODE_PRIORITY
+	ModePriority8  Mode = C.SERVAL_MODE_PRIORITY_8
+	ModePriority16 Mode = C.SERVAL_MODE_PRIORITY_16
+)
+
+// Framing selects variable-length vs fixed-size source framing.
+type Framing uint32
+
+const (
+	FramingVarlen    Framing = C.SERVAL_VARLEN
+	FramingFixedSize Framing = C.SERVAL_FIXED_SIZE
+)
+
+// Priority identifies packet importance tier (0 = PriorityHigh).
 type Priority uint32
 
 const (
@@ -83,98 +103,122 @@ const (
 	ScopeTail       Scope = C.SERVAL_TAIL
 )
 
-// Outcome describes a non-error decoder ingestion or flush outcome.
+// Outcome describes a non-negative consumed decoder outcome (status >= 0: do not retry).
 type Outcome int32
 
 const (
 	OutcomeAccepted  Outcome = C.SERVAL_OK
-	OutcomeEmpty     Outcome = C.SERVAL_EMPTY
-	OutcomeDrain     Outcome = C.SERVAL_DRAIN
 	OutcomeDeferred  Outcome = C.SERVAL_DEFERRED
 	OutcomeDuplicate Outcome = C.SERVAL_DUPLICATE
 	OutcomeDependent Outcome = C.SERVAL_DEPENDENT
 	OutcomeExpired   Outcome = C.SERVAL_EXPIRED
 )
 
-func Version() string                 { return C.GoString(C.serval_version()) }
-func StatusString(code int32) string  { return C.GoString(C.serval_status_string(C.serval_status_t(code))) }
-func ActiveISA() ISA                  { return ISA(C.serval_active_isa()) }
-func ISASupported(isa ISA) bool       { return C.serval_isa_supported(C.serval_isa_t(isa)) != 0 }
+func Version() string                { return C.GoString(C.serval_version()) }
+func StatusString(code int32) string { return C.GoString(C.serval_status_string(C.serval_status_t(code))) }
+func ActiveISA() ISA                 { return ISA(C.serval_active_isa()) }
+func ISASupported(isa ISA) bool      { return C.serval_isa_supported(C.serval_isa_t(isa)) != 0 }
 
-// Options configures a unified Serval Encoder or Decoder.
-type Options struct {
-	Epoch             uint64
-	WindowPackets     uint32
-	MaxPacketBytes    uint32
+// StreamParams configures the peer-shared wire contract ({} defaults to W=128, S=1408, ModeAuto, FramingVarlen).
+type StreamParams struct {
+	Epoch          uint64
+	WindowPackets  uint32
+	MaxPacketBytes uint32
+	Mode           Mode
+	Framing        Framing
+	CodeSeed       [32]byte
+}
+
+func DefaultStreamParams() StreamParams {
+	return StreamParams{
+		WindowPackets:  128,
+		MaxPacketBytes: 1408,
+		Mode:           ModeAuto,
+		Framing:        FramingVarlen,
+	}
+}
+
+func (p StreamParams) toC() C.serval_stream_params_t {
+	var c C.serval_stream_params_t
+	c.epoch = C.uint64_t(p.Epoch)
+	c.window_packets = C.uint32_t(p.WindowPackets)
+	c.max_packet_bytes = C.uint32_t(p.MaxPacketBytes)
+	c.mode = C.serval_mode_t(p.Mode)
+	c.framing = C.serval_framing_t(p.Framing)
+	C.memcpy(unsafe.Pointer(&c.code_seed[0]), unsafe.Pointer(&p.CodeSeed[0]), 32)
+	return c
+}
+
+// DecoderLimits configures receiver-local memory caps and SIMD override (0 = mode default; NoneLimit = explicit 0).
+type DecoderLimits struct {
 	MaxActiveErasures uint32
 	ReorderPackets    uint32
 	PendingRepairs    uint32
 	ISA               ISA
-	EnablePriority    bool
-	FixedSize         bool
-	CodeSeed          [32]byte
 }
 
-func DefaultOptions() Options {
-	return Options{
-		Epoch:          0,
-		WindowPackets:  128,
-		MaxPacketBytes: 1408,
-		ReorderPackets: Auto,
-		PendingRepairs: Auto,
-		ISA:            ISAAuto,
-	}
-}
-
-func (o Options) toC() C.serval_options_t {
-	var c C.serval_options_t
-	C.serval_options_default(&c)
-	c.epoch = C.uint64_t(o.Epoch)
-	c.window_packets = C.uint32_t(o.WindowPackets)
-	c.max_packet_bytes = C.uint32_t(o.MaxPacketBytes)
-	c.max_active_erasures = C.uint32_t(o.MaxActiveErasures)
-	c.reorder_packets = C.uint32_t(o.ReorderPackets)
-	c.pending_repairs = C.uint32_t(o.PendingRepairs)
-	c.isa = C.serval_isa_t(o.ISA)
-	if o.EnablePriority {
-		c.enable_priority = 1
-	} else {
-		c.enable_priority = 0
-	}
-	if o.FixedSize {
-		c.fixed_size = 1
-	} else {
-		c.fixed_size = 0
-	}
-	C.memcpy(unsafe.Pointer(&c.code_seed[0]), unsafe.Pointer(&o.CodeSeed[0]), 32)
+func (l DecoderLimits) toC() C.serval_decoder_limits_t {
+	var c C.serval_decoder_limits_t
+	c.max_active_erasures = C.uint32_t(l.MaxActiveErasures)
+	c.reorder_packets = C.uint32_t(l.ReorderPackets)
+	c.pending_repairs = C.uint32_t(l.PendingRepairs)
+	c.isa = C.serval_isa_t(l.ISA)
 	return c
 }
 
-func (o Options) RepairMaxBytes() (int, error) {
-	co := o.toC()
-	var n C.size_t
-	if err := checkStatus(C.serval_repair_max_bytes(&co, &n)); err != nil {
-		return 0, err
-	}
-	return int(n), nil
+// Plan holds resolved parameters and exact 64-byte-aligned workspace sizes returned by MakePlan.
+type Plan struct {
+	EncoderWorkspaceBytes int
+	DecoderWorkspaceBytes int
+	MaxRepairBytes        int
+	WindowPackets         uint32
+	MaxPacketBytes        uint32
+	ResolvedMode          Mode
+	Framing               Framing
+	MaxActiveErasures     uint32
+	ReorderPackets        uint32
+	PendingRepairs        uint32
+	ResolvedISA           ISA
 }
 
-func (o Options) EncoderWorkspaceBytes() (int, error) {
-	co := o.toC()
-	var n C.size_t
-	if err := checkStatus(C.serval_encoder_workspace_bytes(&co, &n)); err != nil {
-		return 0, err
+// MakePlan validates params and optional limits (nil for mode defaults) via serval_plan.
+func MakePlan(params StreamParams, limits *DecoderLimits) (Plan, error) {
+	cp := params.toC()
+	var cl C.serval_decoder_limits_t
+	var lptr *C.serval_decoder_limits_t
+	if limits != nil {
+		cl = limits.toC()
+		lptr = &cl
 	}
-	return int(n), nil
+	var out C.serval_plan_t
+	if err := checkStatus(C.serval_plan(&cp, lptr, &out)); err != nil {
+		return Plan{}, err
+	}
+	return Plan{
+		EncoderWorkspaceBytes: int(out.encoder_workspace_bytes),
+		DecoderWorkspaceBytes: int(out.decoder_workspace_bytes),
+		MaxRepairBytes:        int(out.max_repair_bytes),
+		WindowPackets:         uint32(out.window_packets),
+		MaxPacketBytes:        uint32(out.max_packet_bytes),
+		ResolvedMode:          Mode(out.resolved_mode),
+		Framing:               Framing(out.framing),
+		MaxActiveErasures:     uint32(out.max_active_erasures),
+		ReorderPackets:        uint32(out.reorder_packets),
+		PendingRepairs:        uint32(out.pending_repairs),
+		ResolvedISA:           ISA(out.resolved_isa),
+	}, nil
 }
 
-func (o Options) DecoderWorkspaceBytes() (int, error) {
-	co := o.toC()
-	var n C.size_t
-	if err := checkStatus(C.serval_decoder_workspace_bytes(&co, &n)); err != nil {
+func (p StreamParams) Plan(limits *DecoderLimits) (Plan, error) {
+	return MakePlan(p, limits)
+}
+
+func (p StreamParams) MaxRepairBytes() (int, error) {
+	pl, err := MakePlan(p, nil)
+	if err != nil {
 		return 0, err
 	}
-	return int(n), nil
+	return pl.MaxRepairBytes, nil
 }
 
 type Request struct {
@@ -185,19 +229,17 @@ type Request struct {
 
 func (r Request) toC() C.serval_request_t {
 	return C.serval_request_t{
-		scope:            C.uint32_t(r.Scope),
+		scope:            C.serval_scope_t(r.Scope),
 		span:             C.uint32_t(r.Span),
 		max_source_bytes: C.uint32_t(r.MaxSourceBytes),
 	}
 }
 
-// Frame matches C.serval_frame_t layout so slices pass zero-copy across cgo.
 type Frame struct {
 	End   uint64
-	Bytes uintptr
+	Bytes int
+	Flags uint32
 }
-
-var _ [unsafe.Sizeof(C.serval_frame_t{})]byte = [unsafe.Sizeof(Frame{})]byte{}
 
 type Packet struct {
 	Seq      uint64

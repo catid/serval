@@ -1,8 +1,12 @@
-# Serval Rust Bindings
+# Serval Rust Bindings (`serval` + `serval-sys`)
 
-Safe, zero-allocation Rust bindings (`serval` and `serval-sys`) for the unified Serval streaming erasure codec — routing in strict precedence across 3-tier priority media (`enable_priority == 1`), automatic `67`-byte tiny framing (`enable_priority == 0`, `1 <= max_packet_bytes <= 64`, `1 <= window_packets <= 128`), and general sliding-window streaming (`W = 1..16,384`, `max_packet_bytes = 1..65,536`).
+Safe, zero-allocation hot-path Rust bindings for the `SERVAL_1.0` 21-symbol C99 streaming FEC library:
+- `StreamParams` + `DecoderLimits` + `make_plan` configuration and 64-byte-aligned workspace planning
+- Self-describing repair frames (`Encoder::emit_repair_into` -> `Decoder::add_repair`)
+- Stack-staged zero-allocation scatter-gather batch encode/decode (`emit_repair_batch`, `add_repair_batch`)
+- Separate `peek_recovered(&self)` and `0`-byte-safe `pop_recovered_into(&mut self, dst)`
 
 ```bash
-cargo test --workspace --release
+cargo test --all-targets
 cargo run --example demo
 ```

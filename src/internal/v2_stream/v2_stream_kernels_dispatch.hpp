@@ -40,7 +40,11 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 # define SERVAL_V2_SLOT_SSSE3(FN) SERVAL_V2_SLOT_SCALAR(FN)
 #endif
 
-#define SERVAL_V2_SLOT_AVX128(FN) SERVAL_V2_SLOT_SSSE3(FN)
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+# define SERVAL_V2_SLOT_AVX128(FN) (&FN##_avx128)
+#else
+# define SERVAL_V2_SLOT_AVX128(FN) SERVAL_V2_SLOT_SSSE3(FN)
+#endif
 
 #if defined(SERVAL_HAS_AVX2_KERNELS)
 # define SERVAL_V2_SLOT_AVX2(FN) (&FN##_avx2)
