@@ -1327,7 +1327,7 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str,
                         return True
             return False
 
-        def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, r_bytes: int, block_nodes: Optional[Set[int]] = None) -> List[Tuple[SlotKey, int, int, str, str]]:
+        def _reaching_simd_writes(r_idx: int, r_sl: SlotKey, r_bytes: int) -> List[Tuple[SlotKey, int, int, str, str]]:
             reached_by_widx: Dict[int, Tuple[SlotKey, int, int, str, str]] = {}
 
             # 1. Exact byte-interval bitmask dataflow for all fixed-width slots (constant-disp AND indexed!)
@@ -1355,8 +1355,6 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str,
                     stk: List[Tuple[int, int]] = [(p_idx, init_mask) for p_idx in preds[r_idx]]
                     while stk:
                         u, m = stk.pop()
-                        if block_nodes and u in block_nodes:
-                            continue
                         prev_m = seen_mask.get(u, 0)
                         new_m = m & ~prev_m
                         if new_m == 0:
@@ -1387,8 +1385,6 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str,
                 stack = list(preds[r_idx])
                 while stack:
                     u = stack.pop()
-                    if block_nodes and u in block_nodes:
-                        continue
                     if u in vis:
                         continue
                     vis.add(u)
@@ -1430,42 +1426,59 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str,
         all_loop_node_sets = [ln for _, _, ln, _, _, _ in nat_loops]
         for lo, hi, loop_nodes, hb, latches, loop_bbs in nat_loops:
             loop_call_nodes: Set[int] = {ni for ni in loop_nodes if _is_call_insn(ni)}
+            active_read_nodes: Set[int] = loop_nodes
             if loop_call_nodes:
                 is_innermost = not any(other < loop_nodes for other in all_loop_node_sets)
                 if not (check_cold_call_innermost and is_innermost):
                     continue
                 call_bbs: Set[int] = {bb_of_insn[ni] for ni in loop_call_nodes}
-                # In innermost SIMD leaf loops, only exempt a loop if EVERY iteration must
-                # execute a call (no call-free cycle from header to any latch inside loop_bbs).
-                # A cold-branch call (e.g. coeff==0 memset) leaves a call-free hot cycle and
-                # MUST NOT mask hot-path SIMD spills!
-                has_call_free_cycle = False
+                # In innermost SIMD leaf loops, compute the exact set of basic blocks lying on
+                # at least one call-free cycle from header `hb` to `latches` inside `loop_bbs - call_bbs`
+                # (forward reachability from hb intersected with backward reachability from reachable latches).
+                # Audits ONLY reads on call-free cycle blocks (preventing false positives on cold-only
+                # call-branch reloads) while keeping reaching-write analysis unblocked (catching
+                # loop-carried hot reloads written in a first-iteration cold branch before a call).
+                cf_cycle_bbs: Set[int] = set()
                 if hb not in call_bbs:
-                    cf_vis: Set[int] = {hb}
-                    cf_stk: List[int] = [hb]
-                    while cf_stk:
-                        u_bb = cf_stk.pop()
-                        if u_bb in latches:
-                            has_call_free_cycle = True
-                            break
+                    fwd_cf: Set[int] = {hb}
+                    f_stk: List[int] = [hb]
+                    while f_stk:
+                        u_bb = f_stk.pop()
                         for v_bb in bb_succs[u_bb]:
-                            if v_bb in loop_bbs and v_bb not in call_bbs and v_bb not in cf_vis:
-                                cf_vis.add(v_bb)
-                                cf_stk.append(v_bb)
-                if not has_call_free_cycle:
+                            if v_bb in loop_bbs and v_bb not in call_bbs and v_bb not in fwd_cf:
+                                fwd_cf.add(v_bb)
+                                f_stk.append(v_bb)
+                    reach_latches = [lb for lb in latches if lb in fwd_cf]
+                    if reach_latches:
+                        bwd_cf: Set[int] = set(reach_latches)
+                        b_stk: List[int] = list(reach_latches)
+                        while b_stk:
+                            u_bb = b_stk.pop()
+                            if u_bb == hb:
+                                continue
+                            for p_bb in bb_preds[u_bb]:
+                                if p_bb in fwd_cf and p_bb not in bwd_cf:
+                                    bwd_cf.add(p_bb)
+                                    b_stk.append(p_bb)
+                        cf_cycle_bbs = fwd_cf & bwd_cf
+                if not cf_cycle_bbs:
                     continue
+                active_read_nodes = set()
+                for b in cf_cycle_bbs:
+                    st_i, en_i = bb_ranges[b]
+                    active_read_nodes.update(range(st_i, en_i))
             spilled: Set[SlotKey] = set()
             reached_outer_writes: List[Tuple[SlotKey, int, str, str]] = []
             loop_reads: List[Tuple[int, int, str, str, List[SlotKey]]] = []
             for idx, a, mn, ops, r_specs in fn_reads:
-                if idx not in loop_nodes:
+                if idx not in active_read_nodes:
                     continue
                 hit_slots: List[SlotKey] = []
                 r_is_vec = bool(SPILL_X86_VEC_REG_RE.search(ops)) if arch == "x86_64" else bool(
                     SPILL_ARM64_QREG_RE.search(ops) or SPILL_ARM64_ZREG_RE.search(ops) or SPILL_ARM64_PREG_RE.search(ops)
                 )
                 for r_sl, r_bytes in r_specs:
-                    rw_hits = _reaching_simd_writes(idx, r_sl, r_bytes, block_nodes=loop_call_nodes or None)
+                    rw_hits = _reaching_simd_writes(idx, r_sl, r_bytes)
                     for w_sl, w_idx, aw, mnw, opsw in rw_hits:
                         if arch == "x86_64" and (not r_is_vec) and (w_idx not in loop_nodes) and _is_x86_trivial_non_simd_copy(fn_insns, preds, w_idx, opsw):
                             continue
@@ -3128,6 +3141,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if detect_hot_loop_simd_spills_in_asm(every_iter_call_save_asm, "call_save_ok.o", "x86_64"):
                     raise RuntimeError("every_iter_call_save_asm (legitimate call-clobber save) false-positived!")
+                # R9-P1-2: First-iteration cold branch saves YMM, calls helper, rejoins latch;
+                # subsequent call-free hot iterations reload that stack slot -> MUST be caught!
+                cold_store_hot_reload_asm = (
+                    "0000000000000000 <kern_cold_store_hot_reload>:\n"
+                    "  10: 48 85 f6              test   %rsi,%rsi\n"
+                    "  13: 74 13                 je     28 <kern_cold_store_hot_reload+0x28>\n"
+                    "  15: c5 fd 6f 44 24 40     vmovdqa 0x40(%rsp),%ymm1\n"
+                    "  1b: c5 f5 ef c9           vpxor  %ymm1,%ymm1,%ymm1\n"
+                    "  1f: 48 ff c8              dec    %rax\n"
+                    "  22: 75 ec                 jne    10 <kern_cold_store_hot_reload+0x10>\n"
+                    "  24: c3                    ret\n"
+                    "  28: c5 fd 7f 44 24 40     vmovdqa %ymm0,0x40(%rsp)\n"
+                    "  2e: e8 00 00 00 00        call   33 <kern_cold_store_hot_reload+0x33>\n"
+                    "  33: eb ea                 jmp    1f <kern_cold_store_hot_reload+0x1f>\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(cold_store_hot_reload_asm, "cold_store_hot_bad.o", "x86_64"):
+                    raise RuntimeError("cold_store_hot_reload_asm (R9-P1-2 loop-carried hot reload across cold call) failed open!")
+                # R9-P1-3: Preheader SIMD store reloaded ONLY inside a cold call-containing branch
+                # (never on any call-free cycle) -> MUST NOT false-positive!
+                cold_only_prehdr_reload_asm = (
+                    "0000000000000000 <kern_cold_only_reload_ok>:\n"
+                    "   0: c5 fd 7f 44 24 40     vmovdqa %ymm0,0x40(%rsp)\n"
+                    "  10: 48 85 f6              test   %rsi,%rsi\n"
+                    "  13: 74 0d                 je     22 <kern_cold_only_reload_ok+0x22>\n"
+                    "  15: c5 f5 ef c9           vpxor  %ymm1,%ymm1,%ymm1\n"
+                    "  19: 48 ff c8              dec    %rax\n"
+                    "  1c: 75 f2                 jne    10 <kern_cold_only_reload_ok+0x10>\n"
+                    "  1e: c3                    ret\n"
+                    "  22: c5 fd 6f 44 24 40     vmovdqa 0x40(%rsp),%ymm1\n"
+                    "  28: e8 00 00 00 00        call   2d <kern_cold_only_reload_ok+0x2d>\n"
+                    "  2d: eb ea                 jmp    19 <kern_cold_only_reload_ok+0x19>\n"
+                )
+                if detect_hot_loop_simd_spills_in_asm(cold_only_prehdr_reload_asm, "cold_only_ok.o", "x86_64"):
+                    raise RuntimeError("cold_only_prehdr_reload_asm (R9-P1-3 cold-only reload outside call-free cycle) false-positived!")
                 gpr_punpcklqdq_clean_asm = (
                     "0000000000000000 <kern_gpr_pack_ok>:\n"
                     "   0: c4 e1 f9 6e c0        vmovq  %rax,%xmm0\n"
