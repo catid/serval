@@ -98,6 +98,7 @@ Pure C99 applications (`#include <serval/serval.h>`) size and reuse 64-byte-alig
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, priority scopes, **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)**, and CMake (`serval::serval`).
 - **[BENCHMARKS.md](BENCHMARKS.md)** & **[simulations/README.md](simulations/README.md)** — `9980X` multi-ISA tables, competitor shootouts, `1080p60` priority video, `16`-core SFU relays, and real-UDP loopback simulations.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-paradigms-and-tower.md) derivations, wire/kernel layouts, and `31` Lean 4 theorems.
+- **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([Markdown](docs/papers/02_streaming_uep_fec.md), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — `37`-page causal sliding-window, rolling-moment, multi-tier UEP, and tiny-packet streaming FEC technical whitepaper and open defensive publication (`INV-S1..S5`).
 
 ## Credits, Prior Art & References
 

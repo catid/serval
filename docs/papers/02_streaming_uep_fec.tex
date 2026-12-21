@@ -1,0 +1,3526 @@
+\documentclass[11pt,letterpaper]{article}
+% 02_streaming_uep_fec.tex
+% PurrFEC defensive technical disclosure, Whitepaper 2 of 4.
+% Technical source revision 2ab155c054eaaef731dd6adcfbc5b7103fdace39
+% (certified 9980X benchmark build f57a6a784314; Palomar Lean 4 root branch
+% palomar/serval-streaming-mds: 8225471385678874cebea06271baf2159ea874a7).
+% Prepared by read-only source inspection, including the Lean declarations,
+% benchmark CSVs and independent checks of selected algebraic and wire examples.
+% No new Lean build, benchmark execution or LaTeX compilation was performed.
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.92in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,array,tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{hyperref}
+\DeclareRobustCommand{\_}{\ifmmode_\else\textunderscore\allowbreak\fi}
+\pdfstringdefDisableCommands{\def\_{_}}
+\sloppy
+
+\definecolor{linkblue}{RGB}{22,56,102}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=linkblue,
+  citecolor=linkblue,
+  urlcolor=linkblue,
+  pdftitle={Causal Sliding-Window, Rolling-Moment, Variable-Length Multi-Tier Unequal Error Protection, and Shifted-Cauchy Tiny-Packet Streaming Erasure Codes},
+  pdfauthor={Christopher A. Taylor},
+  pdfsubject={PurrFEC Whitepaper 2, streaming erasure coding and defensive technical disclosure},
+  pdfkeywords={streaming FEC, Serval, sliding window, unequal error protection, Cauchy matrix, Reed-Solomon, Lean 4}
+}
+
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\Fb}[1]{\mathbb{F}_{2^{#1}}}
+\newcommand{\GF}[1]{\mathrm{GF}(#1)}
+\newcommand{\hx}[1]{\mathtt{0x#1}}
+\newcommand{\LE}{\operatorname{LE}}
+\newcommand{\rank}{\operatorname{rank}}
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\IFFT}{\operatorname{IFFT}}
+\newcommand{\FFT}{\operatorname{FFT}}
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\qw}{q_{\mathrm{wire}}}
+\newcommand{\qs}{q_{\mathrm{simd}}}
+\newcommand{\Htier}{\mathrm{H}}
+\newcommand{\Mtier}{\mathrm{M}}
+\newcommand{\Ltier}{\mathrm{L}}
+\newcommand{\bytes}{\,\mathrm{B}}
+\newcommand{\ns}{\,\mathrm{ns}}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\GBs}{\,\mathrm{GB/s}}
+\newcommand{\invtag}[1]{\textbf{[INV-S#1]}}
+\newcommand{\leanname}[1]{\item {\small\texttt{#1}}\par\nobreak}
+\newcommand{\ledger}[3]{%
+  \par\noindent\hangindent=2.9em\hangafter=1%
+  \makebox[2.9em][l]{\textbf{#1}}%
+  \texttt{#2}\enspace #3\par}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\setlist{nosep,leftmargin=*}
+\setlength{\emergencystretch}{2em}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\allowdisplaybreaks[2]
+
+\title{\Large\bfseries
+Causal Sliding-Window, Rolling-Moment, Variable-Length Multi-Tier
+Unequal Error Protection, and Shifted-Cauchy Tiny-Packet
+Streaming Erasure Codes}
+\author{Christopher A. Taylor\\[4pt]
+\small PurrFEC Technical Whitepaper Portfolio, Paper 2 of 4}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+\begin{minipage}{0.95\linewidth}
+\small
+\textbf{Open Defensive Disclosure Notice.}
+This paper is an open defensive technical disclosure intended to establish
+public prior art under 35 U.S.C. \S~102, Article~54 of the European Patent
+Convention (EPC), and the applicable Patent Cooperation Treaty (PCT)
+prior-art and international-search rules, including Rule~33.1
+\cite{usc102,epc54,pct33}. It describes algorithms, mathematical
+constructions, wire formats, implementation techniques and alternatives
+for public study, implementation and examination. The permanent
+identifiers INV-S1 through INV-S5 provide an examination index.
+The legal effect of any disclosure depends on its actual public
+availability, relevant dates, subject matter and applicable law.
+This publication provides \textbf{no legal warranty of global patent
+freedom}, patent validity, non-infringement or freedom to operate.
+\end{minipage}
+\end{center}
+
+\begin{abstract}
+A live packet stream must often transmit each source immediately, recover
+losses before playout, and protect reference information more strongly
+than disposable traffic. This paper discloses five constructions from
+Serval. The first evaluates causal subspace-Cauchy equations by translated
+additive transforms and supports arbitrary repair subsets on a common
+frozen window. The second combines odd-order Fourier bins and shifted
+polynomial moments with a one-bit-tagged extension-field Cauchy
+overflow and a sticky pure-Cauchy multicast tail, freezing the
+rolling ordinal across overflow emissions to avoid bank rebuilds.
+The third maintains a rectangular reduced-row-echelon decoder with
+cached known-source contributions and algebraic expiration up to
+full-window erasures. The fourth combines variable-length planar
+coding, nested three-tier priority supports, normalized Cauchy and
+self-reciprocal Reed--Solomon generators, invertible byte-to-word
+tower promotion with transactional rollback, and priority-aware Schur
+elimination. The fifth uses shifted-Cauchy body equations, separate
+binary length markers, and endpoint-scoped continuous seven-bit label
+renewal to protect packets of up to 64 bytes in 67-byte repairs within
+compact sub-32~KiB individual encoder and decoder caller workspaces at
+$W=64$ with default tiny-mode capacities $U=32,V=64,J=Q=16$ ($30.56$~KiB
+combined).
+We specify rank conditions, counterexamples, wire encodings and
+hardware schedules, separating active unified-runtime mechanisms from
+disclosed archived embodiments. An inventory of 31 Lean~4 theorems
+(\texttt{ServalV2Bounds}) distinguishes formal algebraic guarantees
+from implementation tests and empirical measurements.
+\end{abstract}
+
+\noindent\textbf{Keywords.}
+Streaming forward error correction, causal coding, sliding-window
+erasure codes, unequal error protection, additive FFT, rolling moments,
+Cauchy matrices, Reed--Solomon codes, SIMD, Lean~4.
+
+\section{Introduction and Motivation}
+\label{sec:introduction}
+
+A sender releases source packet $D_s$ at sequence number $s$. A receiver
+may lose the packet, receive it out of order, or obtain it too late to
+meet an application deadline. Automatic repeat request (ARQ) depends on
+feedback and another transmission opportunity. Forward error correction
+(FEC) permits a receiver to use redundant packets already in flight.
+For live traffic, waiting to collect a complete source block can itself
+consume the available latency budget.
+
+The design objective is therefore a systematic causal encoder. It
+immediately releases each source and maintains enough state to generate
+repairs from the available history. A source need not wait for a future
+packet. A lost source still requires sufficient independent information,
+decoder admission capacity and processing time before it can be
+delivered. Zero block-buffering delay describes the sender's systematic
+operation.
+
+Three operating regimes motivate distinct constructions.
+\begin{enumerate}[label=(\roman*)]
+\item Continuous high-rate streams require bounded incremental work as
+the source window advances. A multicast tail may instead remain stationary
+while receivers independently sample a shared burst of repairs.
+\item Video streams contain packets of different lengths and different
+dependency costs. A missing reference picture may affect subsequent
+pictures that otherwise arrived intact. Useful protection must account
+for both the rank assigned to reference data and the actual transmitted
+bytes.
+\item Voice, interactive games and control links carry small datagrams.
+A repair format designed for a large maximum transmission unit can impose
+disproportionate overhead on these packets.
+\end{enumerate}
+
+The historical and mathematical context includes low-delay burst
+correction, streaming codes for mixed erasure channels, sliding-window
+random linear coding and on-the-fly network coding
+\cite{martinian,badr,rfc8680,rfc8681,tetrys}. The constructions here
+address the generator, state representation, decoding and implementation
+decisions that arise when such services are realized as a packet library.
+
+\subsection{Historical Context -- Patent Encumbrances in Error-Correction Coding}
+\label{sec:history}
+
+Berrou, Glavieux and Thitimajshima presented turbo codes in 1993
+\cite{turbo}. The France Telecom and TDF patent family includes French
+application 91~05280 of April~23, 1991 and US5446747A, filed April~16,
+1992 and granted August~29, 1995 \cite{turboPatent}. Its history spans
+approximately two decades of patent and licensing activity, including
+a publicly documented fee-bearing licensing agreement in 2003
+\cite{turboLicense}. The Digital Fountain and Qualcomm history of
+Raptor and RaptorQ includes RFCs~5053 and~6330 and associated IETF
+intellectual-property disclosures \cite{rfc5053,rfc6330,raptorIP}.
+Licensing conditions are relevant to default distribution in browsers,
+WebRTC stacks, Linux distributions and independent media applications
+where ARQ and fixed-rate Reed--Solomon (RS) codes are alternatives.
+Open-source RaptorQ implementations also exist \cite{openrq}. The
+available records do not establish an industry-wide causal account of
+deployment choices.
+
+Intel's SIMD table-lookup application US20040054879A1, filed July~1,
+2003 and published March~18, 2004, describes \texttt{PSHUFB} and issued
+as US7739319B2 on June~15, 2010 \cite{intel}. Jeff Reid's correspondence
+describes a 2006 Core~2 Duo SSSE3 RS implementation,
+\texttt{enc16.asm}, and earlier tape-drive tooling associated with the
+1987 QIC-40 \texttt{TECC.ASM} lineage \cite{reid,reidPublic}.
+StreamScale's application 13/341,833, filed December~30, 2011, issued
+as US8683296B2 on March~25, 2014 \cite{streamscale}. The patent appears
+in the GF-Complete/Jerasure notice and in
+\emph{StreamScale, Inc. v. Cloudera, Inc.}
+\cite{gfcomplete,cloudera}. Modern 3GPP NR specifications include
+LDPC and polar coding, alongside an established standards-essential
+patent declaration framework \cite{nr,etsiIP}. Wireless and storage
+coding implementers consequently have reason to document specific
+algorithms and machine realizations. For live streaming, WebRTC,
+selective forwarding units (SFUs), VoIP and control links, searchable
+disclosures should connect each mathematical construction to the
+actual packet representation and SIMD or hardware operations.
+
+\section{Unified Single-Codec Architecture and Innovation Index}
+\label{sec:taxonomy}
+
+The technical reference is unified Serval mainline revision
+\texttt{2ab155c054eaaef731dd6adcfbc5b7103fdace39}
+\cite{serval} (single-SHA 9980X benchmark certification recorded at
+code revision \texttt{f57a6a784314}, whose \texttt{src/} and
+\texttt{include/} trees are byte-identical to \texttt{2ab155c0}),
+paired with standalone Palomar Registry Lean~4 proof snapshot
+\texttt{8225471385678874cebea06271baf2159ea874a7} on
+\texttt{palomar/serval-streaming-mds} (synchronized in mainline
+\texttt{proofs/serval\_v2\_bounds/}) \cite{lean} and archived
+pre-unification subspace-Cauchy, self-reciprocal RS, and experimental
+\texttt{T64} artifacts preserved on \texttt{archive/serval-v1} at
+\texttt{b1f857710eea0ffa8084c59398c610ad38960eeb} \cite{v1csv,archivedfixtures}.
+Its authoritative public interface is \texttt{include/serval/serval.h}
+(paired with the header-only C++20 wrapper \texttt{include/serval/serval.hpp}),
+exposing a unified 22-function \texttt{serval\_*} C99 surface
+(4 introspection, 3 workspace/sizing, 6 encoder, and 9 decoder
+functions) configured through a 72-byte \texttt{serval\_options\_t}
+structure, a 12-byte \texttt{serval\_request\_t} repair directive,
+and a 56-byte \texttt{serval\_stats\_t} diagnostic block inside a
+single 64-byte-aligned caller-owned workspace with zero separate scratch
+allocation and zero steady-state heap allocation.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Permanent index of the five disclosed streaming constructions.}
+\label{tab:index}
+\begin{tabularx}{\linewidth}{@{}p{0.115\linewidth}p{0.17\linewidth}
+p{0.13\linewidth}YY@{}}
+\toprule
+Identifier & Streaming regime & Field & Principal result & Application\\
+\midrule
+INV-S1 & Subspace-Cauchy chunked window (archived \texttt{b1f85771}) & $\Fb{16}$ or $\Fb{32}$ &
+Translated interpolation, weighted coset fold and compressed Cauchy inversion &
+Telemetry and frozen-window multicast\\
+INV-S2 & General hybrid rolling + overflow & $\Fb{16}$ and $\Fb{32}$ &
+Odd-DFT + moments, 1-bit BE64 Cauchy overflow, mixed-rank bound and sticky tail MDS &
+Continuous media, wide windows and multicast\\
+INV-S3 & General incremental solver & $\Fb{32}$ &
+Incremental cached rectangular RREF and existential projection ($U\le 16384$) &
+Media receivers and SFUs\\
+INV-S4 & Three-tier priority UEP & $\Fb{8}$, $\Fb{16}$, $\Fb{32}$ &
+20-B CRC-16 header, $\Phi_{8\to 32}$ promotion/rollback, reciprocal RS and Schur recovery &
+Layered video and priority media\\
+INV-S5 & Compact tiny-packet burst & $\Fb{32}$ (archived $\Fb{64}$) + flags &
+Compact 67-B framing, continuous 7-bit label renewal and 31 Lean~4 theorems &
+Voice, game state and control datagrams\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Notation and field representation.}
+Let $W$ be the maximum source-window width, $E$ the exclusive endpoint,
+and $I(E)=[\max(0,E-W),E)$ for a zero-based stream. A repair ordinal is
+$r$. Its support $S_r$ is a subset of the current window. Unless otherwise
+specified, addition is XOR, denoted $\oplus$, and multiplication is field
+multiplication. Products of field scalars with packets act componentwise.
+An empty sum is zero, an empty product is one, and $0^0=1$.
+
+Write $F_b=\Fb{b}$. The characteristic-two quadratic tower (spanning
+$F_8,F_{16},F_{32}$ in the unified runtime and extending to $F_{64}$
+for the archived \texttt{T64} profile at \texttt{b1f85771}) is
+\begin{equation}
+\begin{aligned}
+F_8&=\F_2[t]/(t^8+t^4+t^3+t^2+1),\\
+F_{16}&=F_8[u]/(u^2+u+\hx{20}),\\
+F_{32}&=F_{16}[v]/(v^2+v+\hx{2000}),\\
+F_{64}&=F_{32}[w]/(w^2+w+\hx{20000000}).
+\end{aligned}
+\label{eq:tower}
+\end{equation}
+The base polynomial has bit representation $\hx{11D}$ and primitive
+element $\alpha=\hx{02}$. At each quadratic extension the lower component
+occupies the less significant half of the packed field word.
+The constants have absolute trace one, which gives irreducibility of
+the corresponding Artin--Schreier polynomial
+\cite{mathchapters,streamv2}.
+
+For $z^2+z+c=0$, the multiplication and inversion rules are
+\begin{align}
+(a+bz)(d+ez)&=(ad\oplus cbe)+(ae\oplus bd\oplus be)z,
+\label{eq:towermul}\\
+(a+bz)^{-1}&=\frac{(a\oplus b)+bz}{a(a\oplus b)\oplus cb^2},
+\qquad a+bz\ne0.
+\label{eq:towerinv}
+\end{align}
+The nontrivial quadratic conjugation sends $z$ to $z+1$.
+Multiplication by a fixed scalar admits a recursive three-product
+Karatsuba schedule. For example, setting
+$p_0=ad$, $p_1=b(ce)$ and $p_2=(a+b)(d+e)$ gives the two output
+components $p_0+p_1$ and $p_0+p_2$.
+
+\paragraph{Causal equations and rank.}
+For any of the linear body laws, let $K_r$ denote the known portion
+of the support and $X_r=S_r\setminus K_r$. The transmitted and reduced
+equations are
+\begin{equation}
+P_r=\bigoplus_{s\in S_r}c_{r,s}D_s,\qquad
+\bigoplus_{s\in X_r}c_{r,s}D_s
+=P_r\oplus\bigoplus_{s\in K_r}c_{r,s}D_s.
+\label{eq:causal}
+\end{equation}
+For consistent equations over a field, all unrestricted unknown
+components are uniquely determined precisely when the coefficient
+matrix has full column rank. A particular packet can be unique before
+the entire system is determined. This distinction is central to
+INV-S3 and INV-S4.
+
+\paragraph{Automatic semantic dispatch.}
+Callers configure semantic session properties rather than internal
+matrix numbers. Following creation or reset, the encoder ingests
+source packets with consecutive zero-based sequence numbers
+$s=0,1,2,\dots$, whereas the decoder accepts arbitrary arrival order
+across surviving sources and repairs subject to erasures, duplicates,
+and bounded reordering; both endpoints deterministically select the
+same internal streaming engine from \texttt{serval\_options\_t}
+(requiring binary flags \texttt{fixed\_size},
+\texttt{enable\_priority}~$\in\{0,1\}$ in \texttt{src/serval\_c.cpp}):
+\begin{enumerate}[label=(\roman*),leftmargin=2.1em,itemsep=2pt]
+\item \emph{Three-tier priority UEP} (\texttt{enable\_priority != 0},
+$16\le W\le 256$, $1\le S_{\max}\le 16383$): uses normalized
+$\Fb{8}$ Cauchy with automatic lossless $\Fb{8}\leftrightarrow\Fb{32}$
+overflow/tail promotion whenever $W\le 240$ and $W+2Q\le 240$, or
+native $\Fb{16}$ Cauchy for $241\le W+2Q$ ($W\le 256$).
+\item \emph{Compact tiny-packet burst MDS} (\texttt{enable\_priority == 0},
+$1\le S_{\max}\le 64$~B, $1\le W\le 128$): dispatches the 67-byte
+shifted-Cauchy $F_{32}$ engine (\texttt{T32}) with endpoint-scoped
+continuous seven-bit label renewal.
+\item \emph{General hybrid rolling + Cauchy overflow} (all other
+\texttt{enable\_priority == 0} sessions, $1\le W\le 16384$,
+$1\le S_{\max}\le 65536$~B): combines steady-state rolling
+four-moment encoding (\texttt{R4}) on the six profile widths
+$W\in\{64,128,1024,4096,8192,16384\}$ with automatic one-bit-tagged
+$F_{32}$ Cauchy overflow, sticky \texttt{SERVAL\_TAIL} multicast
+repairs, pure $F_{32}$ Cauchy emission on arbitrary non-profile
+window widths, and incremental rectangular RREF decoding (\texttt{M2-DEC})
+up to $U\le 16384$ simultaneous active erasures.
+\end{enumerate}
+
+\section[INV-S1 Causal and Frozen-Window Multicast]{[INV-S1] Causal Sliding-Window and Frozen-Window Contiguous Multicast Streaming over Primitive Byte and Subspace-Cauchy Tower Fields}
+\label{sec:s1}
+
+\subsection{The Innovation}
+\label{sec:s1innovation}
+
+In the archived pre-unification subspace-Cauchy chunked embodiment
+(preserved at \texttt{b1f85771}, superseded in the active unified
+runtime by the hybrid rolling-plus-Cauchy engine of Section~\ref{sec:s2}),
+the encoder maintains a moving window of $16\le W\le16384$ source
+packets of fixed positive byte length $S$. The first source establishes
+the initial sequence. Subsequent sources occupy consecutive sequence
+numbers, bounded by $2^{64}-33$. A plane-major ring retains the active
+data, with oldest entries leaving as the width reaches its limit.
+Aligned portions are converted to reusable polynomial representations.
+Repairs can be emitted before the window fills.
+
+\paragraph{A normalized subspace basis.}
+The byte-field Cantor basis in increasing index order is
+\[
+(e_0,\ldots,e_7)=
+(\hx{01},\hx{D7},\hx{4E},\hx{0A},
+ \hx{C5},\hx{48},\hx{09},\hx{FA}).
+\]
+For $0\le j<8$ define
+\[
+v_j=e_j,\quad v_{8+j}=e_ju,\quad
+v_{16+j}=e_jv,\quad v_{24+j}=e_juv.
+\]
+Write $\omega_i=\bigoplus_{j:i_j=1}v_j$ for the field element indexed
+by the binary digits $i_j$ of $i$. Define $V_g$ as the binary span
+of the first $g$ basis elements and put
+\begin{equation}
+s_0(X)=X,\qquad s_{g+1}(X)=s_g(X)^2\oplus s_g(X),\qquad
+\bar X_k(X)=\prod_{i:k_i=1}s_i(X).
+\label{eq:lch}
+\end{equation}
+This is a unit-normalized realization of the novel polynomial basis
+used in additive fast Fourier transforms
+\cite{cantor,lch,mathchapters}. It satisfies
+$s_j(v_k)=\delta_{jk}$ for $k\le j<32$,
+$s'_j=1$, and $s_j(X)=\prod_{a\in V_j}(X+a)$.
+The lower-triangular qualification matters at tower boundaries.
+
+\paragraph{Source and repair coordinates.}
+Set $y_s=\omega_{s\bmod 32768}$. The window-width bound makes these
+coordinates pairwise distinct within any active window.
+The encoder visits disjoint parity cosets of $V_4$ using a keyed
+odd-stride permutation. For $r=16m+j$, $0\le j<16$, its repair index is
+\begin{equation}
+i_r=2^b+16\big((am+d)\bmod 2^{b-4}\big)+j,\qquad
+x_r=\omega_{i_r},
+\label{eq:v1coord}
+\end{equation}
+where $b=15$ for $F_{16}$ and $b=23$ for $F_{32}$.
+Here $a$ is odd. For reproducibility, define the following unsigned
+32-bit mixing map $H$, with products reduced modulo $2^{32}$:
+\[
+\begin{aligned}
+z_1&=z\oplus(z\mathbin{\gg}16),&
+z_2&=\hx{7FEB352D}\,z_1,\\
+z_3&=z_2\oplus(z_2\mathbin{\gg}15),&
+z_4&=\hx{846CA68B}\,z_3,\\
+H(z)&=z_4\oplus(z_4\mathbin{\gg}16).
+\end{aligned}
+\]
+For the configured seed $k$, use
+$a=H(k\oplus\hx{9E3779B9})\mathbin{\mathrm{OR}}1$
+and $d=H(k\oplus\hx{85EBCA6B})$.
+The two parity domains contain respectively $32768$ and $8388608$
+distinct coordinates before repetition. A receiver obtains the actual
+coordinate index from the header.
+
+The causal repair for a window $[L,U)$ is
+\begin{equation}
+P_r=\bigoplus_{s=L}^{U-1}\frac{D_s}{x_r\oplus y_s}.
+\label{eq:v1cauchy}
+\end{equation}
+The common-support version freezes $L,U$ while advancing $r$.
+In the archived pre-unification API (\texttt{b1f85771}),
+\texttt{StreamEncoder::emit\_repair\_batch} accepted an array of
+per-packet output pointers (with no stride argument), while only the
+archived contiguous C99 wrapper
+\texttt{serval\_stream\_encoder\_emit\_repair\_batch\_contiguous}
+interpreted a zero stride as the repair wire length. By contrast, in
+the unified single-codec interface (\texttt{include/serval/serval.h}
+and \texttt{include/serval/serval.hpp}), a positive-count batch in
+\texttt{serval\_encoder\_emit\_repair\_batch} and
+\texttt{serval::Encoder::emit\_repair\_batch} requires a nonzero
+\texttt{stride} (returning \texttt{SERVAL\_SIZE} if
+\texttt{stride == 0} or $(n-1)\cdot\texttt{stride}\ge\texttt{capacity}$):
+each nonfinal slot $i<n-1$ receives available capacity
+$\min(\texttt{stride},\texttt{capacity}-i\cdot\texttt{stride})$ and
+must fit its emitted frame within that stride-delimited slot, whereas
+the final slot $i=n-1$ may use all remaining output-buffer capacity
+$\texttt{capacity}-(n-1)\cdot\texttt{stride}$. A stride covering the
+maximum repair size suffices for uniform slot allocation.
+
+\paragraph{Wire representation.}
+For $n_p=2$ or $4$, split the source into contiguous planes of
+$\lceil S/n_p\rceil$ bytes, zero-extending the final plane as needed.
+Equal offsets across the planes form field symbols, in increasing
+component-byte order. Concatenate the active portions of the
+repair planes. The resulting body is $n_p\lceil S/n_p\rceil$ bytes.
+The fixed repair header is specified in Table~\ref{tab:v1header}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Subspace-Cauchy fixed repair header, little-endian integer fields.}
+\label{tab:v1header}
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+Byte offsets & Field & Meaning\\
+\midrule
+0--7 & \texttt{win\_start} & Inclusive oldest covered sequence\\
+8--15 & \texttt{win\_end\_exclusive} & Exclusive endpoint\\
+16--23 & \texttt{repair\_seq} & Encoder repair ordinal\\
+24--27 & \texttt{repair\_coord} & Evaluation index, below $2^{16}$ or $2^{24}$\\
+28--29 & \texttt{flags} & Bit 0 selects $F_{32}$, all remaining bits zero\\
+30--31 & \texttt{reserved} & Zero\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Across the compact wire framings (\texttt{StreamShortFrame},
+\texttt{StreamRelativeFrame}, \texttt{M2-Var}, and \texttt{M2-R}),
+source headers span 2--9~B and repair headers span 5--14~B: the
+variable-length compact repair representation consumes 8--14~B,
+short framing supports 2--9~B source headers and 6--8~B short
+$F_{16}$ repair headers when the active width is at most 256 and the
+start is below $2^{32}$, and the relative frame format transmits a
+2~B source header or a 5-, 6- or 7~B repair header. It requires a
+transport-supplied, authenticated sequence interval with width strictly
+below $32768$ to reconstruct the omitted sequence bits
+\cite{codeMap}.
+
+\paragraph{Ring and bank maintenance.}
+Commit aligned groups of $G=2^g$ source rows with $4\le g\le8$.
+An unshifted inverse additive transform converts the group's samples
+to coefficients. The transform uses byte-field twiddles because
+$G\le256$. Maintain accumulated parity contributions for forthcoming
+16-coordinate cosets. A completed group can contribute to the current
+and future banks while source ingestion continues.
+
+When the left boundary cuts through a retained 16-row group $[b,b+16)$,
+an accumulator containing the old interval $[b,c)$ is corrected by
+adding the expired contribution $[b,L)$ and the new tail $[c,U)$.
+Every expired term cancels itself in characteristic two. The boundary
+passes each contain at most 15 rows when the interior consists of
+complete 16-row groups. For $W\le128$ and $S\le128$, the implementation
+can bypass the transformed banks and directly evaluate the Cauchy
+combination.
+
+\subsection{Algorithmic Impact}
+\label{sec:s1impact}
+
+The direct implementation performs $W$ packet-scale multiplications per
+repair on a full window. The weighted folding construction in
+Section~\ref{sec:s1proof} shares work among 16 repair positions.
+For $G=256$, the documented upper-fold row traffic decreases from
+720 to 272 rows per chunk, a factor of approximately $2.65$.
+The corresponding dominant folded work per repair is $O(W/16)$ packet
+operations. The asymptotic dependence on $W$ remains linear.
+
+The decoder first cancels known rows, then peels singletons and
+differences of compatible equations. Closed common-support components
+admit direct Cauchy inversion. Remaining masked components enter bounded
+elimination, including persistent RREF and Schur-based routes.
+The default history capacity is
+\[
+C_{\mathrm{ring}}=
+\operatorname{nextpow2}\big(\operatorname{clamp}(2W,256,65536)\big),
+\qquad C_{\mathrm{eq}}=\max(2W,256).
+\]
+The history multiplier is configurable from one to four.
+A hot prefix of 64 equations and a persistent $64\times64$ augmented
+tableau reduce ordinary working-set traffic. The augmented coefficient
+storage is at most 16~KiB for $F_{16}$ and 32~KiB for $F_{32}$.
+The first bounded transient elimination attempt uses a 128-unknown
+cap and can retry using the larger reserved scratch area.
+
+The archived single-core $W=1024$, $S=1408$, 25\% repair,
+15\% uniform-loss row reports $3.5169\GBs$ encoding and
+$3.1161\GBs$ decoding for AVX-512+GFNI with staged output copying.
+The stationary 128-repair emission-loop measurement
+(\texttt{4718188:bench/bench\_rateless.cpp}, timing a loop of 128
+individual repair emissions rather than the contiguous batch wrapper)
+at the same window and payload reports $1.1910\GBs$ (versus $0.57\GBs$
+for \texttt{catid/siamese}). At $W=4096$, $S=1408$~B and 10\% repair
+(5\% uniform loss), archived single-core encoding and decoding reach
+$3.88\GBs$ and $4.71\GBs$, outperforming \texttt{catid/siamese} by
+$2.70\times$ on encoding ($1.44\GBs$) and $1.93\times$ on decoding
+($2.44\GBs$), while recovering 1024-packet contiguous blackouts in
+$2.83$~ms ($2827.167\us$) at 10\% repair and $2.81$~ms
+($2808.139\us$) at 25\% repair, beyond \texttt{Siamese}'s
+255-erasure ceiling. On 32-packet bursts at $W=128$, $S=1408$~B and
+25\% repair, median recovery takes $31\us$ ($1.78\times$ faster than
+\texttt{Siamese} at $55\us$ and $88\times$ faster than RFC~8681
+\texttt{irtf-nwcrg/swif-codec} at $2710\us$).
+On the $W=1024$, $S=1408$, 25\% repair, 15\% drop memory test, the
+documented $F_{16}$ decoder workspace plus scratch occupied 3.07~MiB
+resident out of 12.19~MiB virtual \cite{benchmarks,v1csv}. These archived
+subspace-Cauchy measurements precede the migration from $\hx{11B}$ to
+$\hx{11D}$ and characterize that earlier archived evaluation.
+
+In the unified single-codec library \cite{abi}, caller-provided
+64-byte-aligned workspaces eliminate separate scratch allocations and
+achieve zero steady-state heap allocation across all 22 public C99
+entry points. The eight public ISA selections are scalar, NEON, SSSE3,
+AVX128, AVX2, AVX2+GFNI, AVX-512 and AVX-512+GFNI. Separate translation
+units isolate ISA-specific instructions; baseline NEON targets
+ARMv8.0-A, with optional SHA3 instructions isolated in dedicated
+translation units.
+
+\subsection{Downstream Applications}
+\label{sec:s1applications}
+
+A telemetry distributor can transmit each sample immediately and emit
+repairs periodically over the recent history. A market-data publisher
+can freeze the window at a sequence boundary and issue a shared repair
+batch. Receivers with different missing packets may consume different
+subsets of that batch.
+
+In an SFU, the sender can retain a bounded source history while a
+subscriber encounters a temporary outage. A frozen interval also
+provides a tail flush when a video segment ends. For an unmasked common
+support, a receiver with $e$ unknown packets requires $e$ distinct
+covering repair rows, subject to decoder capacity and correct payloads.
+
+\subsection{Proved Theorems and Machine-Checked Formalizations}
+\label{sec:s1proof}
+
+The following results correspond to Theorems~5.1--5.3 of the repository
+mathematics chapters \cite{v1math}. They are mathematical derivations
+outside the 31-declaration Lean inventory.
+
+\begin{theorem}[Origin-translated subspace-Cauchy factorization]
+\label{thm:translated}
+Let $G=2^g$, $4\le g\le8$, and let $[\beta,\beta+G)$ be an aligned
+source group with $G\mid\beta$ that does not cross a source-coordinate
+wrap. Set $o=\omega_{\beta\bmod32768}$ and let $\widetilde D$ be the
+degree-$<G$ interpolant of $D_{\beta+t}$ at $\omega_t$, $0\le t<G$.
+For $x\notin o+V_g$ and $Z=x+o$,
+\[
+\bigoplus_{t=0}^{G-1}\frac{D_{\beta+t}}{x+y_{\beta+t}}
+=\frac{\widetilde D(Z)}{s_g(Z)}.
+\]
+\end{theorem}
+
+\begin{proof}
+Alignment gives $y_{\beta+t}=o+\omega_t$. The vanishing polynomial of
+the interpolation set is $s_g$, and its derivative is identically one.
+Lagrange interpolation therefore gives
+$\widetilde D(Z)=s_g(Z)\sum_t D_{\beta+t}/(Z+\omega_t)$.
+The hypothesis makes the denominator nonzero.
+\end{proof}
+
+\begin{theorem}[Single-read weighted fold]
+\label{thm:fold}
+Write $\widetilde D(X)=\sum_{k<G}d_k\bar X_k(X)$ and let $h=\gamma+o$
+for a parity coset $\gamma+V_4$ outside the translated group. Define
+\begin{equation}
+\lambda_t=s_g(h)^{-1}\prod_{i=4}^{g-1}s_i(h)^{t_{i-4}},
+\qquad
+p_j=\bigoplus_{t=0}^{G/16-1}\lambda_t d_{16t+j}.
+\label{eq:fold}
+\end{equation}
+Here $t_i$ denotes bit $i$ of $t$. The sixteen group contributions are
+the shifted 16-point forward transform of $(p_0,\ldots,p_{15})$ at
+shift $h$.
+\end{theorem}
+
+\begin{proof}
+For $i\ge4$ and $u<16$, $s_i(h+\omega_u)=s_i(h)$.
+Factor the upper binary digits out of $\bar X_{16t+j}(h+\omega_u)$.
+The remaining factor is $\bar X_j(h+\omega_u)$. Substitution into
+Theorem~\ref{thm:translated} gives \eqref{eq:fold}.
+\end{proof}
+
+A forward radix-two butterfly maps $(a,b)$ to
+$(a+wb,a+(w+1)b)$, where $w$ is the relevant subspace-polynomial
+value on the first half of the shifted domain. Its inverse first
+recovers $b$ by adding the outputs and then recovers $a$.
+These butterflies implement the transforms in the two preceding
+theorems without an explicit interpolation matrix.
+
+For the documented $G=32$ example, take $D_t=(37t+11)\bmod256$,
+$\beta=0$ and $\gamma=\hx{FA00}$. Then
+$s_4(\gamma)=\hx{0A9F}$, $s_5(\gamma)=\hx{4EAC}$,
+$\lambda_0=\hx{2E41}$ and $\lambda_1=\hx{62E5}$.
+The first two repair symbols are $\hx{E5DE}$ and $\hx{9668}$.
+
+\begin{theorem}[Two-sided coset-compressed Cauchy apply]
+\label{thm:compressed}
+Let $x_a$ be distinct repair points and $y_b$ distinct erased source
+points, with disjoint point sets. Define
+\[
+A(X)=\prod_a(X+x_a),\quad B(X)=\prod_b(X+y_b),\quad
+d_x=\frac{B(x)}{A'(x)},\quad r_y=\frac{A(y)}{B'(y)}.
+\]
+For equal-sized sets and residuals $R_a$ from \eqref{eq:causal},
+\[
+D_b=r_{y_b}\bigoplus_a\frac{d_{x_a}R_a}{y_b+x_a}.
+\]
+Group the repair and source points into $V_4$-cosets with respective
+anchors $\gamma_m,\delta_c$. Let $a_m=s_4(\gamma_m)$,
+$b_c=s_4(\delta_c)$, and let $C_{m,j}$ be the global novel-basis
+coefficients of the degree-$<16$ polynomial interpolating the weighted
+repair values in coset $m$, with absent entries zero. If $a_m\ne b_c$
+for every participating pair, then the unscaled inner sum at
+$y_b=\delta_c+\omega_u$ is
+\[
+\FFT_{16,\delta_c}
+\left[
+\left(\bigoplus_m\frac{C_{m,j}}{b_c+a_m}\right)_{j=0}^{15}
+\right]_u.
+\]
+\end{theorem}
+
+\begin{proof}
+The first identity is the closed-form inverse of a Cauchy matrix
+\cite{schechter}. For coset $m$, its vanishing polynomial is
+$L_m(X)=s_4(X)+a_m$, with $s_4(X)=X^{16}+X$ and $L'_m=1$.
+The interpolant of the weighted residuals is
+$Q_m(X)=L_m(X)\sum_{x_a\in\gamma_m+V_4}d_{x_a}R_a/(X+x_a)$.
+At the requested source point $L_m(y_b)=b_c+a_m$.
+Linearity permits summation before the shifted forward transform.
+For complete cosets, $A$ and $B$ factor through $s_4$ and their
+derivatives are constant within each coset.
+\end{proof}
+
+Complete cosets reduce the inner payload multiply-accumulate count by
+a factor of 16 and the pairwise scalar reciprocal count by a factor of
+256. A colliding quotient requires separate handling.
+
+\paragraph{Frozen-window guarantee and its boundary.}
+The determinant of a square unmasked Cauchy matrix in characteristic
+two is
+\begin{equation}
+\det C=
+\frac{\prod_{i<j}(x_i+x_j)\prod_{i<j}(y_i+y_j)}
+{\prod_{i,j}(x_i+y_j)}.
+\label{eq:cauchydet}
+\end{equation}
+All factors are nonzero under the stated distinctness and disjointness
+conditions. The archived contiguous-batch regression in
+\texttt{tests/test\_serval\_r4\_fixed\_window\_fixtures.cpp}
+(at snapshot \texttt{b1f85771} \cite{archivedfixtures})
+checks all $\binom{27}{2}=351$ choices of two lost repairs for each of
+three frozen 25-hole masks at $W=1024$.
+
+A moving endpoint can destroy the determinant factorization. A
+three-row example in the repository has source indices $(0,1,2)$,
+repair indices $(128,132,160)$ and respective supports
+$[0,2)$, $[0,3)$ and $[1,3)$. A perfect matching exists, yet the masked
+matrix has rank two. Replacing the last repair index by 185 gives
+determinant $\hx{9B}$. These are algebraic coordinate examples for
+masked systems \cite{v1math}.
+
+\subsection{Broad Parametric and Hardware Generalizations}
+\label{sec:s1general}
+
+The interpolation construction extends to a binary extension field
+with a nested additive-subspace flag, appropriate normalization and
+enough disjoint evaluation points. A micro-coset of size $2^b$ permits
+the same decomposition into low $b$ basis digits and an upper weighted
+fold. A different basis may introduce derivative factors in Lagrange
+interpolation.
+
+Over a general finite field $\GF{q}$, the ordinary Cauchy construction
+uses $(x_i-y_j)^{-1}$ with disjoint point sets. Additive subspaces
+over the prime field provide corresponding vanishing polynomials.
+The XOR-specific cancellation and radix-two schedules require
+modification in odd characteristic.
+
+A scalar implementation can evaluate field products through log tables
+or direct polynomial reduction. SIMD implementations can use two
+nibble-indexed shuffle tables or fixed binary affine maps. An FPGA
+implementation can hold source planes in independent memory banks,
+streaming coefficients into butterfly pipelines and parity accumulators.
+A GPU can tile the coefficient and packet dimensions independently.
+An ASIC or SmartNIC can retain coset accumulators and ring-generation
+tags locally, using host memory for inactive history. Each realization
+must preserve the coordinate permutation, plane ordering and support
+boundaries.
+
+\section[INV-S2 Hybrid Rolling Moments and Cauchy Overflow]{[INV-S2] Hybrid Rolling Odd-DFT/Polynomial-Moment Streaming with One-Bit-Tagged Cauchy Overflow and Sticky Tail MDS}
+\label{sec:s2}
+
+\subsection{The Innovation}
+\label{sec:s2innovation}
+
+The general streaming engine combines a steady-state cyclic frequency
+component and $m$ moving-origin polynomial moments ($m=4$ in default
+\texttt{R4} and delayed-FIFO \texttt{R4\_D5}, or $m=6$ in orthogonal
+\texttt{R6\_ORTHO}) with an automatic one-bit-tagged $F_{32}$ Cauchy
+overflow and a sticky pure-Cauchy multicast tail. When
+\texttt{fixed\_size == 1} and $4\mid S_{\max}$, the protected source
+representation has coded length $S_c = S_{\max}$ with zero framing
+overhead; unaligned fixed-length packets ($4\nmid S_{\max}$) are
+zero-padded to $S_c = 4\lceil S_{\max}/4\rceil$ as
+$\text{payload}\Vert 0^{S_c-S_{\max}}$, and variable-length sessions
+(\texttt{fixed\_size == 0}) encode an $\ell$-byte payload
+($0\le\ell\le S_{\max}$) inside $S_c = 4\lceil (S_{\max}+4)/4\rceil$
+coded bytes using a little-endian 32-bit length prefix and trailing
+zero padding, $\LE_{32}(\ell)\Vert\text{payload}\Vert 0^{S_c-4-\ell}$
+(distinct from the separate 8-byte big-endian repair header prepended
+on the wire). The four contiguous $S_c/4$-byte planes are interpreted
+in $\hx{11D}$-tower component order $(p_0,p_2,p_1,p_3)$.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Exact rolling profile parameters from
+\texttt{r4\_get\_profile\_params}.}
+\label{tab:rparams}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+$W$ & $L$ & $A$ & $d$ & $c$ & $B$ & $N$\\
+\midrule
+64, 128 & 15 & 5 & 3 & 257 & 16 & 12\\
+1024 & 85 & 17 & 5 & 1 & 24 & 76\\
+4096, 8192, 16384 & 255 & 51 & 5 & 1 & 68 & 229\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Generator law.}
+Let $g=\hx{0104}$ be the primitive generator of $F_{16}^{\times}$,
+of order $65535$. Write $r=qL+j$, $0\le j<L$, $L=Ad$.
+Define
+\begin{equation}
+b_q=c(1+(q\bmod B)),\qquad
+f_r=b_q+j\frac{65535}{L},\qquad y_s=s\bmod W.
+\label{eq:freq}
+\end{equation}
+The residue $y_s$ is interpreted as the packed $F_{16}$ element.
+The coefficient and repair law are
+\begin{equation}
+c_{r,s}=g^{f_rs\bmod65535}\oplus
+\bigoplus_{i=0}^{m-1}a_{r,i}y_s^i,\qquad
+P_r=\bigoplus_{s\in I(E)}c_{r,s}D_s,
+\label{eq:r4law}
+\end{equation}
+with the frequency embedded in $F_{32}$ and $a_{r,i}\in F_{32}$.
+
+The default witness generator uses a 32-byte code seed and a 64-bit
+session epoch. For witness-pair index $t=0,1$ and additionally $t=2$
+for R6, construct the 17-byte input
+\[
+\LE_{64}(\mathrm{epoch})\Vert\LE_{64}(r)\Vert[t].
+\]
+Evaluate SipHash-2-4 using the first 16 seed bytes for $t=0,2$
+and the second 16 bytes for $t=1$. The low and high 32-bit halves
+of each result supply $a_{r,2t}$ and $a_{r,2t+1}$.
+The optional reference path reads $4m$ SHAKE128 output bytes in
+little-endian words, using the ASCII message
+\texttt{R}\emph{m}\texttt{/41789/}\emph{r}, with decimal $m,r$
+and no terminating zero. Both endpoints must select the same path
+\cite{streamv2}.
+
+\paragraph{Odd-order Fourier folding.}
+Set $\omega=g^{65535/L}$ and $\rho=\omega^A$. Since $L\mid255$,
+both belong to $F_8^\times$. Maintain the frequency residue sums
+\begin{equation}
+B_\ell^{(q)}=\bigoplus_{\substack{s\in I(E)\\s\bmod L=\ell}}
+g^{b_qs}D_s,\qquad
+F_{a,h}^{(q)}=\bigoplus_{k=0}^{d-1}\rho^{hk}B_{a+Ak}^{(q)}.
+\label{eq:bins}
+\end{equation}
+For a given repair, the frequency contribution becomes
+\begin{equation}
+P_r^{\mathrm{freq}}=
+\bigoplus_{a=0}^{A-1}\omega^{ja}F_{a,j\bmod d}^{(q)}.
+\label{eq:frequencyeval}
+\end{equation}
+The folded representation trades additional writes on a bin update
+for an evaluation over $A$ classes.
+
+\paragraph{Incremental replacement.}
+Suppose a full window accepts $D_s$ and removes $D_{s-W}$.
+At fixed bank $q$, the raw updates are
+\begin{align}
+B_{s\bmod L}^{(q)}
+&\mathrel{\gets}B_{s\bmod L}^{(q)}\oplus g^{b_qs}D_s,
+\nonumber\\
+B_{(s-W)\bmod L}^{(q)}
+&\mathrel{\gets}B_{(s-W)\bmod L}^{(q)}
+ \oplus g^{b_q(s-W)}D_{s-W}.
+\label{eq:binupdate}
+\end{align}
+A bin delta $\Delta$ at $\ell=a+Ak$ changes each folded entry
+$F_{a,h}$ by $\rho^{hk}\Delta$.
+In the filling phase the removal term is absent.
+
+Use the moving origin $h=y_s\mathbin{\mathrm{AND}}\hx{FF00}$ and store
+\begin{equation}
+M_i(h)=\bigoplus_{t\in I(E)}(y_t+h)^iD_t.
+\label{eq:moments}
+\end{equation}
+Because $y_s=y_{s-W}$, the replacement changes a moment by
+\begin{equation}
+\Delta M_i(h)=(y_s+h)^i(D_s+D_{s-W}).
+\label{eq:replacement}
+\end{equation}
+For the current 256-residue stripe, $y_s+h$ is a byte-field element.
+
+\paragraph{Bank transitions.}
+The physical-cursor sender maintains a current and a next bank.
+During the first $N$ sequential repair positions of a bank, the
+target next-bank scan progress is
+$\lfloor(j+1)W/N\rfloor$. The remaining positions fold up to two
+classes per step. Source replacements patch the portions of each bank
+whose physical slots have already been included. Generation tags permit
+a bank swap without zeroing the full bank.
+
+When $W\bmod L=4$, namely $W=64$ or $1024$, the sequence positions
+$s-4$ and $s-W$ occupy the same residue class modulo $L$. A four-slot
+delay ring and a drain-before-enqueue FIFO combine their scaled
+frequency contributions. The FIFO capacity is three by default and
+five under internal law~1 (\texttt{SERVAL\_V2\_LAW\_R4\_D5}; internal
+law~2 instead designates six-moment \texttt{SERVAL\_V2\_LAW\_R6\_ORTHO}). Outstanding delayed terms participate in repair
+evaluation. With zero delay, the steady-state R4 path fuses source
+storage, moment updates and frequency deltas into one payload sweep.
+
+Nonconsecutive repair ordinals would otherwise require catch-up or
+full-bank reconstruction. To support arbitrary paused-window bursts and
+multicast tails without disturbing steady-state bank schedules, the
+unified sender prepends an 8-byte big-endian repair header ahead of the
+$S_c$-byte coded body ($8+S_c$ wire bytes total) whose bit~63 serves as
+a one-bit \texttt{OVERFLOW} discriminator:
+\begin{enumerate}[label=(\roman*),leftmargin=2.1em,itemsep=2pt]
+\item \emph{Rolling mode} ($\text{bit }63 = 0$, bits $62..0 = r\in[0,2^{63})$):
+at any source endpoint $E$, rolling emission is selected when $W$ belongs
+to Table~\ref{tab:rparams}, sticky \texttt{tail\_mode} is inactive,
+\texttt{endpoint\_rolling\_emits}~$<T_{\mathrm{overflow}}(E,W)=\min(4,E,W)$,
+and \texttt{rolling\_next}~$<2^{63}$. Each rolling emission writes the
+8-byte big-endian header $\operatorname{BE}_{64}(r)$ and increments both
+\texttt{rolling\_next} and \texttt{endpoint\_rolling\_emits}. Each
+successful source addition (\texttt{serval\_encoder\_add\_source})
+resets the per-endpoint overflow cursor \texttt{cauchy\_next = 0},
+resets \texttt{endpoint\_rolling\_emits = 0}, and clears
+\texttt{tail\_mode = false}, while \texttt{rolling\_next} continues
+monotonically across endpoints.
+\item \emph{Cauchy overflow and sticky \texttt{SERVAL\_TAIL}}
+($\text{bit }63 = 1$, bits $30..0 = k\in[0,2^{31})$, bits $62..31 = 0$):
+once \texttt{endpoint\_rolling\_emits} reaches $T_{\mathrm{overflow}}(E,W)$,
+once \texttt{rolling\_next} reaches $2^{63}$, whenever $W$ is a
+non-profile window width, or immediately upon any
+\texttt{scope == SERVAL\_TAIL} request, the encoder freezes
+\texttt{rolling\_next}, emits pure $F_{32}$ Cauchy rows over the active
+window $I(E)$ with header $\operatorname{BE}_{64}(2^{63}\mathbin{\mathrm{OR}} k)$
+using $k =$~\texttt{cauchy\_next} (incrementing \texttt{cauchy\_next}
+and freezing \texttt{rolling\_next}, or returning
+\texttt{SERVAL\_EXHAUSTED} once \texttt{cauchy\_next} reaches $2^{31}$;
+an explicit \texttt{SERVAL\_TAIL} request latches
+\texttt{tail\_mode = true} across all general framing paths until the
+next successful \texttt{serval\_encoder\_add\_source}, while the
+aligned fixed-size fast path additionally sets \texttt{tail\_mode = true}
+on the first automatic overflow emission and unaligned/variable-length
+automatic overflow remains identically sticky at endpoint $E$ because
+rolling quota stays exhausted),
+and evaluates
+\begin{equation}
+x_k = \hx{80000000}\mathbin{\mathrm{OR}} k,\qquad
+y_s = s\bmod 2^{31},\qquad
+C_{k,s} = (x_k\oplus y_s)^{-1}_{F_{32}},\qquad s\in I(E).
+\label{eq:overflowcauchy}
+\end{equation}
+Because \texttt{rolling\_next} never advances during overflow, on
+eligible profile widths with remaining rolling ordinal space
+(\texttt{rolling\_next}~$<2^{63}$) the dual frequency banks remain
+positioned on consecutive rolling ordinals and resume $O(1)$ incremental
+replacement with zero jump rebuilds as soon as source ingestion continues.
+\end{enumerate}
+
+\subsection{Algorithmic Impact}
+\label{sec:s2impact}
+
+At fixed $m,d,S$, the replacement in
+\eqref{eq:binupdate}--\eqref{eq:replacement} has a bounded number
+of packet operations independent of the window width. The bank swap
+has constant metadata cost. Background scanning for consecutive
+ordinals touches at most $\lceil W/N\rceil$ physical positions per
+scan step, which is at most 14 for the listed widths through 1024
+and is 18, 36 and 72 respectively for the three wider widths.
+The Fourier query uses $A$ folded classes plus the outstanding
+queue contributions. The complete emission cost therefore retains
+an explicit dependence on the profile and the background scan.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Certified unified R4 measurements at $S=1408$~B (\texttt{fixed\_size = 1}),
+four sources per repair (25\% cadence), one AVX-512+GFNI core. Combined
+time is amortized per source; workspace is total public caller workspace.}
+\label{tab:r4bench}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$W$ & Emit p50 (ns) & Emit p99 (ns) & Combined (ns) & Encoder workspace (B)\\
+\midrule
+128   & 371  & 411  & 267.12 & 246080\\
+1024  & 640  & 711  & 281.89 & 1718720\\
+4096  & 1061 & 1142 & 431.21 & 6544448\\
+8192  & 1462 & 1582 & 524.94 & 12344384\\
+16384 & 2804 & 3895 & 866.04 & 23944256\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:r4bench} transcribes the certified unified \texttt{r4}
+rows from \texttt{results/serval\_v2\_benchmarks.csv} \cite{v2csv}
+(where $1408 / t_{\mathrm{comb}}$ corresponds to $5.27\GBs$ offered
+throughput at $W=128$, $4.99\GBs$ at $W=1024$, and $3.27\GBs$ at
+$W=4096$; at 10\% cadence, emission \texttt{p50/p99} is $361/401\ns$
+[$6.30\GBs$] at $W=128$, $651/831\ns$ [$6.83\GBs$] at $W=1024$, and
+$1082/1172\ns$ [$4.71\GBs$] at $W=4096$, outpacing \texttt{catid/siamese}
+by $12.13\times$ on \texttt{p50} and $41.9\times$ on \texttt{p99} at
+$W=4096$ 10\% cadence and $11.96\times$ / $13.8\times$ at 25\%
+cadence \cite{benchmarks}). In the unified library (\texttt{src/serval\_c.cpp}),
+both \texttt{serval\_encoder\_t} and \texttt{serval\_decoder\_t} use
+64-byte-aligned 192-byte wrapper structures (\texttt{alignas(64)},
+192~B on x86-64); querying \texttt{serval\_encoder\_workspace\_bytes}
+and \texttt{serval\_decoder\_workspace\_bytes} with
+\texttt{fixed\_size = 1} ($U=256$, $V=512$, $J=64$, $Q=64$) yields
+total public caller workspaces of $246{,}080$~B encoder and
+$1{,}531{,}200$~B decoder at $W=128$, $S_{\max}=1408$~B, and
+$1{,}718{,}720$~B encoder and $2{,}906{,}048$~B decoder at $W=1024$,
+$S_{\max}=1408$~B (at $W=128$, $S_{\max}=1200$~B,
+\texttt{fixed\_size = 1}, total public workspaces are $210{,}176$~B
+encoder and $1{,}392{,}512$~B decoder for $U=256$, or $619{,}904$~B
+decoder for $U=64$).
+The harness computes combined time as mean source-add time plus
+mean emission time divided by cadence. At $W=1024$ and cadence four,
+the AVX-512, AVX2+GFNI, AVX2, AVX-128, SSSE3 and scalar emission
+medians are respectively $901\ns$, $831\ns$, $1222\ns$ ($2.81\GBs$,
+$2.52\times$ faster \texttt{p50} than matched AVX2 \texttt{Siamese}
+at $3085\ns$), $2584\ns$, $2574\ns$ and $14142\ns$.
+The CSV provides R4 measurements. The six-moment R6 law has separate
+algebraic fixtures, and no R6 timing is inferred from those rows.
+
+The rolling sender stores a raw source ring, two frequency banks,
+moment packets, delay/FIFO entries and reusable scratch. Large-window
+memory is consequently linear in $WS$. The sender implementation
+separates the lazy and rolling layouts \cite{streamv2}.
+
+\subsection{Downstream Applications}
+\label{sec:s2applications}
+
+Continuous live-video encoding, cloud gaming and remote desktop
+transport can schedule repairs every fixed number of source packets.
+An application with variable repair cadence can treat the ordinal as
+a separate transmission counter. The lower source-replacement cost is
+particularly useful when the source rate substantially exceeds the
+repair rate.
+
+Internally, the engine provides an implementation flag
+(\texttt{SERVAL\_V2\_FLAG\_LAZY\_FULL\_SCAN}, not exposed in
+public \texttt{serval\_options\_t}) for lazy full-window scanning
+when repair emissions are rare. For a heterogeneous frozen-window
+multicast, the common-support construction in Section~\ref{sec:s1}
+provides a stronger arbitrary-subset guarantee.
+
+\subsection{Proved Theorems and Machine-Checked Formalizations}
+\label{sec:s2proof}
+
+\begin{proposition}[Fourier and shifted-moment equivalence]
+\label{prop:fourier}
+Equations \eqref{eq:bins} and \eqref{eq:frequencyeval} reproduce exactly
+the frequency component of \eqref{eq:r4law}. If $i\preceq j$ denotes
+binary submask inclusion and $\delta=h+h'$, then
+\begin{align}
+M_j(h')&=\bigoplus_{i\preceq j}\delta^{j-i}M_i(h),
+\label{eq:transport}\\
+a'_{r,i}&=\bigoplus_{\substack{j<m\\i\preceq j}}a_{r,j}h^{j-i},
+\qquad
+P_r^{\mathrm{mom}}=\bigoplus_{i=0}^{m-1}a'_{r,i}M_i(h).
+\label{eq:transformwitness}
+\end{align}
+\end{proposition}
+
+\begin{proof}
+Write $s\bmod L=a+Ak$. Then
+$\omega^{js}=\omega^{ja}\rho^{jk}$.
+The order of $\rho$ divides $d$, giving \eqref{eq:frequencyeval}.
+In the binomial expansion of $(z+\delta)^j$ over characteristic two,
+the surviving coefficients are exactly those with $i\preceq j$.
+Apply this identity first to $z=y_s+h$ and then to $y_s=z+h$.
+Collecting source coefficients gives both moment identities.
+\end{proof}
+
+For R4, the implementation orders the updates as
+\begin{equation}
+\begin{aligned}
+M'_0&=M_0,&
+M'_1&=M_1+\delta M_0,\\
+M'_3&=M_3+\delta(M_2+\delta M'_1),&
+M'_2&=M_2+\delta^2M_0.
+\end{aligned}
+\label{eq:horner}
+\end{equation}
+The old $M_2$ is consumed before it is overwritten. Four packet-scale
+multiplications implement this translation.
+
+\begin{proposition}[Frozen single-bank rank limitation]
+\label{prop:bankrank}
+Fix the source endpoint and a bank $q$. On a set of erased positions
+all congruent to $\ell$ modulo $L$, the repair rows of
+\eqref{eq:r4law} have rank at most $m+1$. If the vector
+$(g^{b_qs})_s$ lies in the span of the $m$ moment vectors
+$(y_s^i)_s$, the rank is at most $m$.
+\end{proposition}
+
+\begin{proof}
+On the selected columns the Fourier component is the single vector
+$(g^{b_qs})_s$ multiplied by $\omega^{j\ell}$.
+Each remaining term is an ordinal-dependent multiple of one of the
+$m$ fixed moment vectors. The dimension bound follows.
+\end{proof}
+
+For $m+1$ distinct residues $y_j$, define
+\[
+\lambda_j=\left(\prod_{k\ne j}(y_j+y_k)\right)^{-1}.
+\]
+Lagrange interpolation gives $\sum_j\lambda_j y_j^i=0$ for
+$0\le i<m$. Thus the additional condition
+$\sum_j\lambda_jg^{b_qs_j}=0$ exhibits a right null vector for every
+row in that bank.
+
+The archived regression
+\texttt{test\_r4\_r6\_m1\_orthogonality\_witnesses}
+in \texttt{tests/test\_serval\_v2\_stream.cpp} (at snapshot
+\texttt{b1f85771} \cite{archivedfixtures}) includes the following
+examples.
+\begin{center}
+\small
+\begin{tabular}{@{}rrrl@{}}
+\toprule
+$m$ & $W$ & First ordinal & Erased sequences\\
+\midrule
+4 & 128 & 60 & $0,15,30,75,105$\\
+6 & 128 & 210 & $1,16,31,46,61,91,121$\\
+4 & 1024 & 255 & $85,340,425,510,850$\\
+6 & 1024 & 340 & $85,255,425,510,595,680,1020$\\
+\bottomrule
+\end{tabular}
+\end{center}
+It checks annihilation across the entire indicated bank and a nonzero
+dot product on the next bank's first row. A separate fixed-window
+fixture at $W=128$ loses $(18,33,63,93,138)$ with newest sequence 138.
+In the archived fixture
+\texttt{tests/test\_serval\_r4\_fixed\_window\_fixtures.cpp}
+(\texttt{b1f85771} \cite{archivedfixtures}), sequential ordinals
+195--225 require 31 sends, including 26 dependent repairs, whereas
+ordinals 195--198 followed by 240 recover the same five packets with
+five sends.
+
+These examples establish explicit limitations of the pure rolling law on
+a paused window and motivate the hybrid overflow and sticky-tail theorems
+below.
+
+\begin{theorem}[Mixed rolling-plus-Cauchy rank criterion, 2-erasure singularity counterexample, and sticky \texttt{SERVAL\_TAIL} Cauchy MDS recovery]
+\label{thm:hybridtail}
+Fix an active window $I(E)$ of width $|I(E)|\le W\le 16384 < 2^{31}$ and
+an erased subset $U = \{s_1,\dots,s_e\}\subseteq I(E)$ of size $1\le e\le |I(E)|$.
+\begin{enumerate}[leftmargin=2.0em,itemsep=2pt]
+\item \textbf{(a) Mixed-rank criterion and extension bound.}
+Let $A\in F_{32}^{r_0\times e}$ denote $r_0$ received rolling rows
+restricted to $U$, with $\rank(A)=r<e$, and let $Z\in F_{32}^{e\times(e-r)}$
+have columns forming a basis for $\ker(A)$. For any $t\times e$ Cauchy
+overflow block $C$ with distinct labels $k_1,\dots,k_t\in[0,2^{31})$,
+\begin{equation}
+\rank\begin{pmatrix}A\\ C\end{pmatrix} = r + \rank(CZ).
+\label{eq:mixedrank}
+\end{equation}
+Select a nonzero witness $z\in\ker(A)$ supported on at most $r+1$
+columns of $U$ (obtained by expressing one non-pivot column in terms of at
+most $r$ pivot columns of $A$). Clearing the $r+1$ denominators of
+$\sum_{j} z_j (x\oplus y_{s_j})^{-1} = 0$ produces a nonzero polynomial
+in $x$ of degree at most $r$. Hence at most $r$ labels in $[0,2^{31})$ can
+fail to increase the rank above $r$: under an idealized mathematical
+sampling model selecting uniformly among the $2^{31}-t$ unused labels
+($t<2^{31}$), rank fails to increment with probability at most
+$r/(2^{31}-t)$, while deterministic sequential overflow labels encounter
+at most $r$ dependent collisions before strictly increasing rank.
+\item \textbf{(b) Explicit 2-erasure mixed singularity counterexample.}
+Top-bit denominator separation ($x_k\oplus y_s\ne 0$) does \emph{not}
+make a mixed rolling-plus-Cauchy pair unconditionally MDS. At
+$W=16384$, $E=16384$, zero 32-byte seed, epoch $0$, and missing sources
+$s_1=4121$ and $s_2=12791$, rolling ordinal $r=0$ has $F_{32}$ coefficients
+$(a,b)=(\hx{c7d49780},\hx{8ecb4d74})$ over the $\hx{11D}$ tower, while
+Cauchy overflow label $k=60$ ($x_{60}=\hx{8000003c}$) has
+$(c,d)=(\hx{c398e5b6},\hx{9af17028})$. Direct evaluation in $F_{32}$ gives
+\begin{equation}
+a\cdot(\hx{8000003c}\oplus 4121)
+= b\cdot(\hx{8000003c}\oplus 12791)
+= \hx{2e9124da},\qquad
+ad\oplus bc = \hx{00000000},
+\label{eq:mixedcounterexample}
+\end{equation}
+so the $2\times 2$ mixed matrix has rank $1<2$. By claim~(a) with $r=1$, at
+most one Cauchy label can collide with $(a,b)$: the decoder rejects $k=60$
+as \texttt{SERVAL\_DEPENDENT} with zero false emissions, and label $k=61$
+($x_{61}=\hx{8000003d}$) restores full rank~$2$
+(\texttt{tests/test\_frozen\_window.cpp} \cite{fixtures}).
+\item \textbf{(c) Sticky \texttt{SERVAL\_TAIL} conditional full-window MDS theorem.}
+When \texttt{scope == SERVAL\_TAIL} is requested from the first tail
+emission, \texttt{tail\_mode} suppresses rolling rows until the next source
+insertion. Every emitted tail repair at endpoint $E$ (before the $2^{31}$
+overflow-ordinal ceiling \texttt{SERVAL\_EXHAUSTED}) uses
+\eqref{eq:overflowcauchy} with bit~$31(x_k)=1$ and bit~$31(y_s)=0$, so
+$x_k\oplus y_s\ne 0$, distinct labels $k_1,\dots,k_e\in[0,2^{31})$ yield
+pairwise-distinct $x_{k_i}$, and $|I(E)|\le 16384 < 2^{31}$ guarantees
+pairwise-distinct $y_{s_j}$ even when 64-bit sequence numbers cross a
+$2^{31}$ boundary. By Schechter's Cauchy determinant identity,
+\begin{equation}
+\det\big((x_{k_i}\oplus y_{s_j})^{-1}_{1\le i,j\le e}\big)
+= \frac{\prod_{1\le i<j\le e}(x_{k_i}\oplus x_{k_j})(y_{s_i}\oplus y_{s_j})}
+       {\prod_{i=1}^{e}\prod_{j=1}^{e}(x_{k_i}\oplus y_{s_j})} \ne 0.
+\label{eq:tailcauchy}
+\end{equation}
+Consequently, any $e$ received repairs with distinct overflow labels
+emitted at the common endpoint $E$ (covering common support $I(E)$) form
+a nonsingular $e\times e$ system over $F_{32}$ on $U$, uniquely
+determining all $e$ missing packets whenever the surviving source symbols
+outside $U$ are known, the received equations are consistent, and the
+receiver is provisioned with sufficient erasure, variable, and reorder
+capacity to admit and retain those $e$ equations.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+For claim~(a), because the $e-r$ columns of $Z$ form a basis of
+$\ker(A)$, a vector $v\in F_{32}^e$ lies in the kernel of the stacked
+matrix $\binom{A}{C}$ if and only if $Av=0$ and $Cv=0$, which holds if
+and only if $v=Zy$ for a unique $y\in F_{32}^{e-r}$ satisfying $(CZ)y=0$.
+Hence $\dim\ker\binom{A}{C} = \dim\ker(CZ) = (e-r)-\rank(CZ)$,
+and rank-nullity on the $e$ columns gives
+$\rank\binom{A}{C} = e - \dim\ker\binom{A}{C} = r + \rank(CZ)$,
+proving \eqref{eq:mixedrank} without assuming a direct-sum complement in
+characteristic two. If $z\in\ker(A)\setminus\{0\}$ has support
+$J\subseteq U$ with $1\le |J|\le r+1$, multiplying
+$g(x)=\sum_{s\in J} z_s (x\oplus y_s)^{-1}$ by $P(x)=\prod_{s\in J}(x\oplus y_s)$
+gives $Q(x)=\sum_{s\in J} z_s \prod_{u\in J\setminus\{s\}}(x\oplus y_u)$ of
+degree at most $|J|-1\le r$. For any $s^*\in J$ with $z_{s^*}\ne 0$,
+$Q(y_{s^*}) = z_{s^*}\prod_{u\in J\setminus\{s^*\}}(y_{s^*}\oplus y_u)\ne 0$,
+so $Q\not\equiv 0$ has at most $r$ roots in $F_{32}$. Claims~(b) and~(c)
+follow from tower arithmetic \eqref{eq:towermul}--\eqref{eq:towerinv}
+and Cauchy's determinant formula. Declarations S28--S31
+(\texttt{HybridRollingCauchy.lean} in Section~\ref{sec:s5proof})
+machine-check the $2\times 2$ mixed singularity criterion and
+$\hx{11D}$-tower $F_{32}$ counterexample \eqref{eq:mixedcounterexample},
+the cleared-denominator degree-$(e-1)$ nullvector annihilation bound,
+the sticky-latch burst transitions and conditional full-window Cauchy
+uniqueness, and a symbolic $F_{32}$ witness at $W=16384$ (while multi-bank rollover and direct coefficient-oracle checks for
+the odd-DFT/moment law are preserved in the archived streaming suite
+\cite{archivedfixtures}, and the unified tests \cite{fixtures}
+regression-check the six supported rolling profile widths,
+frozen-window rank examples, mixed rolling/Cauchy singularity, and
+overflow/tail transitions).
+\end{proof}
+
+\subsection{Broad Parametric and Hardware Generalizations}
+\label{sec:s2general}
+
+For a field $\GF{q}$ with an element of order $L=Ad$, replace
+$65535/L$ by the appropriate exponent step. A subfield containing
+the $L$-th roots of unity can reduce the folded evaluation cost.
+Different frequency-bank schedules, source-coordinate periods,
+moment counts and deterministic witness families preserve the rolling
+decomposition when their coefficients are separable in the source
+and repair indices.
+
+The moving-origin formula extends through the ordinary binomial
+coefficients in the field's characteristic. In characteristic $p$,
+Lucas's theorem gives a base-$p$ digit test for nonzero coefficients.
+The single-bank rank analysis must be repeated when new basis
+functions are introduced.
+
+A SIMD sender can keep coefficient tables resident across packet
+strips and combine several source contributions before writing back.
+A GPU realization can assign residue classes to work groups. An FPGA
+or ASIC can implement separate frequency and moment pipelines with
+dual-bank memories, generation counters and a delay FIFO. A media DSP
+can exploit the short byte-domain stripe updates. Each alternative
+must define behavior at partial initialization, window wrap, reset
+and skipped ordinal boundaries.
+
+\section[INV-S3 Incremental Rectangular RREF]{[INV-S3] Incremental Cached Rectangular RREF Decoding with Pivot-Row Caching and Strip-Level SIMD Back-Substitution}
+\label{sec:s3}
+
+\subsection{The Innovation}
+\label{sec:s3innovation}
+
+M2-DEC is the receiver for the rolling fixed-size profile.
+It maintains a rectangular $U\times V$ tableau over $F_{32}$, with
+private right-hand-side (RHS) packet storage. Each live variable maps
+to a source sequence. A pivot map identifies its normalized row,
+and support masks identify the nonzero columns.
+
+In the public \texttt{serval\_options\_default} configuration
+(\texttt{include/serval/serval.h}), general streaming defaults to
+$W=128$ and variable-length $S_{\max}=1408$~B (\texttt{fixed\_size = 0}),
+resolving to $U=256$, $V=512$, reorder capacity $J=64$, and
+deferred-repair capacity $Q=64$ (whereas the consolidated rolling
+benchmark suite evaluates fixed-size $W=1024$, $S=1408$~B with
+$U=256$, $V=512$, $J=64$, $Q=64$). The source ring contains
+$R=W+J+128$ positions. Inline 64-bit bitmasks use four words (\texttt{kMaxUWords}~$=4$)
+along the pivot dimension ($U\le 256$, including each variable column's
+pivot-incidence mask) and eight words (\texttt{kMaxVWords}~$=8$) along
+the variable dimension ($V\le 512$, including each pivot row's
+free-variable mask), with the per-row and per-column incidence tables
+stored in the prepared workspace; the committed unified general-mode
+decoder permits $1\le U\le 16384$ and $V=\min(\max(2U,U),32768)=2U\le 32768$
+(with $0\le J,Q\le 64$) by allocating additional workspace-backed wide
+bitmasks whenever either inline threshold is exceeded
+(\texttt{src/serval\_c.cpp}, \texttt{m2\_dec.cpp})
+\cite{abi,m2source}.
+
+\paragraph{Admission and the known-source cache.}
+For high-water exclusive endpoint $H$, a repair ending before
+$\max(0,H-J)$ is expired. A newly accepted repair identifies its
+known and unknown positions. A cache of known-source Fourier bins and
+shifted moments supplies the second term on the right of
+\eqref{eq:causal}.
+
+When the cached known set changes from $K$ to $K'$, only
+$K\mathbin{\triangle}K'$ requires patching when the cache remains
+applicable. Matched deletions and insertions $s,s+W$ have a common
+moment coordinate. Their R4 contribution can be patched as
+\begin{equation}
+\Delta M_i=(y_s+h)^i(D_s+D_{s+W}).
+\label{eq:pairedpatch}
+\end{equation}
+Frequency terms retain their individual exponents. The paired routine
+is used for eligible R4 changes, including nonempty removal and
+addition sets of at most 64 each. R6 has the general moment-update path.
+
+For the class-major cache, let $d_t$ be the patch-operation count
+clamped to 255 and let $z_t$ store eight times the smoothed count.
+Initialize $z_0=8d_0$ and update
+\begin{equation}
+z_t=\left\lfloor\frac{7z_{t-1}+8d_t}{8}\right\rfloor.
+\label{eq:hysteresis}
+\end{equation}
+The unfolded cache enters folded mode when
+$z_t\le\lfloor72A/17\rfloor$ and the folded cache leaves it when
+$z_t\ge\lfloor104A/17\rfloor$. The gap prevents repeated layout
+transitions near a single threshold. A backward repair can be
+evaluated while keeping the forward cache unchanged.
+A contiguous-known frontier and word masks skip known ranges.
+
+\paragraph{Incremental insertion.}
+Write the incoming row as $(a,b)$ and a cached pivot row as $(p_i,y_i)$,
+where $p_{i,i}=1$. The operations below apply to the complete RHS
+packet for each scalar row operation.
+\begin{enumerate}[label=\arabic*.]
+\item Cancel all known data and reduce against existing pivots. For each
+nonzero incoming pivot coefficient $a_i$, replace
+$(a,b)$ by $(a,b)+a_i(p_i,y_i)$.
+\item If $a=0$, return a dependent-row status when $b=0$.
+A nonzero residual indicates an inconsistent equation.
+\item Select a nonzero free column $j$ and divide the row by $a_j$.
+This creates a candidate with unit pivot in column $j$.
+\item For every retained pivot row containing column $j$, add the
+candidate multiplied by that row's coefficient in column $j$. This
+is incremental Gauss--Jordan back elimination.
+\item Harvest singleton rows, transfer validated solutions into
+the known ring and delivery queue, and reclaim unused variable slots.
+\end{enumerate}
+
+The decoder preflights capacity and relevant state changes before
+committing the insertion. A transient pivot permits a closing equation
+to yield up to $U+1$ synchronous recoveries. A proportional free-variable
+row can also permit a retained pivot slot to be reused.
+
+When a systematic packet arrives for an active free variable, its
+contribution is removed from all affected equations. When it supplies
+a pivot variable, its cached equation becomes a residual constraint
+on the remaining variables and can be reinserted through the reduced-row
+path.
+
+\paragraph{Expiration and deferred repair handling.}
+When $s<H-R$, an active variable is projected out of the equation
+system. This preserves constraints on the surviving variables
+as proved below. An internal lazy-horizon mode can hold incoming repairs in
+the existing deferred ring to allow eligible reordered sources to
+arrive before spending elimination work, adding zero separate
+workspace. When \texttt{max\_active\_erasures} exceeds the inline
+word masks, \texttt{M2-DEC} automatically switches to workspace-backed
+wide bitmasks supporting up to $U\le 16384$ simultaneous erasures
+($V\le 32768$). A caller receiving \texttt{SERVAL\_DRAIN} drains pending
+solutions and retries the unconsumed input. At the end of a talkspurt,
+additional covering or sufficiently advanced repairs can flush
+underdetermined staged work.
+
+\subsection{Algorithmic Impact}
+\label{sec:s3impact}
+
+A retained pivot is reduced against an incoming row only when the
+relevant coefficient is nonzero. Already reduced pivot columns do not
+require repeated elimination from an independently reconstructed
+system. For $u$ retained pivot rows and $v$ active variable columns,
+a dense insertion has coefficient work $O(uv)$ and RHS work
+$O(uS)$ at fixed field-word width. Sparsity and singleton delivery
+reduce actual work. These are upper bounds for insertion, excluding
+known-source reconstruction, expiration and deferred replay.
+
+The SIMD organization separates the downward many-source/one-destination
+dot product from the upward one-source/many-destination update.
+The AVX-512+GFNI implementation stages up to 32 scalar coefficients per
+such kernel group and operates on 64-byte plane strips with masked
+tails. In the upward pass, the four input planes of a pivot strip
+can remain in registers while several output rows are updated.
+This avoids a separate payload traversal for every individual scalar
+coefficient operation.
+
+The decoder keeps the coefficient tableau, RHS packets, delivery
+storage and scratch in the prepared workspace. Its implementation
+header records a stack-frame design bound below 4~KiB and zero hot-path
+heap allocations. The certified $W=1024$, $S=1408$~B benchmark reports
+$2{,}906{,}048$~B public decoder caller workspace for in-order runs
+($J=64$, $2{,}905{,}856$~B backend plus the 192-byte
+\texttt{serval\_decoder\_t} wrapper; $2{,}860{,}480$~B for reordered
+$R=16$ runs configured with $J=32$), and $1{,}531{,}200$~B ($R=0$) /
+$1{,}485{,}632$~B ($R=16$) at $W=128$, $S=1408$~B \cite{v2csv,m2source}.
+At $W=128$, $S=1408$~B on one AVX-512+GFNI core, in-order 5\%
+uniform-loss decode goodput reaches $8.3031\GBs$ ($4.9851\GBs$ at
+$R=16$), while the configured 99\% pre-tail independent-loss stress
+row ($U=W$, delivering the final 16 sources cleanly so whole-pass loss
+is at most $96.875\%$ warm and $93.75\%$ cold at $W=128$, with
+catch-up repairs emitted upon each accumulated loss) sustains
+$2.1750\GBs$ on one core and $17.4896\GBs$ across eight warm cores
+($4.8879\GBs$ across eight \texttt{Cold\_SFU\_32x} cores).
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Certified M2-DEC measurements at $W=1024$, $S=1408$~B, one
+AVX-512+GFNI core. The last two columns report median API call times.}
+\label{tab:m2bench}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Loss (\%) & Reorder & Decode (GB/s) & Add source (ns) & Add repair (ns)\\
+\midrule
+5  & 0  & 6.3589 & 30  & 1873\\
+5  & 16 & 4.0059 & 80  & 2644\\
+10 & 0  & 4.5945 & 30  & 1632\\
+10 & 16 & 2.7960 & 110 & 2284\\
+15 & 0  & 3.6989 & 30  & 1352\\
+15 & 16 & 2.2697 & 131 & 1892\\
+25 & 0  & 2.8485 & 30  & 1031\\
+25 & 16 & 1.6399 & 211 & 1613\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The measurement harness divides total timed source payload bytes
+($4W$ sources per warm pass, $W+128$ per stream per cold pass, using
+synchronized per-pass max worker time for multi-threaded rows) by
+accumulated decoder-call time. In the ordinary-loss branch ($5\%$--$25\%$), it pairs nominal
+repair cadence with an inline catch-up repair whenever four losses
+accumulate since the preceding emission plus a trailing repair flush,
+whereas the configured 99\% high-loss branch ($U=W$, guaranteed clean
+final 16 sources) emits catch-up repairs upon each accumulated loss
+\cite{v2csv,benchmarks}. These results describe controlled
+decoder workloads rather than end-to-end recovery deadlines.
+
+\subsection{Downstream Applications}
+\label{sec:s3applications}
+
+A receiver can maintain playout progress across successive repairs
+without repeatedly reconstructing all previous elimination work.
+Caching particularly benefits a continuous media stream in which only
+a small fraction of the source window changes between repairs.
+
+An SFU can assign separate bounded workspaces to independent rooms.
+Ingress decoding can restore missing sources before packet selection
+and downstream re-encoding. The receiver's reorder setting can be
+matched to the application's packet latency tolerance. Sizing the
+delivery queue and promptly consuming recovered packets are necessary
+to sustain admission during a burst.
+
+\subsection{Proved Theorems and Machine-Checked Formalizations}
+\label{sec:s3proof}
+
+\begin{proposition}[Incremental RREF invariant]
+\label{prop:rref}
+Assume a consistent retained system in reduced row-echelon form.
+After inserting a consistent equation by the reduction, normalization
+and back-elimination operations of Section~\ref{sec:s3innovation},
+the resulting equations have the same solution set as the old system
+intersected with the new equation. A nonzero reduced coefficient row
+increases rank by one before solved-variable removal.
+\end{proposition}
+
+\begin{proof}
+Adding a scalar multiple of another equation and scaling by a nonzero
+element are invertible row operations. Reduction eliminates existing
+pivot coordinates from the candidate. A remaining nonzero row is
+independent of the retained row space. Its normalization, followed by
+elimination of its pivot from the retained rows, leaves every pivot
+column a unit column. Substitution of a uniquely solved variable
+preserves the remaining solution set.
+\end{proof}
+
+\begin{theorem}[Existential expiration projection]
+\label{thm:projection}
+Let $A x=b$ be consistent, and expire a variable $x_s$.
+If some row $p$ has $a_{p,s}\ne0$, perform
+\begin{equation}
+R_i\mathrel{\gets}R_i+
+\frac{a_{i,s}}{a_{p,s}}R_p\qquad(i\ne p)
+\label{eq:projection}
+\end{equation}
+over the binary extension field. Delete row $p$ and column $s$.
+The remaining system describes exactly the projection of the original
+solution set onto the retained coordinates.
+\end{theorem}
+
+\begin{proof}
+All transformed rows except $p$ have zero coefficient in column $s$.
+An original solution restricts to a solution of the retained equations.
+Conversely, any solution of those equations extends to a solution of
+row $p$ by choosing
+\[
+x_s=a_{p,s}^{-1}\left(b_p+
+\sum_{j\ne s}a_{p,j}x_j\right).
+\]
+Inverting the row operations recovers a solution of the original
+system. If the column was already zero, deletion of the column alone
+performs the projection.
+\end{proof}
+
+\paragraph{Proportional-row reuse.}
+Suppose a retained equation is $x_i+\lambda z=b_i$, where $z$
+denotes a linear combination of free variables, and a reduced candidate
+is $z=b$. Substitution determines $x_i=b_i+\lambda b$ and releases
+its former pivot position. The candidate can occupy that position
+without increasing retained row count. This is the algebraic mechanism
+underlying the capacity-preserving path.
+
+The archived regression suites (\texttt{b1f85771}
+\cite{archivedfixtures}) include the 257-source closing case at the
+256-row cap (\texttt{test\_serval\_v2\_stream.cpp}) and the lag-64
+admission / lag-65 expiration boundary fixtures
+(\texttt{test\_serval\_r4\_fixed\_window\_fixtures.cpp}), while
+the unified suite (\texttt{tests/test\_stream.cpp} \cite{fixtures})
+verifies a 257-source contiguous burst under $U=512$. The M2-DEC state machine and SIMD routines are outside the
+Lean theorem inventory. The matrix-pencil results in
+Section~\ref{sec:s5proof} concern a separate block construction.
+
+\subsection{Broad Parametric and Hardware Generalizations}
+\label{sec:s3general}
+
+The RREF and projection results apply to arbitrary fields. Over odd
+characteristic, elimination uses subtraction. A receiver can use
+a different pivot ordering, sparse adjacency records, dense bitmaps,
+blocked elimination or a variable-size cache, provided that each
+committed change preserves the represented constraints.
+
+An FPGA implementation can store pivot metadata in small on-chip
+memories and RHS strips in independent banks. A SmartNIC may keep
+the common small-rank state on the device and transfer larger
+components to host memory. A GPU can execute batched row updates over
+independent streams. On a media DSP, a bounded pivot cache and
+predetermined scratch schedule can be paired with a playout clock.
+The implementation must distinguish an input rejected before consumption
+from a committed equation whose solutions await delivery.
+
+\section[INV-S4 Variable-Length Multi-Tier UEP]{[INV-S4] Unpadded Variable-Length Planar Multi-Tier Unequal Error Protection, Nested EGS Equations, Self-Reciprocal RS Cohorts, and Incremental H-First Schur Decoding}
+\label{sec:s4}
+
+\subsection{The Innovation}
+\label{sec:s4innovation}
+
+The \texttt{STREAM\_UEP} wire profile, numerical value 101, combines
+variable-length source representation with explicit priority support.
+Its public maximum packet size $S_{\max}$ lies in $[1,16383]$.
+An actual source may have length $0\le\ell_s\le S_{\max}$.
+The one-byte tier is
+\[
+\tau_s=
+\begin{cases}
+0&\text{HIGH,}\\
+1&\text{MID,}\\
+2&\text{LOW.}
+\end{cases}
+\]
+When \texttt{enable\_priority != 0}, the unified configuration
+resolves defaults to
+\[
+W=128,\quad S_{\max}=1408,\quad U=64,\quad V=128,\quad
+J=32,\quad Q=0
+\]
+($1\le U\le 256$, $V=\min(\max(2U,128),512)$, $0\le J,Q\le 64$),
+automatically selecting normalized $F_8$ Cauchy (with lossless
+$F_8\leftrightarrow F_{32}$ overflow/tail promotion) whenever
+$16\le W\le 240$ and $W+2Q\le 240$, and paired $F_{16}$ Cauchy
+whenever $W>240$ or $W+2Q>240$ ($16\le W\le 256$)
+\cite{abi,uepmath,uepsource}.
+
+\paragraph{Planar framing and watermarks.}
+Use a logical length $L_s=1+\ell_s$, including the tier.
+The protected byte string is
+\begin{equation}
+B_s=\LE_{16}(L_s)\Vert[\tau_s]\Vert D_s,\qquad
+|B_s|=3+\ell_s.
+\label{eq:slot}
+\end{equation}
+For $u=1,2,4$ byte planes, corresponding to $F_8,F_{16},F_{32}$,
+distribute successive groups of $u$ logical bytes across the planes.
+The $F_{32}$ physical order is $(p_0,p_2,p_1,p_3)$.
+For example, the first quadruple consists of the low length byte,
+high length byte, tier and first payload byte, with the last value
+zero for an empty source.
+
+For support $S_r\ne\varnothing$ the transmitted per-plane watermark
+and exact repair size are
+\begin{equation}
+\qw=\max_{s\in S_r}\left\lceil\frac{2+L_s}{u}\right\rceil,
+\qquad B_{\mathrm{repair}}=20+u\qw
+\label{eq:watermark}
+\end{equation}
+(extending the archived 16-byte pre-unification header formula
+$16+u\qw$ by four \texttt{ord31} bytes).
+Let $P$ be the aligned physical plane stride. The internal vectorized
+watermark is
+\[
+\qs=\min\left(P,\;64\left\lceil\frac{\qw}{64}\right\rceil\right).
+\]
+The packer writes directly into the ring's planar destination. It
+clears incomplete symbols and the dirty tail up to the maximum of
+the previous and new SIMD watermarks. There is no intermediate
+maximum-MTU padded source object. The caller's payload bytes are
+copied into retained state, and the wider-field emission paths copy
+active planar prefixes into the wire buffer. The direct packing
+optimization eliminates an intermediate staging copy.
+
+A repair contains only its active per-plane prefixes. Algebraic zero
+extension of shorter sources and final-symbol rounding remain necessary.
+For $u=1$, an empty HIGH source is the three-byte string
+\texttt{01 00 00}.
+
+\paragraph{Nested expanding-generator-submatrix equations.}
+For a selected span $w_r$, let
+$I_r=[E-w_r,E)$ and define
+\[
+I_r^{\Htier}=\{s\in I_r:\tau_s=0\},\qquad
+I_r^{\Htier\Mtier}=\{s\in I_r:\tau_s\le1\}.
+\]
+Then $I_r^{\Htier}\subseteq I_r^{\Htier\Mtier}\subseteq I_r$.
+The expanding-generator-submatrix (EGS) construction selects an
+actual support $S_r$ and emits
+\begin{equation}
+P_r=\bigoplus_{s\in S_r}c_{r,s}B_s.
+\label{eq:uepequation}
+\end{equation}
+The descriptor transmitted in the header determines membership,
+including any truncation.
+
+In the public C99/C++20 API, callers pass no packed repair ordinal;
+instead, \texttt{serval\_encoder\_emit\_repair} accepts the 12-byte
+\texttt{serval\_request\_t} directive containing \texttt{scope}
+(\texttt{SERVAL\_NORMAL}~$=0$, \texttt{SERVAL\_HIGH\_ONLY}~$=1$,
+\texttt{SERVAL\_HIGH\_MED}~$=2$, \texttt{SERVAL\_ALL}~$=3$,
+\texttt{SERVAL\_TAIL}~$=4$), an optional causal \texttt{span}
+($0<$~\texttt{span}~$<W$ shortens the candidate window), and an
+optional raw-payload ceiling $B_{\mathrm{cap}} =$~\texttt{max\_source\_bytes}
+(disabled when $B_{\mathrm{cap}} = 0$, and otherwise filtering eligible
+slots by raw payload byte length
+$\ell_s\le\min(B_{\mathrm{cap}},S_{\max})$). When
+\texttt{scope == SERVAL\_NORMAL}, sticky \texttt{tail\_mode} is
+inactive, and the endpoint-wide 15-bit byte-field bitmap
+\texttt{endpoint\_gf8\_used} has not yet reached $\hx{7FFF}$, the
+unified UEP scheduler rotates requested coverage across HIGH, HIGH+MID,
+and Full according to \texttt{sched\_turn}~$\bmod 3$ (advancing
+\texttt{sched\_turn} only on a successful \texttt{SERVAL\_NORMAL}
+emission). Once \texttt{endpoint\_gf8\_used} reaches $\hx{7FFF}$ on
+an $F_8$ session, \texttt{SERVAL\_NORMAL} overrides the rotation to
+force Full coverage (\texttt{req\_tier}~$=2$) and promotes to
+$\hx{A0}$-tagged $F_{32}$ even without a prior \texttt{SERVAL\_TAIL}
+request. Explicit tier requests (\texttt{SERVAL\_HIGH\_ONLY},
+\texttt{SERVAL\_HIGH\_MED}, \texttt{SERVAL\_ALL}) preserve their
+requested tier (including across $\hx{A0}$ promotion) without advancing
+\texttt{sched\_turn}, while \texttt{SERVAL\_TAIL} covers all tiers
+and latches \texttt{tail\_mode = true} until the next
+\texttt{add\_source}. Tier fallback (\texttt{HIGH} $\to$
+\texttt{HIGH+MID} $\to$ \texttt{Full}) is enabled exclusively for
+\texttt{SERVAL\_NORMAL}; if an explicit tier request finds no
+eligible source packets, the encoder returns public status
+\texttt{SERVAL\_EMPTY} ($1$, mapped from internal
+\texttt{SERVAL\_STATUS\_NEED\_MORE\_PACKETS}). Header scope bits
+distinguish explicit all-HIGH equations from non-HIGH or fallback
+equations.
+
+\paragraph{Internal packed ordinal representation.}
+Internally, \texttt{uep\_make\_repair\_ord}
+(defined in \texttt{src/internal/v2\_stream/uep\_stream.hpp} and
+called in \texttt{uep\_stream.cpp}, whereas the archived C99 header
+\texttt{b1f85771:include/serval/serval\_c.h} exported
+\texttt{serval\_stream\_v2\_pack\_uep\_repair\_ord}) packs the
+31-bit ordinal into bits 0--30; \texttt{uep\_stream.cpp} ORs bit~59
+(\texttt{kUepOrdForceGf32Tail}, forcing $\hx{A0}$-tagged $F_{32}$
+promotion) separately, requires bit~31 and bits 60--63 to be zero
+(mask $\hx{F000000080000000}$), and places a three-bit internal
+directive in bits 56--58 (for directives 5--7, bits 48--55 carry
+\texttt{custom\_span} and bits 32--47 carry an internal per-plane
+$\qw$ cap, set to zero when the public wrapper filters by raw
+\texttt{max\_source\_bytes} out-of-band; bits 32--55 must be zero for
+directives 0--4; under internal directive~0, internal law~11 rotates
+by $r\bmod 3$ while other internal laws alternate HIGH and Full by
+$r\bmod 2$):
+
+\begin{center}
+\small
+\begin{tabularx}{0.96\linewidth}{@{}lY@{}}
+\toprule
+Internal directive & Requested support\\
+\midrule
+0 & Internal law-default cadence\\
+1 & HIGH only\\
+2 & HIGH and MID\\
+3 & Full window\\
+4 & Latest contiguous HIGH run\\
+5, 6, 7 & Respectively HIGH, HIGH and MID, or Full with optional
+\texttt{custom\_span} and internal per-plane $\qw$ cap\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{Four disclosed generator families (active unified laws vs.\ archived SR cohorts).}
+In the committed unified runtime (\texttt{v2\_primitives.hpp}), the
+active internal UEP law constants are $10,11,12,13,15$, with public
+sessions dispatching law~12 ($W+2Q\le 240$, promoting to $F_{32}$
+on overflow or tail) or law~13 ($W+2Q>240$). Law~14 (self-reciprocal
+cyclic RS cohorts) is an archived historical embodiment preserved on
+\texttt{archive/serval-v1} (\texttt{b1f85771}). Together these span
+four algebraic generator families:
+
+\begin{enumerate}[label=\textbf{\arabic*.},leftmargin=1.8em]
+\item \textbf{Paired $F_{32}$ Cauchy (internal laws 10, 11, and 15;
+active promoted overflow/tail law).}
+Use $b=32$ in the coordinate construction \eqref{eq:uepx} below.
+
+\item \textbf{Paired $F_{16}$ Cauchy (internal law 13; active wide-window UEP law).}
+Use $b=16$ in the same construction whenever $W>240$ or $W+2Q>240$.
+
+\item \textbf{Normalized $F_8$ Cauchy (internal law 12; active default UEP law for $W+2Q\le 240$).}
+Let $i=r_{31}\in\{0,\dots,14\}$ on the unified wire ($r_{31}<15$
+enforced on receipt; modulo-15 reduction applied only in archived
+internal callers) and $j=s\bmod 240$. The
+coefficient is
+\begin{equation}
+c_{i,j}=\frac{240\oplus j}{(240+i)\oplus j}.
+\label{eq:norm}
+\end{equation}
+Here the integer labels are interpreted as byte-field elements.
+For $i=0$, all coefficients equal one and the repair requires only XOR.
+
+\item \textbf{Self-reciprocal cyclic RS cohorts (historical law 14,
+preserved at \texttt{b1f85771}).}
+In the archived pre-unification API (which exposed
+\texttt{opts.attempt}, absent from unified
+\texttt{serval\_options\_t}), setting \texttt{opts.attempt == 6}
+selected six parities (SR6) and otherwise four (SR4). The disclosed
+generators and paired-vector recurrences are given below.
+\end{enumerate}
+
+For the first two families set
+$\widetilde r=r\bmod2^{b-1}$ and $y_s=s\bmod2^{b-1}$.
+The unsigned integer construction of the paired repair label is
+\begin{equation}
+\begin{aligned}
+p_b&=\left(a_b\left\lfloor\widetilde r/2\right\rfloor+
+                 \eta_b\right)\bmod2^{b-2},\\
+x_r&=2^{b-1}+2p_b+(\widetilde r\bmod2),&
+c_{r,s}&=(x_r\oplus y_s)^{-1}.
+\end{aligned}
+\label{eq:uepx}
+\end{equation}
+The multipliers are $a_{32}=\hx{2C957F2D}$ and
+$a_{16}=\hx{2F2D}$. For the 64-bit session epoch $e$, form
+\[
+\begin{aligned}
+z_b&=\big(e\cdot\hx{9E3779B97F4A7C15}\bmod2^{64}\big)\oplus k_b,\\
+\eta_b&=\big(z_b\oplus(z_b\mathbin{\gg}b)\big)\bmod2^{b-2},\\
+k_{32}&=\hx{14057B7EF767814F},&
+k_{16}&=\hx{2545F4914F6CDD1D}.
+\end{aligned}
+\]
+The odd multiplier permutes the $2^{b-2}$ pair indices and
+$x_{2k+1}=x_{2k}\oplus1$ within the ordinal domain.
+The source and repair labels occupy opposite half-spaces.
+The $F_{16}$ coordinate period is $32768$. The $F_{32}$ construction
+uses all $2^{31}$ available ordinals.
+
+\paragraph{Reciprocal generators and paired-vector recurrence.}
+Self-reciprocal generator constant sharing and paired-vector SIMD
+scheduling are explicitly attributed to
+\textbf{Correspondence with Jeff Reid} (\texttt{jeffareid@jeffareid.net})
+\cite{reid}. In $F_8$ with $\alpha=\hx{02}$ define
+\begin{equation}
+\begin{aligned}
+g_4(X)
+&=\prod_{k=126}^{129}(X+\alpha^k)\\
+&=X^4+\hx{38}X^3+\hx{CF}X^2+\hx{38}X+1,\\
+g_6(X)
+&=\prod_{k=125}^{130}(X+\alpha^k)\\
+&=X^6+\hx{25}X^5+\hx{6C}X^4+\hx{8E}X^3\\
+&\quad+\hx{6C}X^2+\hx{25}X+1.
+\end{aligned}
+\label{eq:srpoly}
+\end{equation}
+The roots occur in inverse pairs because $\alpha^{255}=1$.
+Consequently $X^mg_m(X^{-1})=g_m(X)$.
+
+Initialize the $m$ parity vectors to zero and process active packets
+from oldest to newest. For SR4, let $f=R_3+B_s$ and compute
+\begin{equation}
+\begin{aligned}
+a&=\hx{38}f,& b&=\hx{CF}f,\\
+R'_3&=R_2+a,& R'_2&=R_1+b,\\
+R'_1&=R_0+a,& R'_0&=f.
+\end{aligned}
+\label{eq:sr4}
+\end{equation}
+For SR6, let $f=R_5+B_s$ and compute
+\begin{equation}
+\begin{aligned}
+a&=\hx{25}f,& b&=\hx{6C}f,& c&=\hx{8E}f,\\
+R'_5&=R_4+a,& R'_4&=R_3+b,& R'_3&=R_2+c,\\
+R'_2&=R_1+b,& R'_1&=R_0+a,& R'_0&=f.
+\end{aligned}
+\label{eq:sr6}
+\end{equation}
+All additions in \eqref{eq:sr4} and \eqref{eq:sr6} are XORs.
+Each distinct tap product serves both mirror positions when the
+positions differ. The encoder can rotate register names in successive
+steps and update independent packet strips in parallel.
+
+For a cohort of $n$ active sources and zero-based active position $i$,
+the decoder uses $d=n-1-i$ and
+\begin{equation}
+c_{j,d}=[X^j]\big(X^{m+d}\bmod g_m(X)\big),
+\qquad j=r\bmod m.
+\label{eq:srcoeff}
+\end{equation}
+The implementation precomputes these remainder columns for
+$0\le d<240$ and caches the cohort's parity outputs.
+
+In the active unified $F_8$ encoder, a 15-bit endpoint-wide bitmap
+\texttt{endpoint\_gf8\_used} ($\hx{7FFF}$) shares a single budget of
+15 byte-field row labels $0\ldots 14$ across all support selections at
+the current endpoint $E$ (preferring XOR-only row~$0$ on multi-tier
+emissions and reserving rows $1\ldots 14$ until needed); once all 15
+$F_8$ labels at endpoint $E$ are consumed, upon any
+\texttt{SERVAL\_TAIL} request, or if an internal caller reuses an
+already consumed row label within the matching support context
+(\texttt{gf8\_used\_rows\_mask}), the encoder automatically promotes
+emissions to $\hx{A0}$-tagged $F_{32}$ Cauchy rows rather than failing.
+(In the archived pre-promotion byte-field implementation at
+\texttt{b1f85771}, the sender tracked used row labels modulo 15 or
+modulo $m\in\{4,6\}$ within the most recent matching support context
+and returned \texttt{SERVAL\_STATUS\_CAPACITY\_EXCEEDED} immediately
+on any row-label reuse within that context, including before all 15
+normalized-Cauchy or four/six SR cohort labels had been consumed.)
+
+\paragraph{Twenty-byte self-describing UEP wire header.}
+Table~\ref{tab:uepheader} specifies the serialized 20-byte UEP wire
+header in unified Serval (extending the 16-byte descriptor-plus-CRC
+prefix with the explicit 31-bit little-endian repair ordinal at bytes
+16--19 so \texttt{serval\_decoder\_add\_repair} requires only the
+frame buffer and causal window endpoint \texttt{frame.end}).
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Unified 20-byte UEP repair header. Multi-byte fields are little-endian.}
+\label{tab:uepheader}
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+Bytes & Field & Definition\\
+\midrule
+0 & \texttt{hdr\_mode} &
+High nibble $\hx{A0}$ for $F_{32}$ (including promoted tail/overflow),
+$\hx{B0}$ for normalized $F_8$ Cauchy, or $\hx{C0}$ for $F_{16}$ Cauchy
+($\hx{D0}$ reserved in historical SR studies).
+Bits 0--1 select the support descriptor.
+Exactly one of bits 2 and 3 must be set.\\
+1 & \texttt{epoch8} & Low byte of the session epoch\\
+2--3 & \texttt{q\_wire} & Active field-element count per transmitted plane\\
+4--5 & \texttt{win\_span} & Causal span from 1 to $W$\\
+6--13 & \texttt{mask\_or\_runs} & Eight-byte support description\\
+14--15 & \texttt{crc16} & CRC-16/CCITT-FALSE over bytes 0--13 and session context\\
+16--19 & \texttt{ord31} & Little-endian 31-bit repair ordinal (bit 31 must be 0; valid wire ranges \texttt{ord31}~$<15$ for $\hx{B0}$ $F_8$, $<32768$ for $\hx{C0}$ $F_{16}$, and $<2^{31}$ for $\hx{A0}$ $F_{32}$)\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Bit 2 ($\hx{04}$) specifies an explicit all-HIGH support. Bit 3
+($\hx{08}$) specifies a non-HIGH or fallback scope. Bits 0--1 encode
+the exact two-bit support descriptor codepoints below, with offsets
+relative to the oldest position in the span:
+
+\begin{center}
+\small
+\begin{tabularx}{0.98\linewidth}{@{}llY@{}}
+\toprule
+Code & Descriptor & Semantics\\
+\midrule
+\texttt{0x00} & \texttt{All} & Zero \texttt{mask\_or\_runs} field; includes every position in the span.\\
+\texttt{0x01} & \texttt{Mask64} & Nonempty 64-bit membership bitmap for spans at most 64, with unused high bits clear.\\
+\texttt{0x02} & \texttt{Runs4} & Up to four ordered, separated $(\mathrm{offset8},\mathrm{length8})$ runs; unused pairs are zero.\\
+\texttt{0x03} & \texttt{AnchorMask48} & Offset byte, span byte in $[1,48]$, and 48-bit little-endian bitmap with both endpoint bits set, unused high bits clear, and interval within the window.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+For nontrivial supports wider than 64 positions, the encoder uses
+up to four runs when possible. A larger number of runs can be represented
+by the anchored bitmap when their occupied span fits. If the complete
+support exceeds both representations, the encoder compares the
+last four runs with the eligible positions in the most recent 48-slot
+region ending at the last eligible position. It chooses the larger
+represented set, favoring the bitmap on a tie. Protection decisions
+must use the resulting encoded support.
+
+The CRC uses polynomial $\hx{1021}$, initial value $\hx{FFFF}$,
+the nonreflected left-shift recurrence and no final XOR.
+In the unified 20-byte wire format, it digests a 34-byte transcript
+($14+4+8+8=34$~B) consisting of header bytes 0--13 followed by
+the 20-byte context string
+\begin{equation}
+\LE_{32}(r_{31})\Vert \LE_{64}(e)\Vert \LE_{64}(E-1),
+\label{eq:crc}
+\end{equation}
+where $r_{31}\in[0,2^{31})$ is \texttt{ord31}, $e$ is the 64-bit session
+epoch, and $E-1 = \texttt{frame.end}-1$ is the newest ingested source
+sequence at the exclusive causal repair endpoint $E$ regardless of
+whether sequence $E-1$ belongs to the selected sparse support $S_r$
+(whereas the
+archived pre-unification 16-byte internal header hashed
+$\LE_{32}(\mathrm{law}_{\mathrm{eff}})\Vert\LE_{64}(e)\Vert\LE_{64}(r_{31})\Vert\LE_{64}(E-1)$).
+The CRC checks for accidental corruption of the 14-byte header prefix
+and 20-byte session context (encoded support, repair ordinal, epoch,
+and causal endpoint) before any decoder state mutation or field
+promotion occurs; it covers header metadata rather than the coded
+payload body and provides no cryptographic origin authentication.
+
+\paragraph{Reproducible wire example.}
+Take $W=128$, normalized $F_8$ Cauchy ($W\le 240$), epoch $\hx{42}$,
+and 80 ingested sources ($0\ldots 79$, newest sequence $E-1=79$), where
+sequences $40,42,44,46,48$ have priority \texttt{SERVAL\_HIGH} and
+2-byte payload $[s,\hx{A5}]$, while all other packets have lower priority.
+The active span is 80, the anchored offset is 40, the bitmap span is 9,
+and the 48-bit bitmap is $\hx{0155}$, with $\qw=5$. For row label
+$r_{31}=0$ (the all-one XOR row), \eqref{eq:crc} yields CRC
+$\hx{9834}$ and the 25-byte packet
+\begin{center}
+\small\ttfamily
+b7 42 05 00 50 00 28 09 55 01 00 00 00 00 34 98 00 00 00 00\\
+03 00 00 30 a5
+\end{center}
+whose 5-byte body stores logical length 3, tier zero, and the XORed
+payload bytes $\hx{30},\hx{A5}$. Calling
+\texttt{serval\_encoder\_emit\_repair} with
+\texttt{scope = SERVAL\_HIGH\_ONLY} selects Cauchy row $r_{31}=1$
+(CRC $\hx{AD87}$), emitting \texttt{... 87 ad 01 00 00 00 45 00 00 bc 17}.
+
+\paragraph{Two-stage H-first Schur decoding.}
+The decoder retains a bounded rectangular tableau, row-support masks,
+virtual pivot assignments and per-row physical watermarks.
+It first removes known sources and reduces against existing pivots.
+An all-known repair can either exit immediately as
+\texttt{SERVAL\_DEPENDENT} or evaluate the full payload residual to
+reject inconsistent equations before committing frontier advances.
+
+The priority stage separates identified HIGH variables from the other
+variables. When later HIGH-only information identifies a HIGH variable
+that leads a mixed row, the decoder can repivot that row on an
+available non-HIGH variable. Eliminating non-HIGH nuisance columns
+exposes the available HIGH-only constraints. This gives HIGH recovery
+priority even when mixed equations arrived first.
+
+For a selected invertible nuisance block $A_{LL}$, the reduction is
+\begin{equation}
+\begin{aligned}
+\begin{pmatrix}A_{LL}&A_{LH}\\A_{HL}&A_{HH}\end{pmatrix}
+\begin{pmatrix}X_L\\X_H\end{pmatrix}
+&=\begin{pmatrix}Y_L\\Y_H\end{pmatrix},\\
+\left(A_{HH}+A_{HL}A_{LL}^{-1}A_{LH}\right)X_H
+&=Y_H+A_{HL}A_{LL}^{-1}Y_L.
+\end{aligned}
+\label{eq:schur}
+\end{equation}
+The general rectangular procedure uses available nuisance pivots
+and retains any remaining HIGH-only equations.
+
+Every candidate source must decode to $1\le L_s\le1+S_{\max}$,
+a tier in $\{0,1,2\}$ and a zero unused tail.
+
+\paragraph{Invertible $F_8\leftrightarrow F_{32}$ overflow promotion and transactional rollback.}
+When $W\le 240$ and $W+2Q\le 240$, the UEP session executes over
+normalized $F_8$ Cauchy (sharing an endpoint-wide budget of 15
+byte-field row labels at each endpoint $E$), using single-plane byte
+strides to target L1/L2 cache locality. If an endpoint exhausts its
+15 $F_8$ rows or receives a \texttt{SERVAL\_TAIL} request, the encoder
+automatically emits an $\hx{A0}$-tagged $F_{32}$ Cauchy repair of
+plane width $q_{32}=\lceil \qw/4\rceil$ by packing each 4-byte source
+quadruple $(b_0,b_1,b_2,b_3)\in F_8^4$ into one $\hx{11D}$-tower element
+\begin{equation}
+\Phi_{8\to 32}(b_0,b_1,b_2,b_3)
+= (b_0 + b_2 u) + (b_1 + b_3 u)v \in F_{32},
+\label{eq:phi832}
+\end{equation}
+matching \texttt{gf32\_pack4(b0, b2, b1, b3)} in planar order
+$(p_0,p_2,p_1,p_3)$. Upon receiving an $\hx{A0}$ packet that passes
+20-byte header and CRC-16 validation, an $F_8$ decoder snapshots
+\texttt{pre\_promo\_ring\_qsimd}, \texttt{pre\_promo\_piv\_qsimd},
+\texttt{pre\_promo\_piv\_used}, and \texttt{pre\_promo\_piv\_is\_xor},
+and promotes active ring slots and pivot RHS planes in-place via
+$\Phi_{8\to 32}$. Because $F_8\subset F_{16}\subset F_{32}$ acts
+componentwise on the tower basis $\{1,u,v,uv\}$,
+\begin{equation}
+\Phi_{8\to 32}(c\cdot B) = c\cdot\Phi_{8\to 32}(B)
+\qquad\forall\, c\in F_8,\; B\in F_8^4,
+\label{eq:philinear}
+\end{equation}
+so every retained $F_8$ pivot row and known-source cancellation remains
+exact in $F_{32}$ without re-solving prior pivots (verified across $65{,}536$ deterministic sampled scalar-vector checks
+covering all 256 byte scalars in
+\texttt{tests/test\_algebraic\_theorems.cpp} \cite{fixtures}). If
+the incoming $F_{32}$ equation fails detected pre-commit consistency
+or slot-framing validation,
+\texttt{revert\_uep\_decoder\_gf32\_to\_gf8} applies $\Phi_{8\to 32}^{-1}$
+and restores the exact pre-promotion \texttt{ring\_qsimd} and
+\texttt{piv\_qsimd} watermarks bit-for-bit, preventing a rejected
+pre-commit packet from permanently widening the $F_8$ decoder;
+similarly, \texttt{serval\_decoder\_reset} restores the base $F_8$
+plane stride and clears promoted planar storage without out-of-bounds
+watermark scans. Independently conflicting retained pivots can be
+evicted, expired variables are projected out, and unreferenced slots
+are reclaimed.
+
+\paragraph{Chronological wire-budget scheduling.}
+Let $M(t_k)$ denote the cumulative mandatory media bytes released by
+event $k$, and let $C(t_k)$ denote cumulative admitted wire bytes.
+The latter include source traffic, parity, paid NACKs, retransmissions
+and picture-loss indications (PLIs). At a $1.25\times$ budget, require
+\begin{equation}
+t_k\ge t_{k-1},\qquad 4C(t_k)\le5M(t_k).
+\label{eq:budget}
+\end{equation}
+An optional transmission costing $b$ bytes passes the immediate
+admission test if $4(C+b)\le5M$. The simulation ledger also accounts
+for any reserved bytes and checks affected chronological prefixes.
+The reported video protocol charges 16 bytes for each paid RTCP NACK
+and PLI \cite{uepbench}.
+
+Unused allowance can accumulate for a later burst. A transport seeking
+a short-interval rate ceiling can additionally pace transmissions.
+Equation~\eqref{eq:budget} supplies a cumulative prefix constraint.
+
+\subsection{Algorithmic Impact}
+\label{sec:s4impact}
+
+The transmitted length in \eqref{eq:watermark} is controlled by the
+largest selected source. Length filtering can exclude a large source
+from a short-data repair. Priority filtering can reduce both the
+number of participating sources and the transmitted watermark.
+For normalized Cauchy, row zero uses no field products.
+SR4 and SR6 need respectively two and three distinct nontrivial
+constant products per source byte.
+
+In the archived SR kernel study (\texttt{b1f85771}), the
+AVX-512+GFNI SR4 kernel processes four vectors, or 256 bytes,
+per main strip, SR6 processes two vectors (128 bytes), and the
+AVX2+GFNI counterparts process 64 and 32 bytes respectively.
+The kernel transposes the usual loop order so that several parity
+vectors remain in registers throughout the source traversal.
+The UEP header documents a below-4-KiB stack-frame design and
+zero hot-path heap allocations \cite{uepsource}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Single-core warm-cache priority and general measurements at
+$W=128$, reorder $J=16$ on AVX-512+GFNI (Priority $F_8$:
+\texttt{max\_packet\_bytes} 1200~B, $U=32$, $Q=0$; Priority $F_{16}$:
+1200~B, $U=32$, $Q=64$; General R4, both rows: fixed-size 1204~B,
+$U=64$, $Q=16$, differing only in $857.08$~B VBR media vs.\ 1204~B
+coded-slot throughput denominator). Top four rows report certified
+unified medians (means in parentheses) and public caller workspaces;
+bottom three rows report archived \texttt{dd8aced3c216} internal
+sub-arena means.}
+\label{tab:ueptput}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Engine / law & Encode (GB/s) & Decode (GB/s) & Encoder B & Decoder B\\
+\midrule
+Priority $F_8$ normalized (unified) & 13.61 (13.52) & 3.14 (3.10) & 162816 & 410816\\
+Priority $F_{16}$ Cauchy (unified)  & 12.04 (12.04) & 2.96 (2.92) & 169728 & 410816\\
+General R4 VBR media (unified)      & 3.18 (3.18)   & 4.19 (4.12) & 210944 & 503936\\
+General R4 1204-B slot (unified)    & 4.44 (4.45)   & 5.65 (5.58) & 210944 & 503936\\
+\midrule
+SR4 cohort (archived \texttt{dd8aced3c216})      & 12.2271 & 2.57438 & 166720 & 392064\\
+SR6 16+6 cohort (archived \texttt{dd8aced3c216}) & 7.49813 & 1.95143 & 169152 & 392064\\
+$F_{32}$ EGS (archived \texttt{dd8aced3c216})    & 5.89928 & 2.20379 & 170112 & 410624\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All unified rows and non-SR6 archived rows in Table~\ref{tab:ueptput}
+use 24 source packets and four repairs with three source drops per
+cohort ($2.39\GBs$ median / $2.41\GBs$ mean single-core warm SFU
+relay for unified Priority $F_8$, and $12.65\GBs$ mean / $12.69\GBs$
+median single-core warm Priority $F_8$ encode in the companion
+multi-stream scaling suite). The archived 16-source SR6 cohort (six repairs, four drops) averages
+$970$~B original media payload versus $857.08$~B across the 24-source
+cohorts (its separate matched 24-source encoder row at
+\texttt{dd8aced3c216} reported $11.2687\GBs$).
+Decode and relay rows check recovered packets byte-for-byte ($4{,}032$
+verified packets on unified SIMD single-core decode and relay rows,
+$2{,}016$ on unified scalar single-core rows, and $5{,}376$ on archived
+SR6 decode and relay rows), whereas encode-only rows time the sender
+and record zero verified-packet counts \cite{ueptput}.
+In the unified \texttt{serval\_*} runtime at $W=128$ ($J=32$, $Q=0$),
+total public workspaces returned by
+\texttt{serval\_encoder\_workspace\_bytes} and
+\texttt{serval\_decoder\_workspace\_bytes} reserve headroom for
+lossless $F_8\to F_{32}$ promotion (including the 192-byte unified
+wrapper): at $S_{\max}=1200$~B, $162{,}816$~B encoder and
+$470{,}720$~B decoder for default $U=64$ ($410{,}816$~B decoder for
+$U=32$); at $S_{\max}=1408$~B, $196{,}096$~B encoder and
+$553{,}152$~B decoder for $U=64$ ($485{,}056$~B decoder for $U=32$).
+These distinctions prevent treating different cohort sizes and
+operations as interchangeable measurements.
+
+\subsection{Downstream Applications}
+\label{sec:s4applications}
+
+A WebRTC sender can classify reference-picture fragments, decoder
+configuration and base-layer data as HIGH. Temporal references can
+be assigned MID, with disposable enhancements assigned LOW. An SFU
+can use the same classification at each outbound protection boundary.
+The classification is supplied by the application and can be adapted
+to scalable video coding, AV1 or H.265 dependency structures.
+
+This organization is useful when a burst exceeds the rank available
+for complete reconstruction but leaves adequate information to recover
+the reference layer. A packet-level regression at $W=128$ uses eight
+isolated HIGH positions from 40 through 68 in steps of four. It loses
+HIGH packets 56 and 64 together with eight LOW packets. A Full repair
+arrives first, followed by two HIGH-only equations. The archived regression in \texttt{tests/test\_serval\_v2\_stream.cpp}
+(\texttt{b1f85771} \cite{archivedfixtures}) verifies that both HIGH
+packets are delivered while the eight LOW erasures remain unresolved.
+
+The 1080p60 simulation summarized in Section~\ref{sec:ledger} measures
+the effects on playback. It provides evidence for specific scheduling,
+channel and dependency configurations. The profile itself does not
+guarantee a particular freeze duration or codec-specific quality level.
+
+\subsection{Proved Theorems and Machine-Checked Formalizations}
+\label{sec:s4proof}
+
+\begin{proposition}[Full-support Cauchy and normalized-Cauchy rank]
+\label{prop:uepcauchy}
+For a common support with distinct source labels and distinct repair
+labels, every square minor of either paired Cauchy law or the normalized
+byte-field law is nonsingular.
+\end{proposition}
+
+\begin{proof}
+The paired coordinate permutation places all repair labels in the
+upper half-space, disjoint from the source labels.
+Equation~\eqref{eq:cauchydet} applies. In \eqref{eq:norm} each column
+is multiplied by the nonzero factor $240\oplus j$.
+The determinant changes by their nonzero product.
+\end{proof}
+
+\begin{theorem}[Self-reciprocal systematic cohort]
+\label{thm:sr}
+For $m\in\{4,6\}$, the generator in \eqref{eq:srpoly} is
+self-reciprocal. Equations \eqref{eq:sr4} and \eqref{eq:sr6} compute
+the systematic remainder of the chronological source polynomial
+multiplied by $X^m$. For an active cohort of $n\le240$ source positions,
+any $m$ or fewer erasures among its $n+m$ systematic and parity
+positions are uniquely correctable from the remaining positions.
+\end{theorem}
+
+\begin{proof}
+Negation of the consecutive root exponents modulo 255 permutes each
+root set. Their product equals one, proving reciprocity.
+Writing the current remainder as $R(X)$, each chronological byte
+updates it to
+\[
+\big(XR(X)+B_sX^m\big)\bmod g_m(X).
+\]
+The coefficient of $X^m$ before reduction is $R_{m-1}+B_s$.
+Eliminating this term with the monic generator gives precisely the
+stated recurrences and the impulse columns \eqref{eq:srcoeff}.
+
+Each resulting codeword vanishes at $m$ consecutive powers of
+$\alpha$. If a nonzero difference of two valid codewords occupied
+$k\le m$ positions, evaluating it at the first $k$ such powers
+would give a homogeneous system consisting of a Vandermonde matrix
+on the distinct position labels, multiplied by nonzero diagonal
+factors. The labels are distinct because $n+m\le246<255$.
+The system has only the zero solution, a contradiction.
+\end{proof}
+
+The archived matrix checks report zero singular minors among
+20474 tested minors for normalized $24+4$ and SR4 $24+4$,
+74612 for SR6 $16+6$, and 593774 for SR6 $24+6$
+\cite{uepmatrices}. These finite checks concern the indicated
+full-support cohorts.
+
+\begin{theorem}[Early HIGH identifiability]
+\label{thm:high}
+Consider a consistent system $A_LX_L+A_HX_H=Y$ over a field.
+All HIGH variables are uniquely determined if and only if
+\begin{equation}
+\rank[\,A_L\;\;A_H\,]-\rank A_L=\dim X_H.
+\label{eq:highrank}
+\end{equation}
+In particular, a full-column-rank collection of HIGH-only equations
+suffices even if the complete system has a nontrivial nullspace.
+\end{theorem}
+
+\begin{proof}
+Project the observation space onto its quotient by
+$\operatorname{im}A_L$. The induced map of $X_H$ into that quotient
+has rank equal to the left side of \eqref{eq:highrank}.
+Its kernel consists exactly of HIGH-valued differences that can be
+compensated by a change of nuisance variables. Uniqueness is
+equivalent to triviality of this kernel. Row elimination produces
+a basis of the quotient constraints, giving \eqref{eq:schur} when
+a square nuisance pivot block is selected.
+\end{proof}
+
+\begin{proposition}[Cumulative budget invariant]
+If mandatory releases and optional admissions preserve
+\eqref{eq:budget} in chronological order, induction on the event
+index gives the cap at every prefix. No optional event can use a
+future source release to justify its current cost.
+\end{proposition}
+
+\begin{proof}
+At the empty prefix both counters vanish. At a mandatory release,
+update both counters using the actual released media and source wire
+bytes. At an optional event, increase only the wire counter and
+perform the admission test. Each accepted update preserves the
+inequality. A rejected update leaves the counters unchanged.
+\end{proof}
+
+Different support masks can create a staircase matrix with zeroed
+entries. The full-support MDS proof does not apply to every such
+matrix. The appropriate general test is rank or the HIGH-specific
+condition \eqref{eq:highrank}. The UEP generator, header, decoder and
+wire-budget scheduler have no dedicated Lean declarations in the
+31-theorem package.
+
+\subsection{Broad Parametric and Hardware Generalizations}
+\label{sec:s4general}
+
+For $T$ ordered tiers, form the nested supports
+$S^{(j)}=\{s:\tau_s\le j\}$, $0\le j<T$.
+A scheduler can choose coverage according to packet deadlines,
+dependency graphs, current losses and available budget. A decoder can
+repeat the quotient-space construction from the lowest-priority
+nuisance space toward the highest-priority target. More general
+overlapping support families require their actual incidence matrices
+to be checked.
+
+The length prefix, maximum length, number of planes, descriptor
+capacity, ordinal width and integrity field are parameters.
+A different RS design can select inverse-closed root sets in
+$\GF{q}^\times$. For a monic reciprocal polynomial with symmetric
+taps, mirror coefficient products can be shared. In odd characteristic
+the feedback and remainder operations must use the appropriate signs.
+
+A GPU can process large sets of independent cohorts using register
+tiles. An FPGA or ASIC can implement one feedback multiplier per
+distinct tap and distribute the output to both mirror positions.
+An SFU SmartNIC can combine descriptor construction, byte accounting,
+CRC calculation and parity emission. A media DSP can maintain
+length watermarks adjacent to codec packet buffers. These variants
+require their own interoperability profiles when they change
+serialized fields or coefficient laws.
+
+\section[INV-S5 Shifted-Cauchy Tiny-Packet Burst Codes]{[INV-S5] Shifted-Cauchy Trace-Mismatch Tiny-Packet Burst MDS Codecs over Binary Extension Fields of Degrees 32 and 64}
+\label{sec:s5}
+
+\subsection{The Innovation}
+\label{sec:s5innovation}
+
+Shipped unified \texttt{T32} ($1\le W\le 128$, $1\le S_{\max}\le 64$~B,
+internal coded body fixed at 64~B) and the archived experimental
+\texttt{T64} construction (preserved at \texttt{b1f85771}) protect
+variable-length payloads of 0--64 bytes with an exact 67-byte repair.
+In unified Serval (\texttt{v2\_primitives.hpp}), internal profile IDs
+are \texttt{R4}~$=2$, \texttt{T32}~$=3$, and \texttt{UEP}~$=101$
+(whereas the archived pre-unification header assigned ID~$2$ to
+\texttt{T32} at $W\in\{64,128\}$ and ID~$100$ to experimental
+\texttt{T64}). Unified \texttt{T32} projects source sequence numbers
+modulo the physical ring width
+\[
+P_{\mathrm{phys}} = \begin{cases}64,&1\le W\le 64,\\ 128,&65\le W\le 128,\end{cases}
+\qquad y_s = s\bmod P_{\mathrm{phys}}
+\]
+(\texttt{t32\_stream.cpp}), agreeing with $s\bmod W$ at
+$W\in\{64,128\}$ while preserving distinctness across arbitrary
+$1\le W\le 128$. Table~\ref{tab:tinyparams} summarizes both
+embodiments.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Tiny-packet coefficient parameters ($D$ is the extension
+degree of the shift $T$ over $F_8$).}
+\label{tab:tinyparams}
+\begin{tabular}{@{}llllrll@{}}
+\toprule
+Profile & ID & Admitted $W$ & Body field & $D$ & Shift $T$ & $y_s$\\
+\midrule
+T32 (unified) & 3 (hist.\ 2) & $1\ldots 128$ & $F_{32}$ & 4 & $\hx{80000000}$ & $s\bmod P_{\mathrm{phys}}$\\
+T64 (archived \texttt{b1f85771}) & 100 & $64$ & $F_{64}$ & 8 & $2^{63}$ & $s\bmod128$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The archived T64 source label uses seven bits even though its sender
+ring uses six. This distinction preserves the algebraic separation needed
+by the larger staircase construction. The receiver's physical ring
+index is likewise separate from the source coordinate.
+
+\paragraph{Variable-length transformation.}
+For an $\ell$-byte source $D_s$ define a 64-byte body $B_s$ and
+a binary flag $f_s$ by
+\begin{equation}
+(B_s,f_s)=
+\begin{cases}
+(D_s,1),&\ell=64,\\
+(D_s\Vert[\hx{01}]\Vert[\hx{00}]^{63-\ell},0),
+   &0\le\ell<64.
+\end{cases}
+\label{eq:tinyframe}
+\end{equation}
+A decoder with $f_s=1$ returns all 64 bytes. For $f_s=0$ it scans
+backward through the zero suffix and requires the last nonzero byte
+to equal $\hx{01}$. Removing that byte and its suffix recovers the
+original length and payload. This convention permits arbitrary
+payload contents, including trailing zeros.
+
+T32 interprets the body as sixteen $F_{32}$ symbols in four
+16-byte planes, in physical order $(p_0,p_2,p_1,p_3)$.
+T64 uses eight $F_{64}$ symbols with eight-byte planes in order
+$(p_0,p_2,p_1,p_3,p_4,p_6,p_5,p_7)$.
+
+\paragraph{Repair and marker equations.}
+Let $x_r=r\bmod128$ and $z_{r,s}=x_r\oplus y_s$.
+Define
+\begin{equation}
+\begin{aligned}
+C_{r,s}&=(T\oplus z_{r,s})^{-1},\\
+B_r^{\mathrm{rep}}&=\bigoplus_{s\in I(E)} C_{r,s}B_s,\\
+m_r&=\bigoplus_{s\in I(E)}
+      f_s(\hx{80}\oplus z_{r,s})^{-1}_{F_8}.
+\end{aligned}
+\label{eq:tinycoeff}
+\end{equation}
+The 128 possible values of $z_{r,s}$ permit precomputed body
+and marker coefficient tables. The high bit of $\hx{80}$ separates
+marker denominators from the seven-bit label subspace.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Complete 67-byte T32 and T64 repair representation.}
+\label{tab:tinywire}
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+Bytes & Size & Content\\
+\midrule
+0--1 & 2 & Big-endian word
+$\hx{8000}\mathbin{\mathrm{OR}}((r\bmod128)\mathbin{\ll}8)
+ \mathbin{\mathrm{OR}}(E\bmod256)$\\
+2--65 & 64 & Shifted-Cauchy body $B_r^{\mathrm{rep}}$\\
+66 & 1 & Byte-field marker $m_r$\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Byte~0 carries $\hx{80}\mathbin{\mathrm{OR}}(r\bmod 128)$, byte~1
+carries $E\bmod 256$, bytes~2--65 carry the 64-byte shifted-Cauchy body,
+and byte~66 carries the 1-byte $F_8$ flag marker $m_r$ (whose
+contradiction check rejects length-flag mismatches before output
+commit). In unified Serval, the receiver obtains the full endpoint $E$
+from \texttt{frame.end} and replaces session-wide 128-repair exhaustion
+with \emph{continuous endpoint-scoped seven-bit label renewal}: the
+decoder maintains per-endpoint tags \texttt{ep\_win\_end[ring\_cap]}
+and 128-bit label bitmaps \texttt{ep\_used[ring\_cap]} (alongside a
+four-entry recent-repair digest ring), permitting up to 128 distinct
+repairs \emph{at each window endpoint} $E$ across successive endpoints
+within the supported 64-bit sequence and repair-ordinal ranges while
+rejecting duplicate labels within the retained \texttt{ring\_cap}-endpoint
+horizon and four-entry digest ring. When a partial window slide leaves
+an incoming repair partially older than the active window while its
+endpoint metadata $(E, r\bmod 128)$ remains retained in
+\texttt{ep\_used}, the decoder deterministically returns
+\texttt{SERVAL\_DUPLICATE} rather than a false \texttt{SERVAL\_EXPIRED}
+error on network replays (repairs whose entire window lies strictly
+past \texttt{high\_end - ring\_cap} return \texttt{SERVAL\_EXPIRED}).
+
+\paragraph{Joint decoding.}
+Each incoming repair supplies one extension-field packet equation and
+eight binary equations in the flags. The decoder subtracts known
+bodies and flags, reduces both systems and preflights the consequences
+before committing. It checks framing consistency and availability
+of space for pending deliveries and bodies awaiting flags.
+A candidate whose body is uniquely determined may remain pending
+until its flag is uniquely determined.
+
+For one unknown and an unmodified coefficient, division by the
+shifted-Cauchy coefficient becomes
+\begin{equation}
+C_{r,s}^{-1}X=(T+z_{r,s})X=TX+z_{r,s}X.
+\label{eq:factorinverse}
+\end{equation}
+The first term is a fixed binary linear map and the second uses a
+broadcast byte-field scalar. No general extension-field inversion
+is needed for this normalization.
+
+\subsection{Algorithmic Impact}
+\label{sec:s5impact}
+
+Generation is a causal dot product over at most 64 or 128 tiny bodies.
+Its table index is a seven-bit XOR. The single-unknown solve after
+known cancellation uses \eqref{eq:factorinverse} and the marker
+consistency test, bypassing general tableau insertion.
+A complete burst-closing solve can commit directly from preflighted
+buffers, avoiding an intermediate write and deletion of solved
+RREF rows.
+
+The AVX-512+GFNI implementation realizes the factored single-body
+scale with three \texttt{VGF2P8AFFINEQB} operations for unified
+\texttt{T32} (\texttt{v2\_stream\_tiny\_avx512\_gfni.cpp}) and four
+for archived \texttt{T64} (preserved at
+\texttt{b1f85771:src/internal/v2\_stream/v2\_stream\_tiny\_avx512\_gfni.cpp}).
+Its dot-product implementation supports vector rearrangement of
+precomputed twiddles. The documented transpose shapes include
+$4\times4$ on YMM registers and $8\times4$ on ZMM registers
+\cite{streamv2,tinysource}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Tiny-packet one-core AVX-512+GFNI measurements at $W=64$
+(times in nanoseconds; per-repair ingest is \texttt{dec\_rep\_p50\_ns}).
+Unified \texttt{T32} rows report public caller workspaces; archived
+\texttt{T64} rows (\texttt{70152fc}) report historical internal sub-arenas.}
+\label{tab:tinybench}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Profile & Burst & Emit p50 & Emit p99 & Ingest p50 & Encoder B & Decoder B\\
+\midrule
+T32 (unified) & 1 & 110 & 120 & 160 & 5568 & 25728\\
+T32 (unified) & 2 & 110 & 121 & 230 & 5568 & 25728\\
+T32 (unified) & 3 & 110 & 121 & 270 & 5568 & 25728\\
+\midrule
+T64 (archived \texttt{70152fc}) & 1 & 141 & 230 & 200 & 5440 & 33152\\
+T64 (archived \texttt{70152fc}) & 2 & 150 & 221 & 300 & 5440 & 33152\\
+T64 (archived \texttt{70152fc}) & 3 & 160 & 230 & 401 & 5440 & 33152\\
+T64 (archived \texttt{70152fc}) & 4 & 160 & 190 & 461 & 5440 & 33152\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:tinybench} evaluates rotating variable-length payloads
+$0..64$~B (\texttt{fixed\_size = 0}), pairing certified unified
+\texttt{T32} rows (also sustaining $110/130\ns$ emit and $260\ns$
+per-repair ingest on one \texttt{Cold\_SFU\_32x} core, or
+$120/140\ns$ and $281\ns$ across eight concurrent cold cores) with
+the archived $\Fb{64}$ \texttt{T64} comparison baseline recorded at
+\texttt{70152fc}. Under the default tiny-mode capacities
+($U=32, V=64, J=16, Q=16$), the complete unified \texttt{T32} caller
+workspace (including the 192-byte
+\texttt{serval\_encoder\_t}/\texttt{serval\_decoder\_t} wrappers,
+16-byte \texttt{T32DefMeta}, and endpoint-scoped \texttt{ep\_used}
+bitmaps) at $S_{\max}=64$ is $5{,}568$~B ($5.44$~KiB) encoder plus
+$25{,}728$~B ($25.125$~KiB) decoder $=31{,}296$~B ($30.56$~KiB
+combined) at $W=64$, and layout-calculated $10{,}688$~B plus
+$32{,}384$~B ($31.625$~KiB) $=43{,}072$~B ($42.06$~KiB combined) at
+$W=128$, keeping each individual default-capacity arena under 32~KiB
+(larger caller-configured erasure capacities scale accordingly, such
+as $97{,}152$~B and $103{,}808$~B decoder workspaces at $U=128$ for
+$W=64$ and $W=128$). The decoder measurement (\texttt{dec\_rep\_p50\_ns}) excludes
+recovered packet extraction and represents the median processing time
+of an individual repair-add call \cite{v2csv}.
+
+\subsection{Downstream Applications}
+\label{sec:s5applications}
+
+For VoIP, an application can send a small audio payload immediately
+and supply causal protection before its playout deadline. For an
+online game, the body can contain a short state delta, input record
+or event message of up to 64 bytes. Control applications can carry
+compact command and telemetry packets in separate sessions with
+independent delivery deadlines.
+
+A teleoperation design can use the fixed repair size to provision
+transmission slots while retaining the true length of recovered
+commands. Recovery remains subject to the receiver's sequencing,
+freshness and application-level validity requirements. Erasure
+correction alone supplies no guarantee that a late command is safe
+to execute.
+
+\subsection{Proved Theorems and Machine-Checked Formalizations}
+\label{sec:s5proof}
+
+The standalone Palomar proof snapshot
+\texttt{palomar/serval-streaming-mds}
+(commit \texttt{8225471385678874cebea06271baf2159ea874a7} \cite{lean},
+synchronized with mainline \texttt{proofs/serval\_v2\_bounds/} and
+Chapter~4 \cite{formalchapter})
+contains the \texttt{ServalV2Bounds} namespace and advertises 31
+machine-checked theorem declarations across four source modules:
+eight constant-read rateless bounds (\texttt{RatelessMdsBound.lean}),
+eleven matrix-pencil and historical \texttt{PC6}/\texttt{PC5}
+block-pencil theorems (\texttt{MatrixPencil.lean}, modeling
+historical design studies absent from the active streaming runtime),
+eight masked shifted-Cauchy theorems covering shipped \texttt{T32}
+and historical \texttt{T64} (\texttt{ShiftedCauchy.lean}), and four
+hybrid rolling-plus-Cauchy overflow and sticky-tail theorems
+(\texttt{HybridRollingCauchy.lean}). All 31 declarations are listed
+below in exact \texttt{comparator.json} order under stable identifiers
+S01--S31.
+
+\paragraph{Cleared determinant and the trace criterion.}
+Let $K\subseteq L$ be fields, $T\in L$ algebraic over $K$ with
+minimal polynomial $\mu_T$ of degree $D\ge2$, and
+$x_i,y_j\in K$. For an $e\times e$ Boolean mask $M$, write
+$\mathcal E=\{(i,j):M_{ij}=1\}$. Define
+\begin{equation}
+G_{ij}=
+\begin{cases}
+(T+x_i+y_j)^{-1},&(i,j)\in\mathcal E,\\
+0,&\text{otherwise}.
+\end{cases}
+\label{eq:masked}
+\end{equation}
+The cleared polynomial in $K[X]$ is
+\begin{equation}
+P_M(X)=
+\sum_{\substack{\sigma\in\mathfrak S_e\\
+                  (i,\sigma(i))\in\mathcal E\ \forall i}}
+\operatorname{sgn}(\sigma)
+\prod_{\substack{(i,j)\in\mathcal E\\j\ne\sigma(i)}}
+(X+x_i+y_j).
+\label{eq:cleared}
+\end{equation}
+
+\begin{theorem}[Masked shifted-Cauchy clearing and trace mismatch]
+\label{thm:trace}
+Every $T+c$ with $c\in K$ is nonzero and
+\begin{equation}
+\left(\prod_{(i,j)\in\mathcal E}(T+x_i+y_j)\right)\det G=P_M(T).
+\label{eq:clearidentity}
+\end{equation}
+Consequently $\det G\ne0$ whenever $P_M\ne0$ and $\deg P_M<D$.
+The same conclusion holds when $\deg P_M=D$ and
+\begin{equation}
+[X^{D-1}]P_M\ne [X^D]P_M\,[X^{D-1}]\mu_T.
+\label{eq:tracemismatch}
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+A vanishing $T+c$ would place $T$ in the base field.
+Expand the determinant by permutations and multiply by the product
+of all visible denominators. Each permutation contribution cancels
+its selected denominators and gives the corresponding summand
+in \eqref{eq:cleared}. If $P_M(T)=0$, minimal-polynomial divisibility
+implies $\mu_T\mid P_M$. A nonzero polynomial of smaller degree is
+excluded. At equal degree divisibility forces
+$P_M=([X^D]P_M)\mu_T$, contradicting \eqref{eq:tracemismatch}.
+\end{proof}
+
+In characteristic two the subleading coefficient of a separable
+minimal polynomial is the field trace of its root. For the specific
+tower shifts, the relative trace is $\hx{80}$ into $F_8$.
+Indeed the relative trace of $a+bz$ through each quadratic rung
+is $b$. Applying this operation successively to
+$\hx{80000000}$ or $2^{63}$ yields $\hx{80}$.
+The label subgroup
+\[
+\mathcal W=\{\hx{00},\ldots,\hx{7F}\}\subset F_8
+\]
+is closed under addition and excludes that trace.
+
+\paragraph{Staircase masks.}
+A causal staircase has nondecreasing left and right boundaries
+$L_i,R_i$ with $L_i\le i\le R_i$, and visibility
+$M_{ij}=1$ precisely when $L_i\le j\le R_i$.
+These are the hypotheses of the Lean staircase definition.
+The relevant row and column label families are separately injective.
+
+For the T32 three-hole band, the boundary tuples are
+$(0,0,1)$ and $(1,2,2)$. Its cleared polynomial is monic of degree
+four with
+\[
+[X^3]P_M=x_0+x_2+y_0+y_2.
+\]
+This coefficient belongs to $\mathcal W$.
+The mismatch with $[X^3]\mu_T$ gives nonsingularity even at the
+critical degree. The formal T32 result covers all 30 staircase masks
+for $1\le e\le3$.
+
+For the three critical four-hole T64 masks, write
+$\lambda=[X^8]P_M$ and $\nu=[X^7]P_M$.
+The exact formulas are
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Left and right boundary tuples & $\lambda$ & $\nu$\\
+\midrule
+$(0,0,0,1)$, $(1,2,3,3)$ & $1$ & $x_0+x_2+y_1+y_3$\\
+$(0,0,0,1)$, $(2,3,3,3)$ & $(x_1+x_2)(y_1+y_2)$ & $0$\\
+$(0,0,1,2)$, $(2,3,3,3)$ & $1$ & $x_1+x_3+y_0+y_2$\\
+\bottomrule
+\end{tabular}
+\end{center}
+In the middle case, separate injectivity makes $\lambda$ nonzero.
+The other two cases have $\nu\in\mathcal W$. In all three cases
+$\nu\ne\lambda[X^7]\mu_T$ under the stated trace hypothesis.
+
+\paragraph{Complete Lean inventory, declarations S01--S08 (\texttt{RatelessMdsBound.lean}).}
+The module \texttt{RatelessMdsBound.lean} formalizes an incidence
+ceiling on non-adaptive predetermined-access repair generation.
+Let $K_0\ge1$ source symbols be encoded into $M_0\ge K_0-1$ stored
+cells, with $R_0$ repair maps each reading a fixed cell subset of
+cardinality at most $d$ such that every $(K_0+t)$-element subset of
+repairs is injective on the $K_0$-symbol source:
+\begin{equation}
+R_0\binom{K_0-1}{d}
+\le(K_0+t-1)\binom{M_0}{d}.
+\label{eq:ratelessbound}
+\end{equation}
+
+{\footnotesize
+\ledger{S01}{rateless\_constant\_read\_mds\_bound}{For linear storage and repair maps over an arbitrary field $F$ ($1\le K_0$, $K_0-1\le M_0$, $|\supp(r)|\le d$, and $(K_0+t)$-subset injectivity), proves \eqref{eq:ratelessbound}.}
+\ledger{S02}{rateless\_constant\_read\_mds\_div\_bound}{For linear codes with $d\le K_0-1$, derives the natural-number floor-division ceiling $R_0\le\lfloor(K_0+t-1)\binom{M_0}{d}/\binom{K_0-1}{d}\rfloor$.}
+\ledger{S03}{rateless\_constant\_read\_nonlinear\_mds\_bound}{Proves \eqref{eq:ratelessbound} for arbitrary (possibly nonlinear) encoders and repair maps over any finite alphabet $\alpha$ with $|\alpha|>1$.}
+\ledger{S04}{rateless\_mds\_ceiling\_k1024\_m1144\_d6}{Historical \texttt{PC6} linear anchor $(K_0,M_0,d,t)=(1024,1144,6,0)$ implies $R_0\le2003$.}
+\ledger{S05}{rateless\_mds\_ceiling\_k4096\_m4499\_d5}{Historical \texttt{PC5} linear anchor $(4096,4499,5,0)$ implies $R_0\le6556$.}
+\ledger{S06}{rateless\_mds\_ceiling\_k16384\_m18054\_d5}{Historical \texttt{PC5} linear anchor $(16384,18054,5,0)$ implies $R_0\le26626$.}
+\ledger{S07}{rateless\_mds\_ceiling\_k65536\_m74434\_d5}{Historical linear anchor $(65536,74434,5,0)$ implies $R_0\le123871$.}
+\ledger{S08}{rateless\_constant\_read\_mds\_tight\_witness}{Exhibits a non-identity invertible $\F_2$ shear encoder ($\mathrm{enc}\ne\mathrm{id}$) at $(K_0,M_0,R_0,d,t)=(2,2,4,1,1)$ attaining exact equality in \eqref{eq:ratelessbound}.}
+}
+
+The proof counts support incidence with sets of $K_0-1$ cells.
+No such set can contain the supports of $K_0+t$ repairs, since
+those outputs would factor through insufficient stored information.
+The linear case uses dimension and the finite-alphabet case uses
+cardinality. Padding each support to $d$ when $d\le K_0-1$ and
+double-counting gives
+\[
+R_0\binom{M_0-d}{K_0-1-d}
+\le(K_0+t-1)\binom{M_0}{K_0-1},
+\]
+which yields \eqref{eq:ratelessbound}. For $d>K_0-1$ the left
+binomial factor in \eqref{eq:ratelessbound} is zero.
+
+\paragraph{Complete Lean inventory, declarations S09--S19 (\texttt{MatrixPencil.lean}).}
+The module \texttt{MatrixPencil.lean} proves general degree-$D$
+matrix-pencil rank preservation (S09--S12) and formalizes historical
+\texttt{PC6}/\texttt{PC5} binary block-pencil design models (S13--S19,
+absent from the active unified streaming C++ runtime). Let $A,B$ have
+entries in $F$ and let $\theta$ have minimal polynomial $\mu_\theta$
+of degree $D$ over $F$.
+
+{\footnotesize
+\ledger{S09}{matrix\_pencil\_det\_eq\_zero\_iff}{For a field extension $L/F$ and square order $m<\deg\mu_\theta$, proves $\det(A+\theta B)=0$ in $L$ iff $\det(A+XB)=0$ in $F[X]$.}
+\ledger{S10}{matrix\_pencil\_det\_eq\_zero\_iff\_of\_irreducible}{Proves the same determinant equivalence in any nontrivial commutative $F$-algebra at a root $\theta$ of irreducible $p\in F[X]$ with $m<\deg p$.}
+\ledger{S11}{rectangular\_matrix\_pencil\_full\_col\_rank\_iff}{For an $r\times f$ pencil over a field extension $L/F$ with strict degree cap $f<\deg\mu_\theta$, proves trivial right nullspace of $A'+\theta B'$ iff $A'+XB'$ has a nonzero $f\times f$ polynomial minor in $F[X]$ using all $f$ columns (requiring $f\le r$).}
+\ledger{S12}{krylov\_reduced\_pencil\_det\_ne\_zero}{For every $T_0\in F^{f\times f}$ and root $\theta$ of irreducible $p\in F[X]$ in a nontrivial commutative $F$-algebra with $f<\deg p$, proves $\det(\theta I_f+T_0)\ne0$.}
+\ledger{S13}{pc6\_binary\_pencil\_48\_deg64\_nonsingular\_iff}{Historical binary specialization ($f\le48$) at a root $\theta\in L$ of an irreducible degree-64 polynomial $p\in\F_2[X]$.}
+\ledger{S14}{nonvacuous\_pc6\_binary\_pencil\_48\_deg64}{Exhibits a finite field $|L|=2^{64}$ and root $\theta$ of an irreducible degree-64 polynomial satisfying $\det(\theta I_{48}+T_0)\ne0$ for all $T_0\in\F_2^{48\times48}$.}
+\ledger{S15}{pc\_two\_stage\_unique\_recovery\_iff}{Given a genuine Stage-1 binary sparse-nullspace basis $G_{\mathrm{free}}\in\F_2^{(K_0+s+48)\times f}$ (\texttt{IsPcBinaryNullspaceBasis}, $f\le48$) and root $\theta\in L$ of irreducible degree-64 $p\in\F_2[X]$, equates triviality of the joint homogeneous $(H_{\mathrm{pre}},\mathrm{pkt},A+\theta B)$ kernel over $L$ with existence of a nonzero $f\times f$ minor of $(AG_{\mathrm{free}})+X(BG_{\mathrm{free}})$ in $\F_2[X]$ using all $f$ columns, implying conditional pairwise uniqueness ($D_1=D_2\land\mathrm{src}_1=\mathrm{src}_2$) on consistent observations.}
+\ledger{S16}{pc\_singular\_b\_krylov\_schedule\_rank\_and\_recovery}{Under \texttt{IsPcBinaryNullspaceBasis} ($f\le48$) and a binary block-upper-triangular reduction certificate \texttt{IsPcSingularBKrylovSchedule} ($n_{\mathrm{rec}}\le f$ degree-0 $A$-pivots above invertible $B_{\mathrm{core}}$), proves existence of a nonzero $f\times f$ polynomial minor using all $f$ columns and conditional pairwise recovery uniqueness.}
+\ledger{S17}{pc6\_k1024\_latin67\_repair\_pencil\_rank\_and\_recovery}{Historical 3-bucket 2D Latin-67 \texttt{PC6} design model ($K_0=1024$, $s=72$, $h=48$) proving total unique systematic encoding ($\forall\,\mathrm{src},\exists!\,D$) and nonzero repair-pencil determinant across all 49 prescribed prefix-replacement schedules ($0\le r\le 48$).}
+\ledger{S18}{pc5\_k4096\_latin87\_repair\_pencil\_rank\_and\_recovery}{Historical 3-bucket 2D Latin-87 \texttt{PC5} design model ($K_0=4096$, $s=355$, $h=48$) with the same total systematic-encoding and 49-schedule recovery guarantees.}
+\ledger{S19}{pc5\_k16384\_triple80\_repair\_pencil\_rank\_and\_recovery}{Historical 3-bucket 3D Triple-80 \texttt{PC5} design model ($K_0=16384$, $s=1622$, $h=48$) with the same total systematic-encoding and 49-schedule recovery guarantees.}
+}
+
+For declarations S17--S19, the constructed $K_0+48$ packet rows are
+pairwise distinct. Precode rows have support three and precode
+column support at most two. The PC6 packet weights are five or six,
+including both weights among systematic packets. Both PC5 constructions
+have packet weight five.
+
+Each construction proves unique systematic encoding for every source
+and supplies a binary nullspace basis for each of the 49 schedules
+$0\le r\le48$. Schedule $r$ replaces systematic IDs
+$0,\ldots,r-1$ by repair IDs $K_0,\ldots,K_0+r-1$.
+The reduced pencil determinant is a nonzero polynomial for each
+schedule. At $r=48$, both reduced coefficient matrices individually
+have nontrivial kernels. Evaluation nevertheless gives unique recovery
+under the degree-64 extension hypothesis.
+
+The proof mechanism uses degree bounds on determinants, scalar extension
+of the binary nullspace and reduction of the heavy equations. In the
+certificate case, upper-triangular constant pivots leave a core with
+invertible $B$ coefficient. Factoring that coefficient reduces the
+remaining nonsingularity question to $\theta I+T_0$.
+These three constructive results concern the prescribed schedules.
+They supply no arbitrary-erasure MDS claim for the block designs.
+
+\paragraph{Complete Lean inventory, declarations S20--S27 (\texttt{ShiftedCauchy.lean}).}
+The module \texttt{ShiftedCauchy.lean} formalizes masked
+shifted-Cauchy clearing and trace-mismatch nonsingularity across
+shipped streaming mode \texttt{T32} and the historical \texttt{T64}
+design model.
+
+{\footnotesize
+\ledger{S20}{masked\_shifted\_cauchy\_clearing\_identity}{For $[K(T):K]=D\ge2$, proves $T+c\ne0$ for all $c\in K$, clearing identity \eqref{eq:clearidentity}, and $\det G\ne0\iff P_M(T)\ne0$.}
+\ledger{S21}{masked\_shifted\_cauchy\_det\_ne\_zero\_of\_lt\_natDegree}{Under $D\ge2$, $P_M\ne0$, and strict sub-degree $\deg P_M<D$, proves $\det G\ne0$.}
+\ledger{S22}{masked\_shifted\_cauchy\_det\_ne\_zero\_of\_trace\_mismatch}{At critical degree $\deg P_M=D\ge2$ under trace mismatch \eqref{eq:tracemismatch}, proves $P_M(T)\ne0$ and $\det G\ne0$.}
+\ledger{S23}{t32\_band\_three\_hole\_cleared\_poly}{In characteristic two, proves monicity, degree $4$, and cubic trace coefficient $x_0+x_2+y_0+y_2$ for the unique tridiagonal three-hole causal staircase.}
+\ledger{S24}{t32\_causal\_staircase\_nonsingular}{For shipped \texttt{T32} ($D=4$, characteristic two, $1\le e\le 3$), separately injective row and column labels $x,y$ in an additive subgroup $\mathcal W<K$, and $[X^3]\mu_T\notin\mathcal W$, proves nonsingularity for all 30 causal sliding-window staircase masks.}
+\ledger{S25}{t64\_four\_hole\_critical\_deg8\_cleared\_polys}{For characteristic two and separately injective four-element label families $x,y$, proves the exact degree-8 leading and subleading coefficients of the three critical four-hole \texttt{T64} staircase masks.}
+\ledger{S26}{t64\_four\_hole\_critical\_deg8\_nonsingular}{For historical \texttt{T64} ($D=8$, characteristic two) with separately injective $x,y$ in $\mathcal W<K$ and $[X^7]\mu_T\notin\mathcal W$, proves nonsingularity of all three critical degree-8 four-hole matrices.}
+\ledger{S27}{nonvacuous\_t32\_and\_t64\_trace\_mismatch}{Constructs a field $|K|=256$ of characteristic two, degree-4 and degree-8 shifts $T_{32},T_{64}$, a subgroup $\mathcal W<K$ avoiding both subleading minimal-polynomial coefficients, and separately injective label families in $\mathcal W$.}
+}
+
+\paragraph{Complete Lean inventory, declarations S28--S31 (\texttt{HybridRollingCauchy.lean}).}
+The module \texttt{HybridRollingCauchy.lean} formalizes the active
+unified hybrid rolling-plus-Cauchy overflow singularity, nullvector
+annihilation bound, and sticky-tail Cauchy recovery of
+Section~\ref{sec:s2proof}.
+
+{\footnotesize
+\ledger{S28}{naive\_mixed\_rolling\_cauchy\_two\_erasure\_singularity}{In characteristic two under $x+y_0\ne0$ and $x+y_1\ne0$, proves $\det=0\iff(a+b)x=ay_0+by_1$; for $\tau\notin H$, $r\in H$, and distinct $y_0\ne y_1$ in $H$ ($x=\tau+r$), constructs nonzero distinct rolling weights $a\ne b$ and distinct candidate erased-symbol vectors $d_1\ne d_2$ producing identical mixed syndromes; and kernel-verifies (\texttt{rfl}, zero \texttt{native\_decide}) the $\hx{11D}/\hx{20}/\hx{2000}$ $F_{32}$ counterexample \eqref{eq:mixedcounterexample} at $s_0=4121$, $s_1=12791$, $x_{60}=\hx{8000003c}$.}
+\ledger{S29}{mixed\_rolling\_nullvector\_cauchy\_bad\_label\_bound}{For any nonzero vector $z\in L^e$ and injective missing-source coordinates $y$ in characteristic two, proves the cleared orthogonality polynomial $P_z(X)$ is nonzero of degree at most $e-1$, bounding annihilating Cauchy labels ($x+y_j\ne0$) to at most $e-1$.}
+\ledger{S30}{sticky\_tail\_frozen\_cursor\_cauchy\_mds\_recovery}{Proves requested-tail burst transition invariants on \texttt{HybridStickyState} (freezing \texttt{rolling\_next}, advancing \texttt{cauchy\_next} by $m$, latching \texttt{tail\_mode} for $m\ge1$, and resetting on \texttt{hybridAddSourceStep}), nonzero square top-bit Cauchy determinants ($\tau\notin H$, injective coordinates in $H$), and conditional full-window uniqueness ($u_1=u_2$) given agreement on all surviving symbols outside $E$ ($|E|\le m$) and $m$ matching full-support Cauchy repair rows.}
+\ledger{S31}{nonvacuous\_gf32\_hybrid\_rolling\_cauchy\_and\_sticky\_tail}{Constructs $|L|=2^{32}$ with an index-2 hyperplane $|H|=2^{31}$, $\tau\notin H$, 16 injective overflow row offsets, and $16{,}384$ injective window coordinates simultaneously instantiating the $(4121,12791)$ mixed singularity, nonzero $16\times16$ Cauchy determinant, and conditional 16-erasure window uniqueness.}
+}
+
+\paragraph{Scope of the exact-MDS terminology.}
+For a frozen common support, the shifted labels yield a Cauchy
+matrix over the body field, and the usual full-support determinant
+argument applies. The archived experimental T64 suite
+(\texttt{tests/test\_serval\_v2\_stream.cpp} at \texttt{b1f85771}
+\cite{archivedfixtures}) additionally contains staircase regression
+cases for all $1+4+25+196=226$ mask shapes through four holes, using
+concrete realizations, with additional tests of exceptional shapes
+and a negative control for the incorrect $s\bmod64$ mapping.
+
+The Lean proof of the T64 critical-degree argument covers three of
+the 196 four-hole shapes. The other 193 are outside that formal
+enumeration. The concrete hexadecimal tower constants are also
+outside its abstract field-existence declarations. The abstract
+criteria, the symbolic critical cases and the concrete regression
+tests have distinct evidentiary scope.
+
+\paragraph{Independent length-rank obligation.}
+The binary flag system can have a nontrivial kernel even when the
+extension-field bodies are uniquely determined. The regression suite
+contains a six-hole example with sequence offsets
+$(0,1,10,16,21,26)$ from base 128. Repair ordinals
+$(18,64,75,109,70,126)$ use newest sequences
+$(138,144,149,149,154,154)$, respectively.
+Every corresponding visible marker-coefficient sum is zero, so
+the all-ones binary vector is in the flag kernel. The final repair
+can determine all six bodies while the flags remain unresolved.
+A subsequent systematic source at sequence 154 supplies the missing
+information for the other five deliveries \cite{fixtures}.
+
+This example is relevant to application-level correctness.
+The body $[\hx{01},0,\ldots,0]$ can represent either an empty
+payload with flag zero or a literal 64-byte payload with flag one.
+A decoder must obtain sufficient information about both systems
+before announcing a recovered length.
+
+\subsection{Broad Parametric and Hardware Generalizations}
+\label{sec:s5general}
+
+Let $K=\GF{q}$ and choose a shift $T$ outside the base field with
+a prescribed minimal-polynomial degree. A label subgroup or other
+restricted label set can be selected so that the leading and
+subleading cleared coefficients avoid the minimal-polynomial
+relation. The general criterion is \eqref{eq:tracemismatch}.
+For a new mask family one must establish polynomial nonvanishing,
+degree bounds and any required critical-degree formulas.
+
+A tiny-body design can vary the number of bytes, use separate
+length or type metadata, employ a longer ordinal horizon, or encode
+multiple metadata bits through independent equations. A new choice
+must establish identifiability of the metadata together with the body.
+The body field and the metadata field need not have equal cardinality.
+
+An FPGA can store all shifted reciprocals in a small lookup memory
+and realize multiplication by $T$ as a fixed XOR network. An ASIC
+can execute body and marker reductions in parallel. A packet processor
+can use one vector register for the 64-byte body, while a GPU can batch
+independent short streams. A media DSP can implement the fixed linear
+maps and broadcast subfield multiplications without a general-purpose
+extension-field divider.
+
+\section{Cross-Cutting Machine-Checked Formal Verification Ledger, Empirical Performance Summary, and Protocol/Hardware Generalization Matrix}
+\label{sec:ledger}
+
+\paragraph{Formal verification ledger.}
+The proof package pins Lean and Mathlib to
+\texttt{v4.35.0-rc2}. Its \texttt{Challenge.lean} file supplies
+the statement surface and \texttt{Solution.lean} imports the completed
+modules. The submitted \texttt{comparator.json} manifest permits
+\texttt{propext}, \texttt{Quot.sound} and \texttt{Classical.choice}
+with an empty definition-name list, while
+\texttt{scripts/verify-comparator.sh} strips any legacy
+\texttt{enable\_nanoda} key and registers the bundled \texttt{nanoda}
+and \texttt{con-ron} external kernels for \texttt{lake comparator}.
+The package metadata records zero solution proof placeholders and zero
+definition holes \cite{lean}. Table~\ref{tab:leanledger} counts the advertised
+theorems, excluding helper lemmas and the statement-only declarations.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Verified \texttt{ServalV2Bounds} declaration inventory and applicability (\texttt{palomar/serval-streaming-mds} @ \texttt{82254713}).}
+\label{tab:leanledger}
+\begin{tabularx}{\linewidth}{@{}lrlY@{}}
+\toprule
+Source module & Count & Manifest IDs & Scope\\
+\midrule
+\texttt{RatelessMdsBound} & 8 & S01--S08 &
+Linear and nonlinear predetermined-access repair bounds, ceilings, and shear witness\\
+\texttt{MatrixPencil} & 11 & S09--S19 &
+Degree-$D$ matrix-pencil rank and historical \texttt{PC6}/\texttt{PC5} block-pencil design models\\
+\texttt{ShiftedCauchy} & 8 & S20--S27 &
+Clearing, trace mismatch, all 30 shipped \texttt{T32} staircases ($1\le e\le 3$), and three critical historical \texttt{T64} cases\\
+\texttt{HybridRollingCauchy} & 4 & S28--S31 &
+Active hybrid rolling+Cauchy $2\times2$ singularity, degree-$(e-1)$ collision bound, sticky-tail transitions, and conditional window uniqueness\\
+\midrule
+Total & 31 & S01--S31 & All advertised names reproduced in
+Section~\ref{sec:s5proof}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The source-level inventory corresponds one-for-one to
+\texttt{comparator.json} \cite{lean,formalchapter}. Within the package
+verification workflow, \texttt{AxiomAudit.lean} performs compile-time
+declaration and manifest alignment, cross-environment \texttt{isDefEq},
+transitive axiom collection, forbidden-constant inspection (zero
+\texttt{sorryAx} and zero \texttt{native\_decide}), and witness
+validation; \texttt{leanchecker} performs fresh kernel replay of the
+compiled environment; and \texttt{scripts/verify-comparator.sh} runs
+\texttt{lake comparator} across Lean's default kernel
+(\texttt{v4.35.0-rc2}), \texttt{nanoda}, and \texttt{con-ron}. The scope of the declarations is
+mathematical. They do not establish C++ memory safety, the correctness
+of all wire parsers, SIMD instruction sequences or the empirical
+latency distributions.
+
+\paragraph{Measurement methodology and provenance.}
+All performance values in this paper are drawn from archived results
+and their matching descriptions. GB/s denotes $10^9$ payload bytes
+per second. KiB and MiB denote $2^{10}$ and $2^{20}$ bytes.
+The single-core CPU results use the reported AMD Ryzen Threadripper
+9980X platform. Historical subspace-Cauchy sweeps and $\hx{11D}$-tower
+streaming measurements are separated in Table~\ref{tab:provenance}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Benchmark measurement revisions versus live unified repository and archive snapshots.}
+\label{tab:provenance}
+\begin{tabularx}{\linewidth}{@{}p{0.22\linewidth}p{0.17\linewidth}p{0.18\linewidth}Y@{}}
+\toprule
+Workload & Measured revision & Repository snapshot & Interpretation\\
+\midrule
+Subspace-Cauchy archive & \texttt{4718188}, \texttt{f357118} & \texttt{b1f85771} (archive) &
+Archived pre-migration $\hx{11B}$ sliding-window timing sweeps preserved on \texttt{archive/serval-v1}\\
+R4, M2-DEC, T32 (unified) & \texttt{f57a6a784314} & \texttt{2ab155c0} (\texttt{main}) &
+Certified single-SHA 9980X streaming CSV (115 active verified rows: 75 M2-DEC, 19 R4, 21 T32)\\
+T64 tiny archive & \texttt{70152fc} & \texttt{b1f85771} (archive) &
+Historical 24-row $\Fb{64}$ tiny-packet comparison sweep via \texttt{70152fc:bench/bench\_serval\_v2.cpp}\\
+UEP 1080p60 video & \texttt{483d87d95b01} & \texttt{2ab155c0} (\texttt{main}) &
+Held-out 24-trace \texttt{TL3\_0B} chronological playout shootout CSV preserved in unified repository\\
+UEP throughput \& SFU relay & \texttt{f57a6a784314} (SR: \texttt{dd8aced3c216}) & \texttt{2ab155c0} (\texttt{main}) &
+Certified 360-row multi-ISA and 150-row 1--16-core SFU scaling CSVs on \texttt{main}; archived SR4/SR6 rows from \texttt{dd8aced3c216}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Across the three certified unified $\hx{11D}$ performance CSVs on
+\texttt{main} (\texttt{2ab155c0}, recorded from code revision
+\texttt{f57a6a784314}), the $115+360+150=625$ active rows comprise
+$115+240+90=445$ rows carrying positive verification evidence
+($115$ \texttt{verified=1} streaming rows plus $240$ multi-ISA and
+$90$ SFU decode/relay rows with positive byte-verified packet counts)
+and $120+60=180$ encode-only sender-timing rows. The repository's
+mathematical overview and the archived design studies distinguish
+subsequently implemented algorithms from exploratory proposals
+\cite{overview,researchrecord}.
+
+\paragraph{Video playout results.}
+Table~\ref{tab:video} reports two suites from the archived
+\texttt{TL3\_0B} temporal-hierarchy simulation. The open-loop suite
+uses a 50~ms deadline without a feedback channel. The closed-loop
+suite uses a 100~ms deadline and 60~ms round-trip time.
+The open suite covers 144 cells with eight seeds per cell,
+and the closed suite covers 96 cells with eight seeds per cell.
+These correspond to 1152 and 768 seeded runs per arm.
+Each displayed row has zero recorded chronological overshoot trials
+and zero backdated events.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{1080p60 simulation under the $1.25\times$ chronological
+wire cap. Freeze values retain the CSV unit of milliseconds per minute.}
+\label{tab:video}
+\begin{tabularx}{\linewidth}{@{}lYrrr@{}}
+\toprule
+Suite & Protection arm & Playable L0 (\%) & Playable all (\%) & Freeze\\
+\midrule
+Open & R4 equal protection & 31.071 & 29.347 & 42018.5\\
+Open & Time-paced expanding-window RS & 47.622 & 44.868 & 32422.5\\
+Open & UEP normalized $F_8$ Schur & 46.871 & 44.026 & 32807.9\\
+Open & UEP $F_{32}$ & 46.657 & 43.826 & 32935.2\\
+\midrule
+Closed & R4 equal protection & 79.534 & 76.429 & 13515.6\\
+Closed & Time-paced expanding-window RS & 87.037 & 83.100 & 9337.7\\
+Closed & UEP normalized $F_8$ Schur & 87.749 & 83.482 & 8546.9\\
+Closed & UEP $F_{32}$ & 87.587 & 83.317 & 8654.5\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+At the 100~ms closed-loop deadline (60~ms RTT), the normalized
+byte-field UEP arm reduces reference-chain freeze
+(\texttt{freeze\_ms\_per\_min}) to $8.55$~s/min and display-tick
+freeze (\texttt{dag\_freeze\_ms\_per\_min}) to $9.91$~s/min
+($8.65 / 10.01$~s/min for Priority $F_{32}$ Cauchy), compared with
+$9.34 / 10.14$~s/min for pure-FEC time-paced expanding-window RS
+($9.52 / 10.29$~s/min for tuned EW-RS) and $13.52 / 14.14$~s/min for
+pure-FEC R4 equal protection; in closed-loop regimes with
+$\mathrm{RTT}\le\text{deadline}$, the UEP arms allocate part of their
+$1.25\times$ wire cap to paid 16-byte RTCP NACKs and
+\texttt{SERVAL\_HIGH}/\texttt{SERVAL\_MED} retransmissions (in the
+same \texttt{483d87d95b01} CSV, EW-RS with paid NACK
+\texttt{B4\_EW\_RS\_NACK} records $87.29\%$ playable L0 and
+$9.73 / 10.72$~s/min freeze, while a separate historical equal-protection
+plus NACK runner \texttt{B5\_NACK\_FEC\_Hybrid} records $81.39\%$
+and $12.67 / 13.41$~s/min). Under the 50~ms open-loop suite without
+feedback, time-paced EW-RS leads ($47.62\%$, $32.42 / 33.08$~s/min
+versus $46.87\%$, $32.81 / 33.58$~s/min).
+
+The underlying UEP simulation rows across the 24 held-out
+\texttt{TL3\_0B} 1080p60 H.264/HEVC/AV1 traces (16-byte historical
+priority header) are \texttt{E11\_R4\_GF8\_M1\_Schur\_Champion} and
+\texttt{E11\_R4\_Unified\_Champion}, compared against
+\texttt{B3\_Serval\_v2\_R4} and \texttt{B4\_EW\_RS\_Paced\_Tau}
+\cite{uepbench,benchmarks}.
+
+\paragraph{Parallel multi-stream and SFU relay measurements.}
+Across 16 physical cores in the certified multi-stream scaling suite
+(\texttt{r4\_stage1\_sfu\_multistream.csv} \cite{ueptput}), warm-cache
+Priority $F_8$ normalized-Cauchy encoding (16 streams, one per core)
+reaches $198.86\GBs$ mean ($199.42\GBs$ median, $1.66 / 1.81\us$
+cohort \texttt{p50/p99}; $177.45 / 179.47\GBs$ for Priority $F_{16}$
+and $64.41 / 65.67\GBs$ for 1204-byte General R4), H-first Schur
+decoding reaches $47.64\GBs$ mean ($48.50\GBs$ median,
+$7.31 / 8.26\us$), and full ingress-decode-to-egress-re-encode SFU
+relay reaches $34.59\GBs$ mean ($34.89\GBs$ median, $8.92 / 10.31\us$
+\texttt{p50/p99}; corresponding General R4 SFU relay reaches
+$24.69\GBs$ VBR media or $34.11\GBs$ 1204-byte coded slot,
+$12.28 / 17.08\us$). Under \texttt{Cold\_SFU\_32x} (512 concurrent
+streams across 16 cores, $280.1$~MiB across 512 encoder/decoder pairs
+or $359.6$~MiB including 512 SFU egress encoders), 16-core Priority
+$F_8$ sustains $32.80\GBs$ mean ($33.70\GBs$ median, $3.36 / 5.24\us$)
+encode, $37.51\GBs$ mean ($36.84\GBs$ median, $10.10 / 12.06\us$)
+decode, and $17.55\GBs$ mean ($17.44\GBs$ median, $17.90 / 22.37\us$)
+SFU relay. Each 16-core decode and relay row records $64{,}512$
+byte-verified packets \cite{ueptput}.
+This workload includes ingress decoding followed by fresh egress
+encoding. A relay cohort latency and a single repair-add latency
+measure different operations.
+
+\paragraph{Protocol and hardware matrix.}
+Table~\ref{tab:general} separates invariants of the disclosed code
+from possible realizations. GPU, FPGA, ASIC, SmartNIC and DSP entries
+describe implementable extensions. The CPU benchmark records supply
+no performance estimates for those alternatives.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Generalization matrix for the five constructions.}
+\label{tab:general}
+\begin{tabularx}{\linewidth}{@{}p{0.11\linewidth}YYY@{}}
+\toprule
+ID & Mathematical invariant & Protocol parameters & Candidate hardware organization\\
+\midrule
+S1 & Disjoint coordinate sets and normalized subspace interpolation &
+Window, history, cluster size, repair schedule, compact or relative headers &
+SIMD butterflies, GPU transform tiles, FPGA coset banks\\
+S2 & Separable frequencies and polynomial basis translation &
+Moment count, odd period, cadence, bank schedule, witness law &
+DSP rolling state, ASIC accumulators, dual-bank FPGA\\
+S3 & Row-space preservation and valid projection &
+Rank limit, reorder horizon, pending capacity, pivot policy &
+SIMD pivot strips, SmartNIC row cache, GPU batched updates\\
+S4 & Represented support, exact logical lengths and priority rank &
+Tier hierarchy, length coding, support descriptors, pacing and feedback &
+Paired-vector RS, FPGA feedback taps, media-aware SmartNIC\\
+S5 & Shift degree, label injectivity, independent metadata rank &
+Body length, marker coding, ordinal horizon, reset agreement &
+Fixed XOR maps, SIMD broadcast products, parallel body/flag hardware\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Interoperability and integrity.}
+A deployment can encapsulate source and repair objects in UDP,
+RTP-associated transports, QUIC datagrams or an application-specific
+multicast format. It must agree on the profile, field polynomial,
+tower basis, source sequence, repair ordinal, relevant endpoint,
+epoch, coefficient law and framing conventions.
+A changed basis requires an explicit representation conversion or
+a new profile agreement.
+
+Integrity checks should cover the enclosing identifiers as well as
+the repair body. A CRC detects classes of accidental corruption.
+It supplies no cryptographic origin authentication. On untrusted
+links, a transport with authenticated packet protection should
+validate the required context before admitting equations. Algebraic
+consistency tests and recovered-source framing checks provide
+additional validation within the FEC layer.
+
+\paragraph{Reproduction index.}
+The following paths are relative to the technical reference revision.
+They identify the source artifacts needed to reconstruct the disclosed
+operations and audit the reported numerical claims.
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}p{0.16\linewidth}Y@{}}
+\toprule
+Subject & Primary files\\
+\midrule
+Public API &
+\texttt{include/serval/serval.h},
+\texttt{include/serval/serval.hpp} and
+\texttt{src/serval\_c.cpp}\\
+Field tower &
+\texttt{src/internal/core/tower.hpp} and
+\texttt{src/internal/core/tower\_tables.cpp}\\
+Primitives &
+\texttt{src/internal/v2\_common/v2\_primitives.cpp} and
+\texttt{v2\_primitives.hpp}\\
+Hybrid rolling &
+\texttt{src/internal/v2\_stream/r4\_stream.cpp},
+\texttt{m2\_dec.cpp} and
+\texttt{tests/test\_frozen\_window.cpp}\\
+Priority UEP &
+\texttt{src/internal/v2\_stream/uep\_stream.cpp},
+\texttt{v2\_stream\_uep\_avx512\_gfni.cpp} and
+\texttt{v2\_stream\_uep\_avx2\_gfni.cpp}\\
+Tiny burst &
+\texttt{src/internal/v2\_stream/t32\_stream.cpp},
+\texttt{v2\_stream\_tiny\_avx512\_gfni.cpp} and
+\texttt{v2\_stream\_tiny\_avx2\_gfni.cpp}\\
+Formal &
+\texttt{Challenge.lean}, \texttt{Solution.lean},
+\texttt{AxiomAudit.lean}, \texttt{comparator.json}, and the four
+\texttt{ServalV2Bounds} modules on
+\texttt{palomar/serval-streaming-mds} (\texttt{82254713})\\
+Benchmarks &
+\texttt{BENCHMARKS.md}, unified \texttt{bench/bench\_serval.cpp}
+(historical \texttt{70152fc:bench/bench\_serval\_v2.cpp} and
+\texttt{dd8aced3c216:simulations/uep\_eval/serval\_uep\_sfu\_bench.cpp}),
+\texttt{results/} and \texttt{simulations/uep\_eval/results/}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Prior Art Positioning, Academic Citations, and Attribution}
+\label{sec:prior}
+
+\paragraph{Streaming erasure coding.}
+Martinian and Sundberg studied burst-erasure correction with low
+decoding delay \cite{martinian}. Badr, Khisti, Tan and Apostolopoulos
+studied recovery over channels admitting bursts and isolated losses
+\cite{badr}. RFC~8680 extends the FEC framework to sliding-window
+codes. RFC~8681 specifies sliding-window random linear coding schemes,
+and RFC~9407 describes the Tetrys on-the-fly coding protocol
+\cite{rfc8680,rfc8681,tetrys}. RFCs~5053 and~6330 document related
+object-delivery fountain-code designs \cite{rfc5053,rfc6330}.
+For unequal error protection, Sejdinovi\'c, Vukobratovi\'c, Doufexi,
+\v{S}enk, and Piechocki introduced expanding-window fountain codes
+that sample nested importance windows probabilistically over blocks
+\cite{sejdinovic2007,sejdinovic}.
+
+The present index identifies concrete alternative constructions
+and implementation decisions within that wider literature. Unlike
+probabilistic expanding-window block fountain sampling
+\cite{sejdinovic2007,sejdinovic}, INV-S4 combines causal sliding-window
+deterministic normalized-Cauchy and paired-Cauchy (plus archived
+self-reciprocal RS) equations, explicit 20-byte CRC-16-protected
+two-bit support descriptors (\texttt{All}, \texttt{Mask64},
+\texttt{Runs4}, \texttt{AnchorMask48}), lossless $\Phi_{8\to 32}$
+tower promotion with pre-commit rollback, H-first Schur repivoting,
+and a deterministic chronological wire-budget scheduler.
+Their distinguishing details include translated subspace-Cauchy
+group evaluation, an odd-order Fourier term coupled to rolling
+polynomial moments, a cache-aware rectangular decoder, dynamically
+described priority supports and a two-field tiny-packet
+representation.
+
+\paragraph{Algebraic foundations.}
+Reed and Solomon established polynomial coding over finite fields
+\cite{rs}. Schechter's Cauchy inverse supplies the basis for the
+closed-block formula \cite{schechter}. Cantor's polynomial arithmetic
+and the Lin--Chung--Han novel polynomial basis supply foundations
+for the subspace transforms \cite{cantor,lch}. The specific use of
+these tools for aligned causal groups, shared micro-cosets, boundary
+cancellation and frozen-window subset recovery is described by
+INV-S1. The moment, nuisance-elimination and shifted-determinant
+arguments make their respective rank hypotheses explicit.
+
+\paragraph{Implementation and attribution.}
+The Intel SIMD application and patent document packed byte-shuffle
+table lookup \cite{intel}. The StreamScale patent and associated
+records are separately identifiable references
+\cite{streamscale,gfcomplete,cloudera}. Their inclusion establishes
+a technical and historical comparison point. This manuscript makes
+no determination of claim construction, infringement, enforceability
+or patent validity.
+
+The SR4 and SR6 self-reciprocal polynomial constant-sharing and
+paired-vector scheduling contributions are credited to
+\textbf{Correspondence with Jeff Reid} (\texttt{jeffareid@jeffareid.net}).
+The repository records this attribution in its documentation and
+kernel sources. The earlier implementation chronology is identified
+as a reported engineering history. A later public reference to the
+2006 example does not by itself establish a 2006 public release date.
+
+\paragraph{Disclosure boundaries and conclusion.}
+The five identifiers distinguish the following reusable technical
+combinations.
+\begin{enumerate}[label=\textbf{INV-S\arabic*.},leftmargin=5.8em,
+                  itemsep=3pt]
+\item A causal source ring, translated subspace interpolation,
+weighted coset folding, and a contiguous frozen-window multicast
+interface with closed-form burst recovery.
+\item An odd-order frequency generator combined with moving-origin
+polynomial moments, incremental source replacement, generation-tagged
+bank transitions, one-bit-tagged $F_{32}$ Cauchy overflow with frozen
+rolling ordinals, and sticky \texttt{SERVAL\_TAIL} Cauchy MDS
+multicast recovery.
+\item A rectangular cached elimination state with known-source
+patching, strip-level row operations, wide-mask scaling to full-window
+$U\le 16384$ erasures, and algebraic expiration.
+\item A variable-length tiered source representation with planar
+watermarks, a 20-byte CRC-16-protected wire header, invertible
+$\Phi_{8\to 32}$ field promotion and transactional rollback,
+shared reciprocal RS tap products, priority-aware Schur repivoting,
+and a chronological transport budget.
+\item A shifted-Cauchy body with independently coded length flags,
+compact 67-byte repair framing (sub-32~KiB individual default-capacity
+arenas at $U=32,V=64,J=Q=16$), continuous endpoint-scoped seven-bit
+label renewal across supported sequence and ordinal ranges,
+partial-slide replay detection within retained endpoint metadata,
+factored inverse scaling and
+minimal-polynomial trace criteria for masked nonsingularity.
+\end{enumerate}
+
+The equations, wire layouts, state transitions, implementation
+alternatives, formal inventories and counterexamples together define
+the scope of this disclosure. The index is intended to support
+technical comparison at the level of individual operations and
+their combinations. It makes no assertion that every component
+originated with this work.
+
+\begin{thebibliography}{99}
+\small
+
+\bibitem{usc102}
+United States Code.
+\emph{35 U.S.C. \S~102, Conditions for patentability, novelty}.
+Office of the Law Revision Counsel.
+\href{https://uscode.house.gov/us/usc/119-120/t35/s102/}{Statutory text}.
+
+\bibitem{epc54}
+European Patent Office.
+\emph{European Patent Convention, Article 54, Novelty}.
+\href{https://www.epo.org/en/legal/epc/2020/a54.html}{Article 54}.
+
+\bibitem{pct33}
+World Intellectual Property Organization.
+\emph{Regulations under the PCT, Rule 33, Relevant Prior Art for
+the International Search}.
+\href{https://www.wipo.int/en/web/pct-system/texts/rules/r33}{Rule 33.1}.
+
+\bibitem{turbo}
+C.~Berrou, A.~Glavieux and P.~Thitimajshima.
+``Near Shannon limit error-correcting coding and decoding:
+Turbo-codes. 1.''
+\emph{Proceedings of IEEE ICC}, vol.~2, pp.~1064--1070, 1993.
+\href{https://doi.org/10.1109/ICC.1993.397441}{DOI 10.1109/ICC.1993.397441}.
+
+\bibitem{turboPatent}
+C.~Berrou.
+\emph{Error-correction coding method with at least two systematic
+convolutional codings in parallel, corresponding iterative decoding
+method, decoding module and decoder}.
+France Telecom and Telediffusion de France.
+\href{https://patents.google.com/patent/FR2675971B1/en}{FR2675971B1},
+French application 91~05280, April~23, 1991.
+\href{https://patents.google.com/patent/US5446747A/en}{US5446747A},
+U.S. application 07/870,614, filed April~16, 1992,
+granted August~29, 1995.
+
+\bibitem{turboLicense}
+Qualcomm and France Telecom.
+``Qualcomm enters France Telecom's Turbo Codes Licensing Program
+for 3G applications.''
+November 2003.
+\href{https://www.qualcomm.com/news/releases/2003/11/qualcomm-enters-france-telecoms-turbo-codes-licensing-program-3g}{Licensing announcement}.
+
+\bibitem{rfc5053}
+M.~Luby et al.
+\emph{Raptor Forward Error Correction Scheme for Object Delivery}.
+IETF RFC~5053, October 2007.
+\href{https://www.rfc-editor.org/info/rfc5053/}{RFC 5053}.
+
+\bibitem{rfc6330}
+M.~Luby, A.~Shokrollahi, M.~Watson, T.~Stockhammer and L.~Minder.
+\emph{RaptorQ Forward Error Correction Scheme for Object Delivery}.
+IETF RFC~6330, August 2011.
+\href{https://www.rfc-editor.org/info/rfc6330/}{RFC 6330}.
+
+\bibitem{raptorIP}
+Qualcomm Incorporated.
+Statements concerning intellectual property related to RFCs~5053
+and~6330. IETF Datatracker disclosures
+\href{https://datatracker.ietf.org/ipr/1957/}{1957} and
+\href{https://datatracker.ietf.org/ipr/2554/}{2554}.
+
+\bibitem{openrq}
+OpenRQ Team.
+\emph{OpenRQ, an open-source implementation of RFC~6330}.
+\href{https://openrq-team.github.io/openrq/}{Project documentation}.
+
+\bibitem{intel}
+W.~Macy, E.~Debes, Y.-K.~Chen and M.~Yeung.
+\emph{Method and apparatus for parallel table lookup using SIMD
+instructions}.
+Intel Corporation, U.S. application 10/612,592, filed July~1, 2003.
+\href{https://patents.google.com/patent/US20040054879A1/en}{US20040054879A1},
+published March~18, 2004.
+\href{https://patents.google.com/patent/US7739319B2/en}{US7739319B2},
+granted June~15, 2010.
+
+\bibitem{streamscale}
+M.~H.~Anderson and S.~Mann.
+\emph{Accelerated erasure coding system and method}.
+StreamScale, Inc., U.S. application 13/341,833,
+filed December~30, 2011.
+\href{https://patents.google.com/patent/US8683296B2/en}{US8683296B2},
+granted March~25, 2014.
+
+\bibitem{gfcomplete}
+J.~S.~Plank et al.
+\emph{GF-Complete: A Comprehensive Open Source Library for Galois
+Field Arithmetic}, version 1.0.
+University of Tennessee Technical Report CS-13-716.
+See the accompanying notice concerning GF-Complete, Jerasure and
+U.S. Patent 8,683,296.
+\href{https://web.eecs.utk.edu/~jplank/plank/papers/CS-13-716.html}{Report and notice}.
+
+\bibitem{cloudera}
+\emph{StreamScale, Inc. v. Cloudera, Inc. et al.},
+U.S. District Court for the Western District of Texas,
+No.~6:21-cv-00198.
+First amended complaint, Document~44, May~28, 2021.
+\href{https://ptacts.uspto.gov/ptacts/public-informations/petitions/1548093/download-documents?artifactId=z_aYBhKrSiwQYAHtrohkyCkpO_AiD35fgU6s_l24s3zvUwZvXK334Kc}{USPTO-hosted litigation exhibit}.
+
+\bibitem{nr}
+3GPP and ETSI.
+\emph{5G NR, Multiplexing and Channel Coding}.
+3GPP TS~38.212, version 18.4.0, Release~18.
+\href{https://www.etsi.org/deliver/etsi_ts/138200_138299/138212/18.04.00_60/ts_138212v180400p.pdf}{ETSI TS 138 212}.
+
+\bibitem{etsiIP}
+European Telecommunications Standards Institute.
+\emph{ETSI Guide on Intellectual Property Rights}.
+\href{https://www.etsi.org/images/files/IPR/etsi-guide-on-ipr.pdf}{ETSI IPR guidance}.
+
+\bibitem{reid}
+Correspondence with Jeff Reid (\texttt{jeffareid@jeffareid.net}).
+Self-reciprocal Reed--Solomon generator constant sharing and
+paired-vector SIMD recurrence scheduling.
+Attribution reproduced in the Serval README, UEP mathematics chapter
+and scalar, AVX2+GFNI and AVX-512+GFNI kernel sources.
+The tape-drive and early SIMD implementation chronology is
+personal correspondence.
+
+\bibitem{reidPublic}
+\texttt{rcgldr}.
+\href{https://stackoverflow.com/a/79854043}{Answer discussing SIMD register use and a reported 2006 Reed--Solomon encoder implementation}
+(two-nibble \texttt{PSHUFB} field multiplication and \texttt{enc16.asm}),
+Stack Overflow, December~23, 2025, edited December~24, 2025.
+
+\bibitem{martinian}
+E.~Martinian and C.-E.~W.~Sundberg.
+``Burst erasure correction codes with low decoding delay.''
+\emph{IEEE Transactions on Information Theory},
+vol.~50, no.~10, pp.~2494--2502, 2004.
+\href{https://doi.org/10.1109/TIT.2004.834844}{DOI 10.1109/TIT.2004.834844}.
+
+\bibitem{badr}
+A.~Badr, A.~Khisti, W.-T.~Tan and J.~Apostolopoulos.
+``Streaming codes for channels with burst and isolated erasures.''
+2012.
+\href{https://arxiv.org/abs/1208.0072}{arXiv:1208.0072}.
+
+\bibitem{rfc8680}
+IETF.
+\emph{Forward Error Correction (FEC) Framework Extension to
+Sliding Window Codes}.
+RFC~8680, January 2020.
+\href{https://www.rfc-editor.org/rfc/rfc8680.html}{RFC 8680}.
+
+\bibitem{rfc8681}
+V.~Roca and B.~Teibi.
+\emph{Sliding Window Random Linear Code (RLC) Forward Erasure
+Correction (FEC) Schemes for FECFRAME}.
+IETF RFC~8681, January 2020.
+\href{https://www.rfc-editor.org/rfc/rfc8681.html}{RFC 8681}.
+
+\bibitem{tetrys}
+IRTF.
+\emph{Tetrys: An On-the-Fly Network Coding Protocol}.
+RFC~9407, June 2023.
+\href{https://www.rfc-editor.org/rfc/rfc9407.html}{RFC 9407}.
+
+\bibitem{rs}
+I.~S.~Reed and G.~Solomon.
+``Polynomial codes over certain finite fields.''
+\emph{Journal of the Society for Industrial and Applied Mathematics},
+vol.~8, no.~2, pp.~300--304, 1960.
+\href{https://doi.org/10.1137/0108018}{DOI 10.1137/0108018}.
+
+\bibitem{schechter}
+S.~Schechter.
+``On the inversion of certain matrices.''
+\emph{Mathematics of Computation},
+vol.~13, no.~66, pp.~73--77, 1959.
+\href{https://doi.org/10.1090/S0025-5718-1959-0105798-2}{DOI 10.1090/S0025-5718-1959-0105798-2}.
+
+\bibitem{cantor}
+D.~G.~Cantor.
+``On arithmetical algorithms over finite fields.''
+\emph{Journal of Combinatorial Theory, Series A},
+vol.~50, no.~2, pp.~285--300, 1989.
+\href{https://doi.org/10.1016/0097-3165(89)90020-4}{DOI 10.1016/0097-3165(89)90020-4}.
+
+\bibitem{lch}
+S.-J.~Lin, W.-H.~Chung and Y.~S.~Han.
+``Novel polynomial basis and its application to Reed--Solomon
+erasure codes.''
+\emph{Proceedings of the IEEE Symposium on Foundations of Computer
+Science (FOCS)}, pp.~316--325, 2014.
+\href{https://arxiv.org/abs/1404.3458}{arXiv:1404.3458}.
+
+\bibitem{sejdinovic2007}
+D.~Sejdinovi\'c, D.~Vukobratovi\'c, A.~Doufexi, V.~\v{S}enk, and R.~J.~Piechocki.
+Expanding window fountain codes for unequal error protection.
+In \emph{Conference Record of the Forty-First Asilomar Conference on
+Signals, Systems and Computers (ACSSC)}, Pacific Grove, CA,
+November~4--7, 2007, pp.~1020--1024.
+\href{https://research-information.bris.ac.uk/en/publications/expanding-window-fountain-codes-for-unequal-error-protection-2/}{University of Bristol publication record}.
+
+\bibitem{sejdinovic}
+D.~Sejdinovi\'c, D.~Vukobratovi\'c, A.~Doufexi, V.~\v{S}enk, and R.~J.~Piechocki.
+Expanding window fountain codes for unequal error protection.
+\emph{IEEE Transactions on Communications}, 57(9):2510--2516, 2009.
+\href{https://doi.org/10.1109/TCOMM.2009.09.070616}{doi:10.1109/TCOMM.2009.09.070616}.
+
+\bibitem{serval}
+C.~A.~Taylor.
+\emph{Serval, Unified Real-Time Streaming Packet Recovery}.
+PurrFEC software and technical documentation, 2026.
+\href{https://github.com/catid/serval/tree/2ab155c054eaaef731dd6adcfbc5b7103fdace39}{Source revision 2ab155c0}.
+
+\bibitem{overview}
+C.~A.~Taylor.
+Serval mathematical overview and chapter index,
+\texttt{math.md} and \texttt{math\_details.md}, revision
+\texttt{2ab155c0}.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/math.md}{Mathematical overview}.
+
+\bibitem{mathchapters}
+C.~A.~Taylor.
+Serval mathematical foundations:
+\texttt{01-paradigms-and-tower.md} and
+\texttt{08-calibration-references-and-map.md} on unified \texttt{main}
+(\texttt{2ab155c0}), together with archived
+\texttt{b1f85771:docs/math/02-additive-fft-calculus.md}.
+\href{https://github.com/catid/serval/tree/2ab155c054eaaef731dd6adcfbc5b7103fdace39/docs/math}{Mathematics directory}.
+
+\bibitem{v1math}
+C.~A.~Taylor.
+Serval archived subspace-Cauchy mathematical chapters (preserved on
+\texttt{archive/serval-v1} at \texttt{b1f85771}):
+\texttt{07-mode2-causal-streaming.md} and
+\texttt{07b-mode2-burst-and-state-details.md}.
+\href{https://github.com/catid/serval/blob/b1f857710eea0ffa8084c59398c610ad38960eeb/docs/math/07-mode2-causal-streaming.md}{Archived causal streaming chapter}.
+
+\bibitem{codeMap}
+C.~A.~Taylor.
+\emph{Serval code-to-mathematics mapping}.
+\texttt{code\_math.md}, Sections~1--6, revision \texttt{2ab155c0}.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/code_math.md}{Implementation map}.
+
+\bibitem{abi}
+C.~A.~Taylor.
+Serval unified 22-function C99 interface and ISA audit.
+\texttt{include/serval/serval.h},
+\texttt{include/serval/serval.hpp},
+\texttt{src/serval\_c.cpp} and \texttt{tests/audit\_isa.py}.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/include/serval/serval.h}{Public C99 header}.
+
+\bibitem{streamv2}
+C.~A.~Taylor.
+Serval mathematical foundations, Chapter~2,
+\emph{Linear-Window Rolling and Tiny-Packet Streaming}
+(\texttt{docs/math/09-serval-v2-streaming.md}); see also
+\texttt{v2\_primitives.cpp}, \texttt{r4\_stream.cpp} and their headers.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/docs/math/09-serval-v2-streaming.md}{Rolling and tiny-packet mathematics}.
+
+\bibitem{m2source}
+C.~A.~Taylor.
+Serval rectangular receiver implementation,
+\texttt{src/internal/v2\_stream/m2\_dec.cpp} and
+\texttt{m2\_dec.hpp}.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/src/internal/v2_stream/m2_dec.cpp}{M2-DEC source}.
+
+\bibitem{uepmath}
+C.~A.~Taylor.
+Serval mathematical foundations, Chapter~3,
+\emph{Multi-Tier Priority Streaming}
+(\texttt{docs/math/11-serval-v2-uep-streaming.md}).
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/docs/math/11-serval-v2-uep-streaming.md}{UEP mathematics and wire specification}.
+
+\bibitem{uepsource}
+C.~A.~Taylor.
+Serval UEP encoder, decoder and vector kernels.
+\texttt{src/internal/v2\_stream/uep\_stream.cpp},
+\texttt{uep\_stream.hpp} and the ISA-specific UEP translation units.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/src/internal/v2_stream/uep_stream.cpp}{UEP implementation}.
+
+\bibitem{tinysource}
+C.~A.~Taylor.
+Serval compact tiny-packet burst engine and fixed-width SIMD kernels.
+Unified \texttt{T32} sources \texttt{t32\_stream.cpp},
+\texttt{v2\_stream\_scalar.cpp}, and
+\texttt{v2\_stream\_tiny\_avx512\_gfni.cpp} (revision \texttt{2ab155c0}),
+together with archived \texttt{T64} kernels at
+\texttt{b1f85771:src/internal/v2\_stream/v2\_stream\_tiny\_avx512\_gfni.cpp}.
+\href{https://github.com/catid/serval/tree/2ab155c054eaaef731dd6adcfbc5b7103fdace39/src/internal/v2_stream}{Streaming implementation directory}.
+
+\bibitem{fixtures}
+C.~A.~Taylor.
+Serval unified algebraic, frozen-window and streaming regression suites
+(revision \texttt{2ab155c0}):
+\texttt{tests/test\_algebraic\_theorems.cpp},
+\texttt{tests/test\_frozen\_window.cpp} and
+\texttt{tests/test\_stream.cpp}.
+\href{https://github.com/catid/serval/tree/2ab155c054eaaef731dd6adcfbc5b7103fdace39/tests}{Unified test sources}.
+
+\bibitem{archivedfixtures}
+C.~A.~Taylor.
+Serval archived pre-unification fixed-window and streaming regression suites
+(preserved on \texttt{archive/serval-v1} at snapshot \texttt{b1f85771}):
+\texttt{tests/test\_serval\_r4\_fixed\_window\_fixtures.cpp} and
+\texttt{tests/test\_serval\_v2\_stream.cpp}.
+\href{https://github.com/catid/serval/tree/b1f857710eea0ffa8084c59398c610ad38960eeb/tests}{Archived test sources}.
+
+\bibitem{lean}
+C.~A.~Taylor.
+\emph{ServalV2Bounds, Lean 4 Formalization of Streaming Erasure-Coding Bounds and Nonsingularity Proofs} (31 theorems).
+Standalone Palomar Registry branch \texttt{palomar/serval-streaming-mds} snapshot \texttt{82254713}, including \texttt{Challenge.lean}, \texttt{Solution.lean}, \texttt{AxiomAudit.lean}, \texttt{comparator.json}, and \texttt{formalization.yaml}.
+\href{https://github.com/catid/serval/tree/8225471385678874cebea06271baf2159ea874a7}{Palomar formal proof package}.
+
+\bibitem{formalchapter}
+C.~A.~Taylor.
+Serval mathematical foundations, Chapter~4,
+\emph{Machine-Checked Lean 4 Formalization (31 Proved Theorems)}
+(\texttt{docs/math/10-serval-v2-formal-proofs.md} and
+\texttt{proofs/serval\_v2\_bounds/}, revision \texttt{2ab155c0}).
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/docs/math/10-serval-v2-formal-proofs.md}{Formal results and scope boundaries}.
+
+\bibitem{benchmarks}
+C.~A.~Taylor.
+Serval benchmark methodology, external competitor comparisons, measured
+performance and caller-workspace tables (revision \texttt{2ab155c0}).
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/BENCHMARKS.md}{BENCHMARKS.md}.
+
+\bibitem{v1csv}
+Serval archived subspace-Cauchy streaming benchmark data
+(measured at \texttt{4718188} and \texttt{f357118} via
+\texttt{4718188:bench/bench\_rateless.cpp}; preserved at snapshot
+\texttt{b1f85771}).
+\texttt{results/serval\_mode2\_vs\_cauchy.csv},
+\texttt{serval\_stream\_m2\_progressive.csv} and
+\texttt{serval\_stream\_m2\_bursts.csv}.
+\href{https://github.com/catid/serval/tree/b1f857710eea0ffa8084c59398c610ad38960eeb/results}{Archived CSV directory}.
+
+\bibitem{v2csv}
+Serval consolidated streaming benchmark data.
+\texttt{results/serval\_v2\_benchmarks.csv} (115 active verified
+\texttt{M2}/\texttt{R4}/\texttt{T32} rows certified at code revision
+\texttt{f57a6a784314} via \texttt{2ab155c0:bench/bench\_serval.cpp};
+archived \texttt{T64} comparison rows recorded at \texttt{70152fc} via
+\texttt{70152fc:bench/bench\_serval\_v2.cpp}).
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/results/serval_v2_benchmarks.csv}{Benchmark CSV}.
+
+\bibitem{uepbench}
+Serval priority-video simulation.
+\texttt{simulations/uep\_eval/results/}
+\texttt{r4\_stage2\_full\_shootout\_summary.csv} (recorded at
+\texttt{483d87d95b01}).
+Chronological budget implementation in
+\texttt{serval\_uep\_channel.hpp}.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv}{Video simulation CSV}.
+
+\bibitem{ueptput}
+Serval UEP public-API throughput and SFU relay measurements.
+\texttt{r4\_stage3\_multi\_isa\_sr\_ab.csv} (360 rows) and
+\texttt{r4\_stage1\_sfu\_multistream.csv} (150 rows), certified at
+code revision \texttt{f57a6a784314} via
+\texttt{2ab155c0:simulations/uep\_eval/serval\_uep\_sfu\_bench.cpp}
+(archived SR4/SR6 comparison rows recorded at \texttt{dd8aced3c216}).
+\href{https://github.com/catid/serval/tree/2ab155c054eaaef731dd6adcfbc5b7103fdace39/simulations/uep_eval/results}{UEP measurements}.
+
+\bibitem{uepmatrices}
+Serval UEP generator matrix verification.
+\texttt{r4\_stage1\_track\_b\_matrices.csv}.
+\href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/simulations/uep_eval/results/r4_stage1_track_b_matrices.csv}{Minor enumeration results}.
+
+\bibitem{researchrecord}
+C.~A.~Taylor.
+Serval algorithmic research and optimization records.
+\texttt{docs/ALGORITHMIC\_OPTIMIZATIONS.md} and
+\texttt{docs/FUNDAMENTAL\_ALGORITHMS.md} (revision \texttt{2ab155c0}).
+\href{https://github.com/catid/serval/tree/2ab155c054eaaef731dd6adcfbc5b7103fdace39/docs}{Research and implementation documentation}.
+
+\end{thebibliography}
+
+\end{document}
