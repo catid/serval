@@ -604,14 +604,58 @@ namespace {
     return dec->panel_pivs;
 }
 
+inline void divmod_r4_L(uint64_t x, uint32_t L, uint64_t& q, uint32_t& r) noexcept {
+    if (SERVAL_LIKELY(x <= 0xFFFFFFFFULL)) {
+        const uint32_t x32 = static_cast<uint32_t>(x);
+        if (L == 15u) {
+            const uint32_t q32 = static_cast<uint32_t>((static_cast<uint64_t>(x32) * 0x88888889ULL) >> 35u);
+            q = q32;
+            r = x32 - q32 * 15u;
+            return;
+        }
+        if (L == 85u) {
+            const uint32_t q32 = static_cast<uint32_t>((static_cast<uint64_t>(x32) * 0xC0C0C0C1ULL) >> 38u);
+            q = q32;
+            r = x32 - q32 * 85u;
+            return;
+        }
+        if (L == 255u) {
+            const uint32_t q32 = static_cast<uint32_t>((static_cast<uint64_t>(x32) * 0x80808081ULL) >> 39u);
+            q = q32;
+            r = x32 - q32 * 255u;
+            return;
+        }
+    }
+    q = x / static_cast<uint64_t>(L);
+    r = static_cast<uint32_t>(x - q * static_cast<uint64_t>(L));
+}
+
+[[nodiscard]] inline uint32_t mod_r4_L(uint64_t x, uint32_t L) noexcept {
+    uint64_t q = 0u;
+    uint32_t r = 0u;
+    divmod_r4_L(x, L, q, r);
+    return r;
+}
+
+[[nodiscard]] inline uint64_t div_r4_L(uint64_t x, uint32_t L) noexcept {
+    uint64_t q = 0u;
+    uint32_t r = 0u;
+    divmod_r4_L(x, L, q, r);
+    return q;
+}
+
 [[nodiscard]] inline uint64_t* acquire_u_scratch(M2Decoder* dec,
                                                  uint32_t slot,
                                                  uint64_t (&stk)[kMaxUWords],
                                                  uint32_t zero_words = 0u) noexcept {
     const uint32_t zw = (zero_words == 0u || zero_words > dec->u_words) ? dec->u_words : zero_words;
     if (SERVAL_LIKELY(dec->wide_scratch_base == nullptr)) {
-        for (uint32_t i = 0u; i < zw; ++i) {
-            stk[i] = 0u;
+        if (SERVAL_LIKELY(zw == 1u)) {
+            stk[0] = 0u;
+        } else {
+            for (uint32_t i = 0u; i < kMaxUWords; ++i) {
+                stk[i] = 0u;
+            }
         }
         return stk;
     }
@@ -626,8 +670,13 @@ namespace {
                                                  uint32_t zero_words = 0u) noexcept {
     const uint32_t zw = (zero_words == 0u || zero_words > dec->v_words) ? dec->v_words : zero_words;
     if (SERVAL_LIKELY(dec->wide_scratch_base == nullptr)) {
-        for (uint32_t i = 0u; i < zw; ++i) {
-            stk[i] = 0u;
+        if (SERVAL_LIKELY(zw <= 2u)) {
+            stk[0] = 0u;
+            stk[1] = 0u;
+        } else {
+            for (uint32_t i = 0u; i < kMaxVWords; ++i) {
+                stk[i] = 0u;
+            }
         }
         return stk;
     }
@@ -742,8 +791,8 @@ inline void ring_store_at_slot(M2Decoder* dec, uint64_t seq, uint32_t slot, cons
     // If an older occupant is being evicted from ring_tags[slot] while still inside
     // [bit_hi - bit_cap, bit_hi), clear its bit in known_bits to preserve exact 1-to-1 sync!
     if (tag.valid != 0u && tag.seq < seq) {
-        if (dec->cache_valid && tag.seq >= dec->cache_lo && tag.seq < dec->cache_hi &&
-            bit_test(dec->cache_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask)) {
+        if (SERVAL_UNLIKELY(dec->cache_valid && tag.seq >= dec->cache_lo && tag.seq < dec->cache_hi &&
+                            bit_test(dec->cache_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask))) {
             dec->cache_valid = false;
         }
         if (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
@@ -783,8 +832,8 @@ inline void ring_store_framed_at_slot(M2Decoder* dec,
         advance_known_bits_horizon(dec, seq + 1u);
     }
     if (tag.valid != 0u && tag.seq < seq) {
-        if (dec->cache_valid && tag.seq >= dec->cache_lo && tag.seq < dec->cache_hi &&
-            bit_test(dec->cache_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask)) {
+        if (SERVAL_UNLIKELY(dec->cache_valid && tag.seq >= dec->cache_lo && tag.seq < dec->cache_hi &&
+                            bit_test(dec->cache_bits, static_cast<uint32_t>(tag.seq) & dec->bit_mask))) {
             dec->cache_valid = false;
         }
         if (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap) ||
@@ -1467,8 +1516,10 @@ void evaluate_cache_for_repair(M2Decoder* dec,
     const uint32_t L = dec->r4.L;
     const uint32_t A = dec->r4.A;
     const uint32_t d = dec->r4.d;
-    const uint32_t j_r = static_cast<uint32_t>(repair_ord % static_cast<uint64_t>(L));
-    const uint32_t h_r = j_r % d;
+    const uint32_t j_r = mod_r4_L(repair_ord, L);
+    const uint32_t h_r = (d == 5u) ? (j_r - static_cast<uint32_t>((j_r * 0xCCCDu) >> 18u) * 5u)
+                                   : ((d == 3u) ? (j_r - static_cast<uint32_t>((j_r * 0xAAABu) >> 17u) * 3u)
+                                                : (j_r % d));
     const auto& tbl = *dec->gf16_tbl;
     const uint32_t step_L = 65535u / L;
     const size_t S = dec->coded_bytes;
@@ -1490,17 +1541,15 @@ void evaluate_cache_for_repair(M2Decoder* dec,
         }
         if (dec->cache_folded && A <= 64u) {
             const uint8_t* f_ptrs[64];
-            uint8_t w8_all[64];
-            uint16_t hi_or = 0u;
             const size_t CS_f = m2_cache_stride(S);
             for (uint32_t a = 0u; a < A; ++a) {
                 f_ptrs[a] = cache_base + static_cast<size_t>(a * 5u + h_r) * CS_f;
-                hi_or |= w16_all[a];
-                w8_all[a] = static_cast<uint8_t>(w16_all[a]);
             }
-            if (SERVAL_LIKELY((hi_or >> 8u) == 0u)) {
-                uint8_t* dsts[1] = {out_known_sum};
-                dec->kt->matmul_gf8(dsts, 1u, f_ptrs, A, w8_all, 0u, S, /*accumulate=*/false);
+            if (SERVAL_UNLIKELY(j_r == 0u && A > 0u)) {
+                std::memcpy(out_known_sum, f_ptrs[0], S);
+                for (uint32_t a = 1u; a < A; ++a) {
+                    dec->kt->xor_buf(out_known_sum, f_ptrs[a], S);
+                }
             } else {
                 dispatch_stream_dot_gf16_1dst(dec->kt->isa, out_known_sum, f_ptrs, w16_all, A, S, /*accumulate=*/false);
             }
@@ -1617,7 +1666,7 @@ void cache_apply_patch_chunk(M2Decoder* dec,
             uint16_t c16_arr[64];
             uint8_t z8_arr[64];
             uint64_t prev_s = seqs[j0];
-            uint32_t bin_r = static_cast<uint32_t>(prev_s % static_cast<uint64_t>(L));
+            uint32_t bin_r = mod_r4_L(prev_s, L);
             uint32_t bin_a = dec->cache_class_major ? (bin_r % A) : 0u;
             uint32_t bin_k = dec->cache_class_major ? (bin_r / A) : 0u;
             uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(prev_s));
@@ -1635,7 +1684,7 @@ void cache_apply_patch_chunk(M2Decoder* dec,
                         exp_idx += b_q;
                         if (exp_idx >= 65535u) exp_idx -= 65535u;
                     } else {
-                        bin_r = static_cast<uint32_t>(s % static_cast<uint64_t>(L));
+                        bin_r = mod_r4_L(s, L);
                         if (dec->cache_class_major) {
                             bin_a = bin_r % A;
                             bin_k = bin_r / A;
@@ -1841,7 +1890,7 @@ SERVAL_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
             }
             const uint32_t run_p = pj - pi;
             uint64_t prev_sa = s0;
-            uint32_t bina = static_cast<uint32_t>(prev_sa % static_cast<uint64_t>(L_p));
+            uint32_t bina = mod_r4_L(prev_sa, L_p);
             uint32_t exp_a = mod65535_u32(b_q_p * mod65535_u64(prev_sa));
             if (dec->cache_folded) {
                 for (uint32_t t = 0u; t < run_p; ++t) {
@@ -1853,7 +1902,7 @@ SERVAL_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
                             exp_a += b_q_p;
                             if (exp_a >= 65535u) exp_a -= 65535u;
                         } else {
-                            bina = static_cast<uint32_t>(sa % static_cast<uint64_t>(L_p));
+                            bina = mod_r4_L(sa, L_p);
                             exp_a = mod65535_u32(b_q_p * mod65535_u64(sa));
                         }
                         prev_sa = sa;
@@ -1887,7 +1936,7 @@ SERVAL_NOINLINE void apply_paired_cache_patch_exec(M2Decoder* dec,
                             exp_a += b_q_p;
                             if (exp_a >= 65535u) exp_a -= 65535u;
                         } else {
-                            bina = static_cast<uint32_t>(sa % static_cast<uint64_t>(L_p));
+                            bina = mod_r4_L(sa, L_p);
                             exp_a = mod65535_u32(b_q_p * mod65535_u64(sa));
                         }
                         prev_sa = sa;
@@ -2164,7 +2213,7 @@ SERVAL_NOINLINE void rebuild_cache_bank_transition(M2Decoder* dec,
 
     // Rebuild ONLY the L frequency bins directly (1-write stream_dot_gf16_1dst, cap 65 covers W=16384/L=255).
     const auto dot_fn = resolve_stream_dot_gf16_1dst(dec->kt->isa);
-    const uint32_t start_mod_L = static_cast<uint32_t>(win_start % static_cast<uint64_t>(L));
+    const uint32_t start_mod_L = mod_r4_L(win_start, L);
     for (uint32_t bin = 0u; bin < L; ++bin) {
         const uint32_t off = (bin >= start_mod_L) ? (bin - start_mod_L) : (bin + L - start_mod_L);
         const uint32_t dst_slot = dec->cache_class_major ? ((bin % A) * 5u + (bin / A)) : bin;
@@ -2263,7 +2312,7 @@ SERVAL_NOINLINE void rebuild_cache_full(M2Decoder* dec,
         };
 
         const uint32_t A_lin = dec->r4.A;
-        uint32_t bin_r = static_cast<uint32_t>(win_start % static_cast<uint64_t>(L));
+        uint32_t bin_r = mod_r4_L(win_start, L);
         uint32_t bin_a = dec->cache_class_major ? (bin_r % A_lin) : 0u;
         uint32_t bin_k = dec->cache_class_major ? (bin_r / A_lin) : 0u;
         uint32_t exp_idx = mod65535_u32(b_q * mod65535_u64(win_start));
@@ -2290,7 +2339,7 @@ SERVAL_NOINLINE void rebuild_cache_full(M2Decoder* dec,
                                 ? (rs + static_cast<uint32_t>(step) - ring_cap)
                                 : (rs + static_cast<uint32_t>(step)))
                          : ring_slot_fast(dec, s);
-                bin_r = static_cast<uint32_t>(s % static_cast<uint64_t>(L));
+                bin_r = mod_r4_L(s, L);
                 if (dec->cache_class_major) {
                     bin_a = bin_r % A_lin;
                     bin_k = bin_r / A_lin;
@@ -2358,7 +2407,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
         return;
     }
 
-    const uint64_t q_r = repair_ord / static_cast<uint64_t>(dec->r4.L);
+    const uint64_t q_r = div_r4_L(repair_ord, dec->r4.L);
     // Freeze primary cache ONLY when a repair moves strictly backward relative to the valid cache
     // itself (never freeze on forward repairs merely because reordered sources pushed high_end ahead!).
     const bool freeze_cache = dec->cache_valid && (win_end < dec->cache_hi) && (q_r <= dec->cache_q);
@@ -2451,7 +2500,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                     cur += take;
                 }
             } else {
-                uint32_t rs = static_cast<uint32_t>(win_start % static_cast<uint64_t>(ring_cap));
+                uint32_t rs = ring_slot_fast(dec, win_start);
                 for (uint64_t s = win_start; s < win_end; ++s) {
                     if (dec->ring_tags[rs].valid != 0u && dec->ring_tags[rs].seq == s) {
                         const bool in_c = (s >= dec->cache_lo && s < dec->cache_hi &&
@@ -2489,7 +2538,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 push_direct(s, ring_slot_fast(dec, s));
             });
         } else {
-            uint32_t rs = static_cast<uint32_t>(win_start % static_cast<uint64_t>(ring_cap));
+            uint32_t rs = ring_slot_fast(dec, win_start);
             for (uint64_t s = win_start; s < win_end; ++s) {
                 if (dec->ring_tags[rs].valid != 0u && dec->ring_tags[rs].seq == s) {
                     push_direct(s, rs);
@@ -2603,7 +2652,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 cur += take;
             }
         } else {
-            uint32_t rs = static_cast<uint32_t>(win_start % static_cast<uint64_t>(ring_cap));
+            uint32_t rs = ring_slot_fast(dec, win_start);
             for (uint64_t s = win_start; s < win_end; ++s) {
                 if (dec->ring_tags[rs].valid != 0u && dec->ring_tags[rs].seq == s) {
                     const bool in_c = (s >= dec->cache_lo && s < dec->cache_hi &&
@@ -2636,6 +2685,42 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
 // Core Bitset-Driven Transactional Equation Insertion into Rectangular Full-RREF
 // ============================================================================
 
+SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
+                                                const uint64_t* vcm,
+                                                uint32_t u_words,
+                                                uint16_t var_col,
+                                                const uint8_t* src_rhs,
+                                                uint32_t stop_before_p) noexcept {
+    uint8_t* u_ptrs[64];
+    uint32_t u_facs[64];
+    uint32_t u_cnt = 0u;
+    const size_t S = dec->coded_bytes;
+    for (uint32_t uui = 0u; uui < u_words; ++uui) {
+        uint64_t upm = vcm[uui];
+        const uint32_t up_base = uui << 6u;
+        while (upm != 0u) {
+            const uint32_t up = up_base + ctz64_baseline(upm);
+            upm &= (upm - 1ULL);
+            if (up >= stop_before_p) {
+                if (u_cnt > 0u) {
+                    batch_matmul_gf32_1src(*dec->kt, u_ptrs, u_cnt, src_rhs, u_facs, S, true);
+                }
+                return;
+            }
+            if (dec->piv_meta[up].free_nnz != 1u) continue;
+            u_ptrs[u_cnt] = rhs_slot_ptr(dec, up);
+            u_facs[u_cnt] = rref_row_ptr(dec, up)[var_col];
+            if (++u_cnt == 64u) {
+                batch_matmul_gf32_1src(*dec->kt, u_ptrs, u_cnt, src_rhs, u_facs, S, true);
+                u_cnt = 0u;
+            }
+        }
+    }
+    if (u_cnt > 0u) {
+        batch_matmul_gf32_1src(*dec->kt, u_ptrs, u_cnt, src_rhs, u_facs, S, true);
+    }
+}
+
 [[nodiscard]] serval_status_t insert_reduced_equation_tx(M2Decoder* dec,
                                                          const uint32_t* in_row,
                                                          const uint64_t* in_mask,
@@ -2664,7 +2749,10 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
 
     const auto& tbl = *dec->gf16_tbl;
     struct {
-        const uint8_t* ptrs[64];
+        union {
+            const uint8_t* ptrs[64];
+            uint8_t* dsts[64];
+        };
         uint32_t c32[64];
     } down_stg;
 
@@ -2692,7 +2780,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
 
                 const Gf32MulPrecomp mul_c(c, tbl);
                 bool is_panel_piv = false;
-                if (b_pan > 0u) {
+                if (SERVAL_UNLIKELY(b_pan > 0u)) {
                     for (uint32_t m = 0u; m < b_pan; ++m) {
                         if (p == ppivs[m]) {
                             acc_panel[m] ^= c;
@@ -2745,7 +2833,8 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
             }
         }
 
-        for (uint32_t m = 0u; m < b_pan; ++m) {
+        if (SERVAL_UNLIKELY(b_pan > 0u)) {
+          for (uint32_t m = 0u; m < b_pan; ++m) {
             if (acc_panel[m] != 0u) {
                 down_stg.ptrs[piv_cnt] = rhs_slot_ptr(dec, ppivs[m]);
                 down_stg.c32[piv_cnt] = acc_panel[m];
@@ -2755,6 +2844,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                     piv_cnt = 0u;
                 }
             }
+          }
         }
 
         if (piv_cnt > 0u) {
@@ -2835,10 +2925,14 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     uint16_t p_slot = kInvalidIdx;
     uint16_t transient_slot_idx = 0u;
     bool rhs_already_scaled = false;
+    bool pre_applied_det_rhs = false;
 
     // Transactional pre-commit framing validation for any newly determined variable or back-reduced pivot
     // when !exact_fixed_framing (zero branches/overhead on exact_fixed_framing!).
+    // For nnz_free == 1u (the 99.9% solve path), apply batched 1src XOR directly in-place and validate
+    // in ONE pass; on the rare inconsistent packet, re-applying the identical XOR restores exact bit-for-bit state!
     if (SERVAL_UNLIKELY(!dec->exact_fixed_framing && !already_validated)) {
+        const uint64_t* const vcm_chk = col_mask_ptr(dec, v_new);
         if (nnz_free == 1u) {
             const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
             uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
@@ -2850,22 +2944,73 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
             in_rhs = norm_rhs;
             transient_slot_idx = dst_idx;
             rhs_already_scaled = true;
-        }
-        const uint64_t* const vcm_chk = col_mask_ptr(dec, v_new);
-        bool flushed_for_chk = false;
-        uint8_t* const cand_rhs = scratch_slot_ptr(dec, 4u);
-        for (uint32_t ui = 0u; ui < u_words; ++ui) {
-            uint64_t pm = vcm_chk[ui];
-            const uint32_t p_base = ui << 6u;
-            while (pm != 0u) {
-                const uint32_t p = p_base + ctz64_baseline(pm);
-                pm &= (pm - 1ULL);
-                if (dec->piv_meta[p].free_nnz != nnz_free) {
-                    continue;
+
+            if (dec->panel_count > 0u) {
+                flush_m2_panel(dec);
+            }
+            uint8_t** const det_ptrs = down_stg.dsts;
+            uint32_t* const det_facs = down_stg.c32;
+            uint32_t det_cnt = 0u;
+            uint32_t chunks_applied = 0u;
+            uint32_t cur_chunk_first_p = 0u;
+            auto apply_and_check_chunk = [&]() noexcept -> bool {
+                batch_matmul_gf32_1src(*dec->kt, det_ptrs, det_cnt, in_rhs, det_facs, S, /*accumulate=*/true);
+                for (uint32_t di = 0u; di < det_cnt; ++di) {
+                    if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, det_ptrs[di]))) {
+                        batch_matmul_gf32_1src(*dec->kt, det_ptrs, det_cnt, in_rhs, det_facs, S, /*accumulate=*/true);
+                        if (chunks_applied > 0u) {
+                            undo_preapplied_det_pivots(dec, vcm_chk, u_words, v_new, in_rhs, cur_chunk_first_p);
+                        }
+                        return false;
+                    }
                 }
-                const uint32_t* const prow = rref_row_ptr(dec, p);
-                const uint32_t fac = prow[v_new];
-                if (nnz_free > 1u) {
+                ++chunks_applied;
+                det_cnt = 0u;
+                return true;
+            };
+            for (uint32_t ui = 0u; ui < u_words; ++ui) {
+                uint64_t pm = vcm_chk[ui];
+                const uint32_t p_base = ui << 6u;
+                while (pm != 0u) {
+                    const uint32_t p = p_base + ctz64_baseline(pm);
+                    pm &= (pm - 1ULL);
+                    if (dec->piv_meta[p].free_nnz != 1u) {
+                        continue;
+                    }
+                    if (det_cnt == 0u) {
+                        cur_chunk_first_p = p;
+                    }
+                    det_ptrs[det_cnt] = rhs_slot_ptr(dec, p);
+                    det_facs[det_cnt] = rref_row_ptr(dec, p)[v_new];
+                    if (++det_cnt == 64u) {
+                        if (SERVAL_UNLIKELY(!apply_and_check_chunk())) {
+                            ++dec->stats.inconsistent_rejected;
+                            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                        }
+                    }
+                }
+            }
+            if (det_cnt > 0u) {
+                if (SERVAL_UNLIKELY(!apply_and_check_chunk())) {
+                    ++dec->stats.inconsistent_rejected;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+            }
+            pre_applied_det_rhs = (chunks_applied > 0u);
+        } else {
+            bool flushed_for_chk = false;
+            uint8_t* const cand_rhs = scratch_slot_ptr(dec, 4u);
+            for (uint32_t ui = 0u; ui < u_words; ++ui) {
+                uint64_t pm = vcm_chk[ui];
+                const uint32_t p_base = ui << 6u;
+                while (pm != 0u) {
+                    const uint32_t p = p_base + ctz64_baseline(pm);
+                    pm &= (pm - 1ULL);
+                    if (dec->piv_meta[p].free_nnz != nnz_free) {
+                        continue;
+                    }
+                    const uint32_t* const prow = rref_row_ptr(dec, p);
+                    const uint32_t fac = prow[v_new];
                     const uint64_t* const prmask = row_mask_ptr(dec, p);
                     bool same_mask = true;
                     for (uint32_t wi = 0u; wi < v_words; ++wi) {
@@ -2894,28 +3039,28 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                     if (!prop) {
                         continue;
                     }
-                }
-                if (!rhs_already_scaled) {
-                    const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
-                    uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
-                    fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
-                    in_rhs = norm_rhs;
-                    transient_slot_idx = dst_idx;
-                    rhs_already_scaled = true;
-                }
-                if (!flushed_for_chk) {
-                    if (dec->panel_count > 0u) {
-                        flush_m2_panel(dec);
+                    if (!rhs_already_scaled) {
+                        const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
+                        uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
+                        fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+                        in_rhs = norm_rhs;
+                        transient_slot_idx = dst_idx;
+                        rhs_already_scaled = true;
                     }
-                    flushed_for_chk = true;
-                }
-                std::memcpy(cand_rhs, rhs_slot_ptr(dec, p), S);
-                const uint8_t* norm_src = in_rhs;
-                batch_matmul_gf32_1dst(*dec->kt, cand_rhs, &norm_src, 1u, &fac, S,
-                                       /*accumulate=*/true);
-                if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, cand_rhs))) {
-                    ++dec->stats.inconsistent_rejected;
-                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                    if (!flushed_for_chk) {
+                        if (dec->panel_count > 0u) {
+                            flush_m2_panel(dec);
+                        }
+                        flushed_for_chk = true;
+                    }
+                    std::memcpy(cand_rhs, rhs_slot_ptr(dec, p), S);
+                    const uint8_t* norm_src = in_rhs;
+                    batch_matmul_gf32_1dst(*dec->kt, cand_rhs, &norm_src, 1u, &fac, S,
+                                           /*accumulate=*/true);
+                    if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, cand_rhs))) {
+                        ++dec->stats.inconsistent_rejected;
+                        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                    }
                 }
             }
         }
@@ -3054,14 +3199,22 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     uint64_t* maybe_gc_mask = acquire_v_scratch(dec, 3u, maybe_gc_mask_stk, v_words);
     bool any_maybe_gc = false;
 
-    if (any_elim && dec->panel_count >= 8u) {
+    // Gate panel deferral to large active pivot counts (>= 32): for small/medium loss bursts
+    // (W=128..1024, L=5%..25%, V2_STREAM_R4), immediate batched 1src elimination keeps in_rhs hot
+    // in L1D and avoids panel flush overhead on downward reduction & handle_late_source_var!
+    const bool use_panel_defer = (dec->panel_count > 0u) || (dec->active_pivots >= 32u && nnz_free > 1u);
+    if (SERVAL_UNLIKELY(use_panel_defer && any_elim && dec->panel_count >= 8u)) {
         flush_m2_panel(dec, nullptr);
     }
     const uint32_t col_b = dec->panel_count;
     uint64_t* const pdirty = panel_dirty_mask_ptr(dec);
     uint32_t* const pfacs = panel_facs_ptr(dec);
+    bool any_panel_rhs = false;
 
     if (any_elim) {
+        uint8_t** const up_ptrs = down_stg.dsts;
+        uint32_t* const up_c32 = down_stg.c32;
+        uint32_t up_cnt = 0u;
         for (uint32_t ui = 0u; ui < u_words; ++ui) {
             uint64_t pm = col_copy[ui];
             const uint32_t p_base = ui << 6u;
@@ -3076,8 +3229,21 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 bit_clear(prmask, v_new);
                 --dec->piv_meta[p].free_nnz;
 
-                pfacs[static_cast<size_t>(p) * 8u + col_b] = fac;
-                bit_set(pdirty, p);
+                const bool skip_rhs = pre_applied_det_rhs && (dec->piv_meta[p].free_nnz == 0u);
+                if (!skip_rhs) {
+                    if (SERVAL_UNLIKELY(use_panel_defer)) {
+                        pfacs[static_cast<size_t>(p) * 8u + col_b] = fac;
+                        bit_set(pdirty, p);
+                        any_panel_rhs = true;
+                    } else {
+                        up_ptrs[up_cnt] = rhs_slot_ptr(dec, p);
+                        up_c32[up_cnt] = fac;
+                        if (++up_cnt == 64u) {
+                            batch_matmul_gf32_1src(*dec->kt, up_ptrs, up_cnt, in_rhs, up_c32, S, /*accumulate=*/true);
+                            up_cnt = 0u;
+                        }
+                    }
+                }
 
                 if (nnz_free > 1u) {
                     const Gf32MulPrecomp mul_fac(fac, tbl);
@@ -3115,11 +3281,14 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                 }
             }
         }
+        if (up_cnt > 0u) {
+            batch_matmul_gf32_1src(*dec->kt, up_ptrs, up_cnt, in_rhs, up_c32, S, /*accumulate=*/true);
+        }
     }
 
     if (nnz_free == 1u) {
-        if (any_elim || dec->panel_count > 0u) {
-            flush_m2_panel(dec, any_elim ? in_rhs : nullptr);
+        if (SERVAL_UNLIKELY(any_panel_rhs || dec->panel_count > 0u)) {
+            flush_m2_panel(dec, any_panel_rhs ? in_rhs : nullptr);
         }
         if (any_det) {
             harvest_determined_mask(dec, det_mask, u_words);
@@ -3161,9 +3330,11 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
         ++dec->active_pivots;
 
         if (any_det) {
-            flush_m2_panel(dec, any_elim ? in_rhs : nullptr);
+            if (SERVAL_UNLIKELY(any_panel_rhs || dec->panel_count > 0u)) {
+                flush_m2_panel(dec, any_panel_rhs ? in_rhs : nullptr);
+            }
             harvest_determined_mask(dec, det_mask, u_words);
-        } else if (any_elim) {
+        } else if (SERVAL_UNLIKELY(any_panel_rhs)) {
             panel_pivs_ptr(dec)[dec->panel_count++] = p_slot;
             if (dec->panel_count == 8u) {
                 flush_m2_panel(dec);
@@ -3661,7 +3832,7 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
     const bool is_cauchy = (repair_ord >> 63u) != 0u;
     const uint32_t cauchy_k = static_cast<uint32_t>(repair_ord & 0x7FFFFFFFu);
     const uint64_t q_r = (!is_cauchy && dec->has_r4_profile)
-                             ? (repair_ord / static_cast<uint64_t>(dec->r4.L))
+                             ? (div_r4_L(repair_ord, dec->r4.L))
                              : 0u;
     const bool can_diff = (!is_cauchy && dec->has_r4_profile) && dec->cache_valid && (dec->cache_q == q_r);
     const uint32_t ring_cap = dec->ring_cap;
@@ -3811,7 +3982,7 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
             }
         }
     } else {
-        uint32_t rslot = static_cast<uint32_t>(win_start % static_cast<uint64_t>(ring_cap));
+        uint32_t rslot = ring_slot_fast(dec, win_start);
         for (uint64_t s = win_start; s < win_end; ++s) {
             const RingTag& tag = dec->ring_tags[rslot];
             if (tag.valid != 0u && tag.seq == s) {
@@ -4927,8 +5098,28 @@ namespace {
     if (st_v == VarState::Free) {
         const uint32_t uw_late = dec->u_hi_words;
         uint64_t* cm = col_mask_ptr(dec, v);
+        uint8_t* dst_ptrs[64];
+        uint32_t coeffs[64];
+        bool late_pre_applied_det = false;
         if (SERVAL_UNLIKELY(!dec->exact_fixed_framing)) {
-            uint8_t* const cand_rhs = scratch_slot_ptr(dec, 4u);
+            uint32_t det_cnt = 0u;
+            uint32_t chunks_applied = 0u;
+            uint32_t cur_chunk_first_p = 0u;
+            auto apply_and_check = [&]() noexcept -> bool {
+                batch_matmul_gf32_1src(*dec->kt, dst_ptrs, det_cnt, data, coeffs, dec->coded_bytes, true);
+                for (uint32_t di = 0u; di < det_cnt; ++di) {
+                    if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, dst_ptrs[di]))) {
+                        batch_matmul_gf32_1src(*dec->kt, dst_ptrs, det_cnt, data, coeffs, dec->coded_bytes, true);
+                        if (chunks_applied > 0u) {
+                            undo_preapplied_det_pivots(dec, cm, uw_late, v, data, cur_chunk_first_p);
+                        }
+                        return false;
+                    }
+                }
+                ++chunks_applied;
+                det_cnt = 0u;
+                return true;
+            };
             for (uint32_t ui = 0u; ui < uw_late; ++ui) {
                 uint64_t pm = cm[ui];
                 const uint32_t p_base = ui << 6u;
@@ -4938,22 +5129,30 @@ namespace {
                     if (dec->piv_meta[p].free_nnz != 1u) {
                         continue;
                     }
-                    const uint32_t c = rref_row_ptr(dec, p)[v];
-                    std::memcpy(cand_rhs, rhs_slot_ptr(dec, p), dec->coded_bytes);
-                    batch_matmul_gf32_1dst(*dec->kt, cand_rhs, &data, 1u, &c, dec->coded_bytes,
-                                           /*accumulate=*/true);
-                    if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, cand_rhs))) {
-                        ++dec->stats.inconsistent_rejected;
-                        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                    if (det_cnt == 0u) {
+                        cur_chunk_first_p = p;
+                    }
+                    dst_ptrs[det_cnt] = rhs_slot_ptr(dec, p);
+                    coeffs[det_cnt] = rref_row_ptr(dec, p)[v];
+                    if (++det_cnt == 64u) {
+                        if (SERVAL_UNLIKELY(!apply_and_check())) {
+                            ++dec->stats.inconsistent_rejected;
+                            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                        }
                     }
                 }
             }
+            if (det_cnt > 0u) {
+                if (SERVAL_UNLIKELY(!apply_and_check())) {
+                    ++dec->stats.inconsistent_rejected;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+            }
+            late_pre_applied_det = (chunks_applied > 0u);
         }
 
         observe_source_reorder_lag(dec, seq);
         inc_sat_u32(dec->stats.late_free_sources);
-        uint8_t* dst_ptrs[64];
-        uint32_t coeffs[64];
         uint32_t cnt = 0u;
         uint64_t det_mask_stk[kMaxUWords];
         uint64_t* det_mask = acquire_u_scratch(dec, 1u, det_mask_stk, uw_late);
@@ -4970,13 +5169,15 @@ namespace {
                 prow[v] = 0u;
                 bit_clear(row_mask_ptr(dec, p), v);
                 --dec->piv_meta[p].free_nnz;
-                dst_ptrs[cnt] = rhs_slot_ptr(dec, p);
-                coeffs[cnt] = c;
-                ++cnt;
-                if (cnt == 64u) {
-                    batch_matmul_gf32_1src(*dec->kt, dst_ptrs, cnt, data, coeffs, dec->coded_bytes,
-                                           /*accumulate=*/true);
-                    cnt = 0u;
+                if (!(late_pre_applied_det && dec->piv_meta[p].free_nnz == 0u)) {
+                    dst_ptrs[cnt] = rhs_slot_ptr(dec, p);
+                    coeffs[cnt] = c;
+                    ++cnt;
+                    if (cnt == 64u) {
+                        batch_matmul_gf32_1src(*dec->kt, dst_ptrs, cnt, data, coeffs, dec->coded_bytes,
+                                               /*accumulate=*/true);
+                        cnt = 0u;
+                    }
                 }
                 if (dec->piv_meta[p].free_nnz == 0u) {
                     bit_set(det_mask, p);

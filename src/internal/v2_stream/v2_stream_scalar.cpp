@@ -321,7 +321,13 @@ static SERVAL_FORCE_INLINE uint16_t gf16_mul_exp_nz(uint16_t a,
     return exp_b[log_tbl[a]];
 }
 
-static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
+#if defined(__GNUC__) && !defined(__clang__)
+#define SERVAL_SCALAR_NO_VEC __attribute__((optimize("no-tree-vectorize")))
+#else
+#define SERVAL_SCALAR_NO_VEC
+#endif
+
+static SERVAL_FORCE_INLINE SERVAL_SCALAR_NO_VEC void gf32_mac_16sym_gf16(
     uint16_t acc0[16], uint16_t acc1[16],
     const uint8_t* p, const Tw32Gf16& tw,
     const uint16_t* log_tbl, const uint16_t* exp_tbl) noexcept {
@@ -329,11 +335,11 @@ static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
     const uint16_t* const e1 = exp_tbl + log_tbl[tw.bc1];
     const uint16_t* const es = exp_tbl + log_tbl[tw.cs];
     if (tw.c0 != 0u && tw.bc1 != 0u && tw.cs != 0u) [[likely]] {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
         for (uint32_t k = 0u; k < 16u; k += 4u) {
             auto step = [&](uint32_t j) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-                asm volatile("" : "+r"(j));
-#endif
                 const uint16_t a0 = static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
                                                           static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) << 8u));
                 const uint16_t a1 = static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) |
@@ -352,10 +358,10 @@ static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
         return;
     }
     const bool z0 = (tw.c0 != 0u), z1 = (tw.bc1 != 0u), zs = (tw.cs != 0u);
-    for (uint32_t j = 0u; j < 16u; ++j) {
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(j));
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
 #endif
+    for (uint32_t j = 0u; j < 16u; ++j) {
         const uint16_t a0 = static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
                                                   static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) << 8u));
         const uint16_t a1 = static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) |
@@ -370,23 +376,23 @@ static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
 }
 
 
-static inline void finish_gf32_16sym(uint8_t* dst, const uint16_t acc0[16], const uint16_t acc1[16],
+static inline SERVAL_SCALAR_NO_VEC void finish_gf32_16sym(uint8_t* dst, const uint16_t acc0[16], const uint16_t acc1[16],
                                      bool accumulate) noexcept {
     if (accumulate) {
-        for (uint32_t k = 0u; k < 16u; ++k) {
-#if defined(__GNUC__) || defined(__clang__)
-            asm volatile("" : "+r"(k));
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
 #endif
+        for (uint32_t k = 0u; k < 16u; ++k) {
             dst[k] ^= static_cast<uint8_t>(acc0[k] & 0xFFu);
             dst[32u + k] ^= static_cast<uint8_t>(acc0[k] >> 8u);
             dst[16u + k] ^= static_cast<uint8_t>(acc1[k] & 0xFFu);
             dst[48u + k] ^= static_cast<uint8_t>(acc1[k] >> 8u);
         }
     } else {
-        for (uint32_t k = 0u; k < 16u; ++k) {
-#if defined(__GNUC__) || defined(__clang__)
-            asm volatile("" : "+r"(k));
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
 #endif
+        for (uint32_t k = 0u; k < 16u; ++k) {
             dst[k] = static_cast<uint8_t>(acc0[k] & 0xFFu);
             dst[32u + k] = static_cast<uint8_t>(acc0[k] >> 8u);
             dst[16u + k] = static_cast<uint8_t>(acc1[k] & 0xFFu);
@@ -451,7 +457,7 @@ static inline void add_folded5_scaled_scalar(uint8_t* cb, const uint8_t* src, ui
 
 namespace serval::v2::stream {
 
-void tiny_scale_gf32_64b_scalar(uint8_t* dst, const uint8_t* src, uint32_t c32, bool accumulate) noexcept {
+SERVAL_SCALAR_NO_VEC void tiny_scale_gf32_64b_scalar(uint8_t* dst, const uint8_t* src, uint32_t c32, bool accumulate) noexcept {
     if (c32 == 0u) {
         if (!accumulate) std::memset(dst, 0, 64u);
         return;
@@ -471,7 +477,7 @@ void tiny_scale_gf32_64b_scalar(uint8_t* dst, const uint8_t* src, uint32_t c32, 
     finish_gf32_16sym(dst, acc0, acc1, accumulate);
 }
 
-void tiny_dot_gf32_64b_scalar(uint8_t* dst, const uint8_t* const* srcs,
+SERVAL_SCALAR_NO_VEC void tiny_dot_gf32_64b_scalar(uint8_t* dst, const uint8_t* const* srcs,
                               const uint32_t* coeffs, uint32_t cnt, bool accumulate) noexcept {
     if (cnt == 0u) {
         if (!accumulate) std::memset(dst, 0, 64u);
@@ -489,10 +495,10 @@ void tiny_dot_gf32_64b_scalar(uint8_t* dst, const uint8_t* const* srcs,
         if (c == 0u) continue;
         const uint8_t* const p = srcs[i];
         if (c == 1u) {
-            for (uint32_t k = 0u; k < 16u; ++k) {
-#if defined(__GNUC__) || defined(__clang__)
-                asm volatile("" : "+r"(k));
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
+            for (uint32_t k = 0u; k < 16u; ++k) {
                 acc0[k] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[k]) |
                                                  static_cast<uint16_t>(static_cast<uint16_t>(p[32u + k]) << 8u));
                 acc1[k] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[16u + k]) |
@@ -505,7 +511,7 @@ void tiny_dot_gf32_64b_scalar(uint8_t* dst, const uint8_t* const* srcs,
     finish_gf32_16sym(dst, acc0, acc1, accumulate);
 }
 
-void tiny_dot_gf32_64b_indexed_scalar(uint8_t* dst, const uint8_t* const* srcs,
+SERVAL_SCALAR_NO_VEC void tiny_dot_gf32_64b_indexed_scalar(uint8_t* dst, const uint8_t* const* srcs,
                                       const uint8_t* z_idx, uint32_t cnt, bool accumulate) noexcept {
     if (cnt == 0u) {
         if (!accumulate) std::memset(dst, 0, 64u);

@@ -576,74 +576,110 @@ static inline void impl_tiny_scale_gf32_64b(uint8_t* dst, const uint8_t* src,
     finish_gf32_64b_lanes<Ops>(dst, y0, y1, y2, y3, accumulate);
 }
 
-template <typename Ops>
+template <typename Ops, bool FullLanes = false>
 static SERVAL_FORCE_INLINE void gf32_mac_acc4_lanes16_narrow(
     typename Ops::Vec& y0, typename Ops::Vec& y1,
     typename Ops::Vec& y2, typename Ops::Vec& y3,
     const uint8_t* const* srcs, uint32_t rem,
     const Tw32Entry tws[Ops::kLanes16]) noexcept {
     using V = typename Ops::Vec;
-    uint8_t cs[Ops::kLanes16];
-    const Tw32Entry* twp = tws;
+    if constexpr (Ops::kLanes16 == 1u) {
+        const uint8_t* p = srcs[0];
+        const Tw32Entry* twp = &tws[0];
+#if defined(__clang__)
+        asm volatile("" : "+r"(p), "+r"(twp));
+#endif
+        {
+            const V v0 = Ops::loadu(p + 0u);
+            const V v1 = Ops::loadu(p + 32u);
+            const V m = Ops::mul_split(Ops::split(v0), lut_of<Ops>(twp->k[0]));
+            const V p0 = Ops::madd_split(m, Ops::split(v1), lut_of<Ops>(twp->k[1]));
+            y0 = Ops::vxor(y0, p0);
+            y2 = Ops::vxor(y2, p0);
+            const V p1 = Ops::madd_split(m, Ops::split(Ops::vxor(v0, v1)), lut_of<Ops>(twp->k[2]));
+            y1 = Ops::vxor(y1, p1);
+            y3 = Ops::vxor(y3, p1);
+        }
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+        asm volatile("" : "+x"(y0), "+x"(y1), "+x"(y2), "+x"(y3), "+r"(p), "+r"(twp));
+#endif
+        V v2 = Ops::loadu(p + 16u);
+        V v3 = Ops::loadu(p + 48u);
+        {
+            const V m = Ops::mul_split(Ops::split(v2), lut_of<Ops>(twp->k[3]));
+            y0 = Ops::vxor(y0, m);
+            y1 = Ops::vxor(y1, m);
+            y0 = Ops::madd_split(y0, Ops::split(v3), lut_of<Ops>(twp->k[4]));
+            y1 = Ops::madd_split(y1, Ops::split(Ops::vxor(v2, v3)), lut_of<Ops>(twp->k[5]));
+        }
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+        asm volatile("" : "+x"(y0), "+x"(y1), "+x"(v2), "+x"(v3), "+r"(p), "+r"(twp));
+#elif defined(__GNUC__)
+        asm volatile("" : "+r"(p));
+#endif
+        {
+            const V u0 = Ops::vxor(Ops::loadu(p + 0u), v2);
+            const V u1 = Ops::vxor(Ops::loadu(p + 32u), v3);
+            const V m = Ops::mul_split(Ops::split(u0), lut_of<Ops>(twp->k[6]));
+            y2 = Ops::vxor(y2, m);
+            y3 = Ops::vxor(y3, m);
+            y2 = Ops::madd_split(y2, Ops::split(u1), lut_of<Ops>(twp->k[7]));
+            y3 = Ops::madd_split(y3, Ops::split(Ops::vxor(u0, u1)), lut_of<Ops>(twp->k[8]));
+        }
+        return;
+    }
     const uint8_t* const* sp = srcs;
-    auto fence_step = [&]() noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(twp), "+r"(sp));
+    const Tw32Entry* twp = tws;
+#if defined(__clang__)
+    asm volatile("" : "+r"(sp), "+r"(twp));
 #endif
-    };
-    auto fence_vec = [&](V& v) noexcept {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-        asm volatile("" : "+x"(v));
-#else
-        (void)v;
-#endif
-    };
+    const uint32_t eff_rem = FullLanes ? Ops::kLanes16 : rem;
     auto load_plane = [&](size_t rel_off) noexcept -> V {
-        fence_step();
-        return Ops::load_pkt_lanes16(sp, rem, rel_off);
+        return Ops::load_pkt_lanes16(sp, eff_rem, rel_off);
     };
     auto lut_k = [&](uint32_t ki) noexcept {
+        uint8_t cs[Ops::kLanes16];
         for (uint32_t l = 0u; l < Ops::kLanes16; ++l) cs[l] = twp[l].k[ki];
-        fence_step();
         return lut_lanes_of<Ops>(cs);
     };
-    // 64B planar layout [p0 (0) | p2 (16) | p1 (32) | p3 (48)], <= 11/16 live XMM/YMM regs:
+    // 3-phase register-tight schedule for 16-reg x86 (<= 13/16 live XMM/YMM regs, only 6 loads!):
+    // Phase 1 holds (v0, v1) -> frees both before Phase 2; Phase 2 holds (v2, v3) into Phase 3.
     {
-        V m = Ops::mul_split(Ops::split(load_plane(0u)), lut_k(0u));
-        fence_vec(m);
-        V p0 = Ops::madd_split(m, Ops::split(load_plane(32u)), lut_k(1u));
+        const V v0 = load_plane(0u);
+        const V v1 = load_plane(32u);
+        const V m = Ops::mul_split(Ops::split(v0), lut_k(0u));
+        const V p0 = Ops::madd_split(m, Ops::split(v1), lut_k(1u));
         y0 = Ops::vxor(y0, p0);
         y2 = Ops::vxor(y2, p0);
-        fence_vec(y0); fence_vec(y2); fence_vec(m);
-        const V v01 = Ops::vxor(load_plane(0u), load_plane(32u));
-        V p1 = Ops::madd_split(m, Ops::split(v01), lut_k(2u));
+        const V p1 = Ops::madd_split(m, Ops::split(Ops::vxor(v0, v1)), lut_k(2u));
         y1 = Ops::vxor(y1, p1);
         y3 = Ops::vxor(y3, p1);
-        fence_vec(y1); fence_vec(y3);
     }
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(y2), "+x"(y3), "+r"(sp), "+r"(twp));
+#endif
+    V v2 = load_plane(16u);
+    V v3 = load_plane(48u);
     {
-        V m = Ops::mul_split(Ops::split(load_plane(16u)), lut_k(3u));
+        const V m = Ops::mul_split(Ops::split(v2), lut_k(3u));
         y0 = Ops::vxor(y0, m);
         y1 = Ops::vxor(y1, m);
-        fence_vec(y0); fence_vec(y1);
-        y0 = Ops::madd_split(y0, Ops::split(load_plane(48u)), lut_k(4u));
-        fence_vec(y0);
-        const V v23 = Ops::vxor(load_plane(16u), load_plane(48u));
-        y1 = Ops::madd_split(y1, Ops::split(v23), lut_k(5u));
-        fence_vec(y1);
+        y0 = Ops::madd_split(y0, Ops::split(v3), lut_k(4u));
+        y1 = Ops::madd_split(y1, Ops::split(Ops::vxor(v2, v3)), lut_k(5u));
     }
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(v2), "+x"(v3), "+r"(sp), "+r"(twp));
+#elif defined(__GNUC__)
+    asm volatile("" : "+r"(sp));
+#endif
     {
-        const V u0 = Ops::vxor(load_plane(0u), load_plane(16u));
-        V m = Ops::mul_split(Ops::split(u0), lut_k(6u));
+        const V u0 = Ops::vxor(load_plane(0u), v2);
+        const V u1 = Ops::vxor(load_plane(32u), v3);
+        const V m = Ops::mul_split(Ops::split(u0), lut_k(6u));
         y2 = Ops::vxor(y2, m);
         y3 = Ops::vxor(y3, m);
-        fence_vec(y2); fence_vec(y3);
-        const V u1 = Ops::vxor(load_plane(32u), load_plane(48u));
         y2 = Ops::madd_split(y2, Ops::split(u1), lut_k(7u));
-        fence_vec(y2);
-        const V u01 = Ops::vxor(load_plane(0u), Ops::vxor(load_plane(16u), Ops::vxor(load_plane(32u), load_plane(48u))));
-        y3 = Ops::madd_split(y3, Ops::split(u01), lut_k(8u));
-        fence_vec(y3);
+        y3 = Ops::madd_split(y3, Ops::split(Ops::vxor(u0, u1)), lut_k(8u));
     }
 }
 
@@ -655,65 +691,44 @@ static SERVAL_FORCE_INLINE void gf32_mac_acc4_strided_narrow(
     const Tw32Entry& tw) noexcept {
     using V = typename Ops::Vec;
     const Tw32Entry* twp = &tw;
-    auto fence_step = [&]() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(twp), "+r"(sp));
+    asm volatile("" : "+r"(sp), "+r"(twp));
 #endif
-    };
-    auto fence_vec = [&](V& v) noexcept {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-        asm volatile("" : "+x"(v));
-#else
-        (void)v;
-#endif
-    };
-    auto load_p = [&](size_t rel) noexcept -> V {
-        fence_step();
-        V v = Ops::loadu(sp + rel);
-        fence_vec(v);
-        return v;
-    };
-    auto lut_k = [&](uint32_t ki) noexcept {
-        fence_step();
-        return lut_streamed_of<Ops>(twp->k[ki]);
-    };
-    // Strided planar layout [p0 (0) | p2 (s1) | p1 (s2) | p3 (s3)], <= 11/16 live XMM/YMM regs:
+    // 3-phase register-tight schedule for 16-reg x86 (<= 13/16 live XMM/YMM regs, 6 loads, 0 spills @ -O2/-O3!):
     {
-        V m = Ops::mul_split(Ops::split(load_p(0u)), lut_k(0u));
-        fence_vec(m);
-        V p0 = Ops::madd_split(m, Ops::split(load_p(s2)), lut_k(1u));
+        const V v0 = Ops::loadu(sp);
+        const V v1 = Ops::loadu(sp + s2);
+        V m = Ops::mul_split(Ops::split(v0), lut_streamed_of<Ops>(twp->k[0]));
+        const V p0 = Ops::madd_split(m, Ops::split(v1), lut_streamed_of<Ops>(twp->k[1]));
         y0 = Ops::vxor(y0, p0);
         y2 = Ops::vxor(y2, p0);
-        fence_vec(y0); fence_vec(y2); fence_vec(m);
-        const V v01 = Ops::vxor(load_p(0u), load_p(s2));
-        V p1 = Ops::madd_split(m, Ops::split(v01), lut_k(2u));
+        const V p1 = Ops::madd_split(m, Ops::split(Ops::vxor(v0, v1)), lut_streamed_of<Ops>(twp->k[2]));
         y1 = Ops::vxor(y1, p1);
         y3 = Ops::vxor(y3, p1);
-        fence_vec(y1); fence_vec(y3);
     }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(y2), "+x"(y3), "+r"(sp), "+r"(twp));
+#endif
+    V v2 = Ops::loadu(sp + s1);
+    V v3 = Ops::loadu(sp + s3);
     {
-        V m = Ops::mul_split(Ops::split(load_p(s1)), lut_k(3u));
+        const V m = Ops::mul_split(Ops::split(v2), lut_streamed_of<Ops>(twp->k[3]));
         y0 = Ops::vxor(y0, m);
         y1 = Ops::vxor(y1, m);
-        fence_vec(y0); fence_vec(y1);
-        y0 = Ops::madd_split(y0, Ops::split(load_p(s3)), lut_k(4u));
-        fence_vec(y0);
-        const V v23 = Ops::vxor(load_p(s1), load_p(s3));
-        y1 = Ops::madd_split(y1, Ops::split(v23), lut_k(5u));
-        fence_vec(y1);
+        y0 = Ops::madd_split(y0, Ops::split(v3), lut_streamed_of<Ops>(twp->k[4]));
+        y1 = Ops::madd_split(y1, Ops::split(Ops::vxor(v2, v3)), lut_streamed_of<Ops>(twp->k[5]));
     }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    asm volatile("" : "+x"(y0), "+x"(y1), "+x"(v2), "+x"(v3), "+r"(sp), "+r"(twp));
+#endif
     {
-        const V u0 = Ops::vxor(load_p(0u), load_p(s1));
-        V m = Ops::mul_split(Ops::split(u0), lut_k(6u));
+        const V u0 = Ops::vxor(Ops::loadu(sp), v2);
+        const V u1 = Ops::vxor(Ops::loadu(sp + s2), v3);
+        const V m = Ops::mul_split(Ops::split(u0), lut_streamed_of<Ops>(twp->k[6]));
         y2 = Ops::vxor(y2, m);
         y3 = Ops::vxor(y3, m);
-        fence_vec(y2); fence_vec(y3);
-        const V u1 = Ops::vxor(load_p(s2), load_p(s3));
-        y2 = Ops::madd_split(y2, Ops::split(u1), lut_k(7u));
-        fence_vec(y2);
-        const V u01 = Ops::vxor(load_p(0u), Ops::vxor(load_p(s1), Ops::vxor(load_p(s2), load_p(s3))));
-        y3 = Ops::madd_split(y3, Ops::split(u01), lut_k(8u));
-        fence_vec(y3);
+        y2 = Ops::madd_split(y2, Ops::split(u1), lut_streamed_of<Ops>(twp->k[7]));
+        y3 = Ops::madd_split(y3, Ops::split(Ops::vxor(u0, u1)), lut_streamed_of<Ops>(twp->k[8]));
     }
 }
 
@@ -731,23 +746,41 @@ static inline void impl_tiny_dot_gf32_64b(uint8_t* dst, const uint8_t* const* sr
     }
     using V = typename Ops::Vec;
     V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-        Tw32Entry tws[Ops::kLanes16];
-        for (uint32_t l = 0u; l < rem; ++l) {
-            tws[l] = make_tw32_rt(coeffs[i + l]);
-        }
-        for (uint32_t l = rem; l < Ops::kLanes16; ++l) {
-            tws[l] = tws[0];
-        }
-        if constexpr (!Ops::kLargeRegFile) {
-            gf32_mac_acc4_lanes16_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, tws);
-        } else {
+    if constexpr (Ops::kLargeRegFile) {
+        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
+            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
+            Tw32Entry tws[Ops::kLanes16];
+            for (uint32_t l = 0u; l < rem; ++l) {
+                tws[l] = make_tw32_rt(coeffs[i + l]);
+            }
+            for (uint32_t l = rem; l < Ops::kLanes16; ++l) {
+                tws[l] = tws[0];
+            }
             gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3,
                                     Ops::load_pkt_lanes16(srcs + i, rem, 0u),
                                     Ops::load_pkt_lanes16(srcs + i, rem, 32u),
                                     Ops::load_pkt_lanes16(srcs + i, rem, 16u),
                                     Ops::load_pkt_lanes16(srcs + i, rem, 48u), tws);
+        }
+    } else {
+        uint32_t i = 0u;
+        for (; i + Ops::kLanes16 <= cnt; i += Ops::kLanes16) {
+            Tw32Entry tws[Ops::kLanes16];
+            for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
+                tws[l] = make_tw32_rt(coeffs[i + l]);
+            }
+            gf32_mac_acc4_lanes16_narrow<Ops, true>(y0, y1, y2, y3, srcs + i, Ops::kLanes16, tws);
+        }
+        if constexpr (Ops::kLanes16 > 1u) {
+            if (i < cnt) {
+                const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
+                Tw32Entry tws[Ops::kLanes16];
+                tws[0] = make_tw32_rt(coeffs[i]);
+                for (uint32_t l = 1u; l < Ops::kLanes16; ++l) {
+                    tws[l] = (l < rem) ? make_tw32_rt(coeffs[i + l]) : tws[0];
+                }
+                gf32_mac_acc4_lanes16_narrow<Ops, false>(y0, y1, y2, y3, srcs + i, rem, tws);
+            }
         }
     }
     finish_gf32_64b_lanes<Ops>(dst, y0, y1, y2, y3, accumulate);
@@ -763,23 +796,46 @@ static inline void impl_tiny_dot_gf32_64b_indexed(uint8_t* dst, const uint8_t* c
     }
     using V = typename Ops::Vec;
     V y0 = Ops::zero(), y1 = Ops::zero(), y2 = Ops::zero(), y3 = Ops::zero();
-    for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
-        const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
-        Tw32Entry tws[Ops::kLanes16];
-        for (uint32_t l = 0u; l < rem; ++l) {
-            tws[l] = kTinyTw.tw32[z_idx[i + l] & 127u];
-        }
-        for (uint32_t l = rem; l < Ops::kLanes16; ++l) {
-            tws[l] = tws[0];
-        }
-        if constexpr (!Ops::kLargeRegFile) {
-            gf32_mac_acc4_lanes16_narrow<Ops>(y0, y1, y2, y3, srcs + i, rem, tws);
-        } else {
+    if constexpr (Ops::kLargeRegFile) {
+        for (uint32_t i = 0u; i < cnt; i += Ops::kLanes16) {
+            const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
+            Tw32Entry tws[Ops::kLanes16];
+            for (uint32_t l = 0u; l < rem; ++l) {
+                tws[l] = kTinyTw.tw32[z_idx[i + l] & 127u];
+            }
+            for (uint32_t l = rem; l < Ops::kLanes16; ++l) {
+                tws[l] = tws[0];
+            }
             gf32_mac_acc4_luts<Ops>(y0, y1, y2, y3,
                                     Ops::load_pkt_lanes16(srcs + i, rem, 0u),
                                     Ops::load_pkt_lanes16(srcs + i, rem, 32u),
                                     Ops::load_pkt_lanes16(srcs + i, rem, 16u),
                                     Ops::load_pkt_lanes16(srcs + i, rem, 48u), tws);
+        }
+    } else {
+        uint32_t i = 0u;
+        for (; i + Ops::kLanes16 <= cnt; i += Ops::kLanes16) {
+            if constexpr (Ops::kLanes16 == 1u) {
+                const Tw32Entry* twp = &kTinyTw.tw32[z_idx[i] & 127u];
+                gf32_mac_acc4_lanes16_narrow<Ops, true>(y0, y1, y2, y3, srcs + i, 1u, twp);
+            } else {
+                Tw32Entry tws[Ops::kLanes16];
+                for (uint32_t l = 0u; l < Ops::kLanes16; ++l) {
+                    tws[l] = kTinyTw.tw32[z_idx[i + l] & 127u];
+                }
+                gf32_mac_acc4_lanes16_narrow<Ops, true>(y0, y1, y2, y3, srcs + i, Ops::kLanes16, tws);
+            }
+        }
+        if constexpr (Ops::kLanes16 > 1u) {
+            if (i < cnt) {
+                const uint32_t rem = (cnt - i < Ops::kLanes16) ? (cnt - i) : Ops::kLanes16;
+                Tw32Entry tws[Ops::kLanes16];
+                tws[0] = kTinyTw.tw32[z_idx[i] & 127u];
+                for (uint32_t l = 1u; l < Ops::kLanes16; ++l) {
+                    tws[l] = (l < rem) ? kTinyTw.tw32[z_idx[i + l] & 127u] : tws[0];
+                }
+                gf32_mac_acc4_lanes16_narrow<Ops, false>(y0, y1, y2, y3, srcs + i, rem, tws);
+            }
         }
     }
     finish_gf32_64b_lanes<Ops>(dst, y0, y1, y2, y3, accumulate);
@@ -2069,27 +2125,48 @@ static inline void impl_stream_m2_eval_cache_cm_d5(uint8_t* dst, const uint8_t* 
             const uint8_t* const p0 = cache_base + static_cast<size_t>(a * 5u) * cache_stride + sl;
             const uint8_t* const p0h = p0 + half;
             {
-                const uint8_t c1 = c8_vec[1];
-                const uint8_t c2 = c8_vec[2];
+                const auto lc1 = lut_of<Ops>(c8_vec[1]);
+                const auto lc2 = lut_of<Ops>(c8_vec[2]);
                 const uint8_t c3 = c8_vec[3];
                 const uint8_t c4 = c8_vec[4];
                 size_t off = 0u;
-                for (; off + Ops::kW <= sl_len; off += Ops::kW) {
-                    V f0 = Ops::loadu(p0 + off);
-                    f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s1 + off)), lut_streamed_of<Ops>(c1));
-                    f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s2 + off)), lut_streamed_of<Ops>(c2));
-                    f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s3 + off)), lut_streamed_of<Ops>(c3));
-                    f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lut_streamed_of<Ops>(c4));
-                    Ops::storeu(fl_ptr + off, f0);
-                }
-                off = 0u;
-                for (; off + Ops::kW <= sl_len; off += Ops::kW) {
-                    V f1 = Ops::loadu(p0h + off);
-                    f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lut_streamed_of<Ops>(c1));
-                    f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s2 + off)), lut_streamed_of<Ops>(c2));
-                    f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s3 + off)), lut_streamed_of<Ops>(c3));
-                    f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s4 + off)), lut_streamed_of<Ops>(c4));
-                    Ops::storeu(fh_ptr + off, f1);
+                if constexpr (Ops::kW >= 32u) {
+                    const auto lc3 = lut_of<Ops>(c3);
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f0 = Ops::loadu(p0 + off);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s1 + off)), lc1);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s2 + off)), lc2);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s3 + off)), lc3);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lut_streamed_of<Ops>(c4));
+                        Ops::storeu(fl_ptr + off, f0);
+                    }
+                    off = 0u;
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f1 = Ops::loadu(p0h + off);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lc1);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s2 + off)), lc2);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s3 + off)), lc3);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s4 + off)), lut_streamed_of<Ops>(c4));
+                        Ops::storeu(fh_ptr + off, f1);
+                    }
+                } else {
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f0 = Ops::loadu(p0 + off);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s1 + off)), lc1);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s2 + off)), lc2);
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s3 + off)), lut_streamed_of<Ops>(c3));
+                        f0 = Ops::madd_split(f0, Ops::split(Ops::loadu(p0 + s4 + off)), lut_streamed_of<Ops>(c4));
+                        Ops::storeu(fl_ptr + off, f0);
+                    }
+                    off = 0u;
+                    for (; off + Ops::kW <= sl_len; off += Ops::kW) {
+                        V f1 = Ops::loadu(p0h + off);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s1 + off)), lc1);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s2 + off)), lc2);
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s3 + off)), lut_streamed_of<Ops>(c3));
+                        f1 = Ops::madd_split(f1, Ops::split(Ops::loadu(p0h + s4 + off)), lut_streamed_of<Ops>(c4));
+                        Ops::storeu(fh_ptr + off, f1);
+                    }
                 }
                 for (; off < sl_len; ++off) {
                     uint8_t f0 = p0[off], f1 = p0h[off];
@@ -3508,7 +3585,7 @@ static SERVAL_NOINLINE void vec_mul_gf32_hoisted_range(
 }
 
 template <typename Ops>
-static inline void vec_mul_gf32_c32_slab(uint8_t* dp, const uint8_t* sp,
+static SERVAL_NOINLINE void vec_mul_gf32_c32_slab(uint8_t* dp, const uint8_t* sp,
                                          size_t q, size_t n, uint32_t c,
                                          bool accumulate) noexcept {
     if (c == 0u) {

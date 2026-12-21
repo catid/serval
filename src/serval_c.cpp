@@ -1442,8 +1442,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
             return SERVAL_SIZE;
         }
         const serval_status_t st = m2_decoder_add_source_fast(dec->m2, seq, data, dec->m2_fast_empty);
-        if (st >= 0 && seq != std::numeric_limits<uint64_t>::max()) {
-            if (!dec->has_any_seen || seq + 1u > dec->high_end_seen) {
+        if (SERVAL_LIKELY(st >= 0)) {
+            if (SERVAL_LIKELY(!dec->has_any_seen || seq + 1u > dec->high_end_seen)) {
                 dec->has_any_seen = true;
                 dec->high_end_seen = seq + 1u;
             }
