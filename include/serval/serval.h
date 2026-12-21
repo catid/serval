@@ -423,7 +423,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
 
 /*
  * Ingest up to `count` self-describing repair packets from scatter-gather `repairs[0..count)`.
- * `out_statuses` is optional (may be NULL). Stops at the first negative status (< 0), storing
+ * `out_statuses` is optional (may be NULL). After successful batch-level validation, stops at
+ * the first negative status (< 0), storing
  * the exact prefix count (`0..count`) of repairs returning a nonnegative status (>= 0) in
  * `*out_consumed`. The failing item at `repairs[*out_consumed]` is excluded from `*out_consumed`
  * and remains unconsumed except for General-mode deferred-repair replay SERVAL_INCONSISTENT,

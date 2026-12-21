@@ -659,8 +659,10 @@ def _x86_mem_access_width(low_mnem: str, ops: str, is_kill: bool) -> int:
             return 1
         if low_mnem.startswith(("vpbroadcastw", "vpextrw", "pextrw", "vpinsrw", "pinsrw")):
             return 2
+        if low_mnem.startswith(("vmovddup", "movddup")):
+            return 64 if "zmm" in lo_ops else (32 if "ymm" in lo_ops else 8)
         if low_mnem.startswith((
-            "vpbroadcastq", "vbroadcastsd", "vmovddup", "movddup", "vmovq", "movq", "vmovsd", "movsd",
+            "vpbroadcastq", "vbroadcastsd", "vmovq", "movq", "vmovsd", "movsd",
             "vmovhps", "vmovlps", "vmovhpd", "vmovlpd", "vpextrq", "pextrq", "vpinsrq", "pinsrq",
         )):
             return 8
@@ -676,7 +678,13 @@ def _x86_mem_access_width(low_mnem: str, ops: str, is_kill: bool) -> int:
         if m_bcast:
             bcast_n = int(m_bcast.group(1))
             vec_bytes = 64 if "zmm" in lo_ops else (32 if "ymm" in lo_ops else 16)
-            return max(1, vec_bytes // bcast_n) if bcast_n > 0 else 8
+            by_vec = max(1, vec_bytes // bcast_n) if bcast_n > 0 else 8
+            if (
+                "gf2p8" in low_mnem
+                or re.search(r"(?:pd2|qq2|uq2|q2|64|pd$|q$)", low_mnem)
+            ):
+                return max(8, by_vec)
+            return max(4, by_vec) if not re.search(r"(?:ph2|ph$)", low_mnem) else by_vec
         if low_mnem.startswith((
             "vbroadcasti128", "vbroadcastf128", "vbroadcasti32x4", "vbroadcasti64x2",
             "vbroadcastf32x4", "vbroadcastf64x2",
@@ -1281,6 +1289,8 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             return
 
         # Pass 1b: Record non-SIMD pure stack stores (scalar kills) with exact byte intervals [disp, disp+w).
+        # Sound conservative rule: never kill indexed stack slots (k_sl[2] != "") because the index register
+        # may differ between store and read.
         fn_kills_by_slot: Dict[SlotKey, Set[int]] = {}
         fn_interval_kills_by_fam: Dict[Tuple[str, str, int], List[Tuple[int, int, int]]] = {}
         for idx, (_, mn, ops) in enumerate(fn_insns):
@@ -1288,6 +1298,8 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 k_res = _extract_x86_scalar_stack_kill(mn, ops, allow_rbp=uses_fp)
                 if k_res is not None:
                     k_sl, k_bytes = k_res
+                    if k_sl[2]:
+                        continue
                     fn_kills_by_slot.setdefault(k_sl, set()).add(idx)
                     if k_bytes > 0:
                         fam = (k_sl[0], k_sl[2], k_sl[3])
@@ -1296,6 +1308,8 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
                 k_arm = _extract_arm64_scalar_stack_kill(mn, ops, allow_fp=uses_fp)
                 if k_arm:
                     for k_sl, k_bytes in k_arm:
+                        if k_sl[2]:
+                            continue
                         fn_kills_by_slot.setdefault(k_sl, set()).add(idx)
                         if k_bytes > 0:
                             fam = (k_sl[0], k_sl[2], k_sl[3])
@@ -3129,6 +3143,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if not detect_hot_loop_simd_spills_in_asm(legacy_punpcklqdq_spill_asm, "punpck_bad.o", "x86_64"):
                     raise RuntimeError("legacy_punpcklqdq_spill_asm (2-op punpcklqdq implicit dst) failed open!")
+                # R6 micro-checks: YMM vmovddup (32B), narrowing vcvtpd2dq {1to8} -> %ymm (8B), conservative indexed no-kill
+                ymm_vmovddup_spill_asm = (
+                    "0000000000000000 <kern_ymm_vmovddup>:\n"
+                    "   0: c5 f9 7e 44 24 58     vmovd  %xmm0,0x58(%rsp)\n"
+                    "  10: c5 ff 12 4c 24 40     vmovddup 0x40(%rsp),%ymm1\n"
+                    "  16: 48 ff c8              dec    %rax\n"
+                    "  19: 75 f5                 jne    10 <kern_ymm_vmovddup+0x10>\n"
+                    "  1b: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(ymm_vmovddup_spill_asm, "ymm_ddup_bad.o", "x86_64"):
+                    raise RuntimeError("ymm_vmovddup_spill_asm (32B YMM vmovddup vs [0x58,0x5c)) failed open!")
+                narrow_bcast_pd_spill_asm = (
+                    "0000000000000000 <kern_vcvtpd2dq_bcast>:\n"
+                    "   0: c5 f9 7e 44 24 44     vmovd  %xmm0,0x44(%rsp)\n"
+                    "  10: 62 f1 ff 58 e6 4c 24 08 vcvtpd2dq 0x40(%rsp){1to8},%ymm1\n"
+                    "  18: 48 ff c8              dec    %rax\n"
+                    "  1b: 75 f3                 jne    10 <kern_vcvtpd2dq_bcast+0x10>\n"
+                    "  1d: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(narrow_bcast_pd_spill_asm, "cvtpd_bad.o", "x86_64"):
+                    raise RuntimeError("narrow_bcast_pd_spill_asm (vcvtpd2dq {1to8}=8B vs [0x44,0x48)) failed open!")
+                indexed_full_scalar_nokill_asm = (
+                    "0000000000000000 <kern_idx_nokill>:\n"
+                    "   0: c5 fd 7f 44 14 40     vmovdqa %ymm0,0x40(%rsp,%rdx,1)\n"
+                    "   6: 48 89 44 14 40        mov    %rax,0x40(%rsp,%rdx,1)\n"
+                    "  10: c4 e2 7d 59 4c 14 40  vpbroadcastq 0x40(%rsp,%rdx,1),%ymm1\n"
+                    "  17: 48 ff c8              dec    %rcx\n"
+                    "  1a: 75 f4                 jne    10 <kern_idx_nokill+0x10>\n"
+                    "  1c: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(indexed_full_scalar_nokill_asm, "idx_nokill_bad.o", "x86_64"):
+                    raise RuntimeError("indexed_full_scalar_nokill_asm (indexed scalar store must not kill SIMD slot) failed open!")
 
                 bad_hdr.write_text("\n".join(f"SERVAL_API void SERVAL_CALL {s}(void);" for s in (live_hdr[:-1] + ["serval_stream_v2_encoder_create"])))
                 _expect_rt_err("legacy_v2_export", lambda: parse_header_c_exports(bad_hdr))
