@@ -302,13 +302,22 @@ static SERVAL_FORCE_INLINE Tw32Entry avx512_gfni_make_tw32(uint32_t w) noexcept 
     return e;
 }
 
-static SERVAL_FORCE_INLINE Tw32Entry avx512_gfni_make_tw32_iso(uint32_t w) noexcept {
+static SERVAL_FORCE_INLINE __m128i avx512_gfni_make_tw32_vec128(uint32_t w) noexcept {
     const Tw32Entry raw = avx512_gfni_make_tw32(w);
-    Tw32Entry e{};
-    for (uint32_t i = 0u; i < 9u; ++i) {
-        e.k[i] = kGf8Gfni.iso[raw.k[i]];
-    }
-    return e;
+    uint64_t lo64 =
+        static_cast<uint64_t>(kGf8Gfni.iso[raw.k[0]]) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[1]]) << 8u) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[2]]) << 16u) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[3]]) << 24u) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[4]]) << 32u) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[5]]) << 40u) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[6]]) << 48u) |
+        (static_cast<uint64_t>(kGf8Gfni.iso[raw.k[7]]) << 56u);
+    uint64_t hi64 = static_cast<uint64_t>(kGf8Gfni.iso[raw.k[8]]);
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(lo64), "+r"(hi64));
+#endif
+    return _mm_set_epi64x(static_cast<long long>(hi64), static_cast<long long>(lo64));
 }
 
 
@@ -815,15 +824,16 @@ void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
         const __m512i v1 = _mm512_shuffle_i64x2(t1, t3, 0x88);
         const __m512i v3 = _mm512_shuffle_i64x2(t1, t3, 0xDD);
 
-        const Tw32Entry tw0 = avx512_gfni_make_tw32_iso(coeffs[i]);
-        const Tw32Entry tw1 = (rem > 1u) ? avx512_gfni_make_tw32_iso(coeffs[i + 1u]) : Tw32Entry{};
-        const Tw32Entry tw2 = (rem > 2u) ? avx512_gfni_make_tw32_iso(coeffs[i + 2u]) : Tw32Entry{};
-        const Tw32Entry tw3 = (rem > 3u) ? avx512_gfni_make_tw32_iso(coeffs[i + 3u]) : Tw32Entry{};
+        const __m128i z128 = _mm_setzero_si128();
+        const __m128i e0 = avx512_gfni_make_tw32_vec128(coeffs[i]);
+        const __m128i e1 = (rem > 1u) ? avx512_gfni_make_tw32_vec128(coeffs[i + 1u]) : z128;
+        const __m128i e2 = (rem > 2u) ? avx512_gfni_make_tw32_vec128(coeffs[i + 2u]) : z128;
+        const __m128i e3 = (rem > 3u) ? avx512_gfni_make_tw32_vec128(coeffs[i + 3u]) : z128;
 
-        __m512i T = _mm512_castsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tw0.k)));
-        T = _mm512_inserti32x4(T, _mm_loadu_si128(reinterpret_cast<const __m128i*>(tw1.k)), 1);
-        T = _mm512_inserti32x4(T, _mm_loadu_si128(reinterpret_cast<const __m128i*>(tw2.k)), 2);
-        T = _mm512_inserti32x4(T, _mm_loadu_si128(reinterpret_cast<const __m128i*>(tw3.k)), 3);
+        __m512i T = _mm512_castsi128_si512(e0);
+        T = _mm512_inserti32x4(T, e1, 1);
+        T = _mm512_inserti32x4(T, e2, 2);
+        T = _mm512_inserti32x4(T, e3, 3);
 
         avx512_gfni_gf32_mac_4lanes_shuf(p0, p1, q0, q1, r0, r1, v0, v1, v2, v3, T);
     }

@@ -597,6 +597,28 @@ void test_r2_c_api_reentrancy_aliasing_and_horizons() {
         CHECK(serval_decoder_add_repair_batch(nullptr, rx, 1u, statuses, &bad_cons) == SERVAL_INVALID);
         CHECK(bad_cons == 0u);
 
+        // R2-A3 P1-3: Aliased early-error (null handle + out_consumed/out_emitted aliased into descriptor) -> ZERO mutation!
+        const size_t saved_rx0_bytes = rx[0].bytes;
+        CHECK(serval_decoder_add_repair_batch(
+                  nullptr, rx, 1u, statuses, reinterpret_cast<size_t*>(&rx[0].bytes)) == SERVAL_INVALID);
+        CHECK(rx[0].bytes == saved_rx0_bytes);
+
+        const size_t saved_sp0_bytes = spans[0].bytes;
+        CHECK(serval_encoder_emit_repair_batch(
+                  nullptr, &tail_req, spans.data(), 1u, frames.data(),
+                  reinterpret_cast<size_t*>(&spans[0].bytes)) == SERVAL_INVALID);
+        CHECK(spans[0].bytes == saved_sp0_bytes);
+
+        // R2-A3 P1-4: out_frames overlapping request -> rejected with SERVAL_INVALID!
+        alignas(64) uint8_t req_fr_alias[64]{};
+        auto* req_in_alias = reinterpret_cast<serval_request_t*>(req_fr_alias);
+        *req_in_alias = serval_request_t{SERVAL_NORMAL, 0u, 0u};
+        auto* fr_in_alias = reinterpret_cast<serval_frame_t*>(req_fr_alias);
+        emitted = 77u;
+        CHECK(serval_encoder_emit_repair_batch(
+                  enc, req_in_alias, spans.data(), 2u, fr_in_alias, &emitted) == SERVAL_INVALID);
+        CHECK(emitted == 0u);
+
         // A-08: Fixed-size General rejects seq == UINT64_MAX
         CHECK(serval_decoder_add_source(dec, UINT64_MAX, src, sizeof(src), SERVAL_HIGH) == SERVAL_INVALID);
 

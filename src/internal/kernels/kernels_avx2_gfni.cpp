@@ -652,7 +652,7 @@ SERVAL_NOINLINE void gfni_mul_add_gf32(uint8_t* const d[4],
 // 3. L2-Tiled & Conflict-Free Dense / Cauchy Matrix-Matrix Multiply (ZERO YMM Spills)
 // ============================================================================
 
-// Exact bounded 1..15 byte XMM tail staging (zero OOB reads/writes, zero memcpy@PLT).
+// Fixed 128-byte-multiple YMM tile pack copy (zero OOB reads/writes, zero memcpy@PLT).
 template <size_t kBytes>
 GFNI_HOT_INLINE void matmul_pack_copy_fixed(uint8_t* SERVAL_RESTRICT dst,
                                             const uint8_t* SERVAL_RESTRICT src) noexcept {

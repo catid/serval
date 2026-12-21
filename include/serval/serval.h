@@ -68,7 +68,7 @@
 # define SERVAL_CALL
 #endif
 
-#if defined(__cplusplus) && (__cplusplus >= 201703L)
+#if (defined(__cplusplus) && (__cplusplus >= 201703L)) || (defined(_MSVC_LANG) && (_MSVC_LANG >= 201703L))
 # define SERVAL_NOEXCEPT_FN noexcept
 #else
 # define SERVAL_NOEXCEPT_FN

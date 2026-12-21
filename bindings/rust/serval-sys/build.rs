@@ -152,19 +152,20 @@ int main(){return 0;}
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
-fn msvc_supports_gfni(root: &Path, arch_flag: &str) -> bool {
-    let probe_src = "#include <immintrin.h>\nint main(){ __m128i x = _mm_setzero_si128(); x = _mm_gf2p8affine_epi64_epi8(x, x, 0); return _mm_cvtsi128_si32(x); }\n";
+fn msvc_probe_compiles(root: &Path, extra_args: &[&str], probe_name: &str, probe_src: &str) -> bool {
     let Ok(out_dir) = env::var("OUT_DIR") else {
         return false;
     };
-    let probe_file = PathBuf::from(&out_dir).join("msvc_gfni_probe.cpp");
-    let probe_obj = PathBuf::from(&out_dir).join("msvc_gfni_probe.obj");
+    let probe_file = PathBuf::from(&out_dir).join(format!("{probe_name}.cpp"));
+    let probe_obj = PathBuf::from(&out_dir).join(format!("{probe_name}.obj"));
     if fs::write(&probe_file, probe_src).is_err() {
         return false;
     }
     let compiler = base_cpp_build(root, true).get_compiler();
-    let status = Command::new(compiler.path())
-        .args(["/nologo", "/c", "/std:c++20", arch_flag])
+    let mut cmd = compiler.to_command();
+    let status = cmd
+        .args(["/nologo", "/c", "/std:c++20"])
+        .args(extra_args)
         .arg(&probe_file)
         .arg(format!("/Fo{}", probe_obj.display()))
         .stdout(Stdio::null())
@@ -173,6 +174,29 @@ fn msvc_supports_gfni(root: &Path, arch_flag: &str) -> bool {
     let _ = fs::remove_file(&probe_file);
     let _ = fs::remove_file(&probe_obj);
     status.map(|s| s.success()).unwrap_or(false)
+}
+
+fn msvc_supports_gfni(root: &Path, arch_flag: &str) -> bool {
+    let probe_src = "#include <immintrin.h>\nint main(){ __m128i x = _mm_setzero_si128(); x = _mm_gf2p8affine_epi64_epi8(x, x, 0); return _mm_cvtsi128_si32(x); }\n";
+    msvc_probe_compiles(root, &[arch_flag], "msvc_gfni_probe", probe_src)
+}
+
+fn msvc_is_clang_cl(root: &Path, compiler: &cc::Tool) -> bool {
+    if compiler.is_like_clang() {
+        return true;
+    }
+    if let Some(stem) = compiler.path().file_stem().and_then(|s| s.to_str()) {
+        if stem.to_ascii_lowercase().contains("clang-cl") {
+            return true;
+        }
+    }
+    let probe_src = "#if defined(__clang__)\nint main(){return 0;}\n#else\n#error not clang-cl\n#endif\n";
+    msvc_probe_compiles(root, &[], "msvc_clang_cl_probe", probe_src)
+}
+
+fn msvc_clang_cl_lt19(root: &Path) -> bool {
+    let probe_src = "#if defined(__clang__) && (__clang_major__ < 19)\nint main(){return 0;}\n#else\n#error not clang_lt19\n#endif\n";
+    msvc_probe_compiles(root, &[], "msvc_clang_lt19_probe", probe_src)
 }
 
 fn main() {
@@ -192,16 +216,39 @@ fn main() {
 
     let compiler = base_cpp_build(&root, target_env == "msvc").get_compiler();
     let is_msvc = target_env == "msvc" || compiler.is_like_msvc();
+    let is_clang_cl = is_msvc && msvc_is_clang_cl(&root, &compiler);
     let is_gnu = compiler.is_like_gnu();
-    let is_clang = compiler.is_like_clang();
+    let is_clang = compiler.is_like_clang() || is_clang_cl;
+
+    let wrap_clang_flags = |flags: &[&str]| -> Vec<String> {
+        flags
+            .iter()
+            .map(|f| {
+                if is_clang_cl {
+                    format!("/clang:{f}")
+                } else {
+                    (*f).to_string()
+                }
+            })
+            .collect()
+    };
+    let filter_wrapped = |flags: &[&str]| -> Vec<String> {
+        let wrapped = wrap_clang_flags(flags);
+        let refs: Vec<&str> = wrapped.iter().map(String::as_str).collect();
+        filter_supported(&root, is_msvc, &refs)
+    };
+    let all_wrapped_supported = |flags: &[&str]| -> bool {
+        let wrapped = wrap_clang_flags(flags);
+        let refs: Vec<&str> = wrapped.iter().map(String::as_str).collect();
+        all_supported(&root, is_msvc, &refs)
+    };
 
     let mut x86_baseline_flags: Vec<String> = Vec::new();
     let mut arm64_baseline_flags: Vec<String> = Vec::new();
 
-    if !is_msvc && target_arch == "x86_64" {
+    if (!is_msvc || is_clang_cl) && target_arch == "x86_64" {
         let mut raw = vec![
             "-march=x86-64",
-            "-mtune=generic",
             "-mno-sse3",
             "-mno-ssse3",
             "-mno-sse4.1",
@@ -233,17 +280,34 @@ fn main() {
             "-mno-f16c",
             "-mno-cx16",
         ];
+        if !is_clang_cl {
+            raw.insert(1, "-mtune=generic");
+        }
         if is_gnu {
             raw.push("-mno-sse2avx");
         }
-        x86_baseline_flags = filter_supported(&root, is_msvc, &raw);
-    } else if !is_msvc && target_arch == "aarch64" {
+        x86_baseline_flags = filter_wrapped(&raw);
+        if is_clang_cl {
+            x86_baseline_flags.extend(filter_supported(
+                &root,
+                is_msvc,
+                &["-Wno-error=unused-command-line-argument"],
+            ));
+        }
+    } else if (!is_msvc || is_clang_cl) && target_arch == "aarch64" {
         let raw_arm: &[&str] = if target_os == "macos" {
             &["-mcpu=generic", "-march=armv8-a"]
         } else {
             &["-march=armv8-a"]
         };
-        arm64_baseline_flags = filter_supported(&root, is_msvc, raw_arm);
+        arm64_baseline_flags = filter_wrapped(raw_arm);
+        if is_clang_cl {
+            arm64_baseline_flags.extend(filter_supported(
+                &root,
+                is_msvc,
+                &["-Wno-error=unused-command-line-argument"],
+            ));
+        }
     }
 
     struct LeafGroup {
@@ -251,47 +315,52 @@ fn main() {
         tier: &'static str,
         core_defs: &'static [&'static str],
         tu_defs: &'static [&'static str],
-        req_flags: &'static [&'static str],
+        req_flags: Vec<String>,
         extra_flags: Vec<String>,
     }
 
     let mut core_global_defs: Vec<&'static str> = Vec::new();
     let mut leaves: Vec<LeafGroup> = Vec::new();
 
-    if !is_msvc && target_arch == "x86_64" {
+    if (!is_msvc || is_clang_cl) && target_arch == "x86_64" {
         core_global_defs.push("SERVAL_HAS_X86_SIMD");
-        let simd_neg = filter_supported(
-            &root,
-            is_msvc,
-            &[
-                "-mno-bmi",
-                "-mno-bmi2",
-                "-mno-lzcnt",
-                "-mno-movbe",
-                "-mno-aes",
-                "-mno-vaes",
-                "-mno-sha",
-                "-mno-adx",
-                "-mno-rdrnd",
-                "-mno-rdseed",
-                "-mno-cx16",
-                "-mno-pclmul",
-                "-mno-vpclmulqdq",
-            ],
-        );
-        let tune_flag: Option<String> = ["-mtune=znver5", "-mtune=znver4", "-mtune=znver3", "-mtune=generic"]
-            .into_iter()
-            .find(|f| all_supported(&root, is_msvc, &[f]))
-            .map(str::to_string);
+        let simd_neg = filter_wrapped(&[
+            "-mno-bmi",
+            "-mno-bmi2",
+            "-mno-lzcnt",
+            "-mno-movbe",
+            "-mno-aes",
+            "-mno-vaes",
+            "-mno-sha",
+            "-mno-adx",
+            "-mno-rdrnd",
+            "-mno-rdseed",
+            "-mno-cx16",
+            "-mno-pclmul",
+            "-mno-vpclmulqdq",
+        ]);
+        let tune_flag: Option<String> = if !is_msvc {
+            ["-mtune=znver5", "-mtune=znver4", "-mtune=znver3", "-mtune=generic"]
+                .into_iter()
+                .find(|f| all_supported(&root, is_msvc, &[f]))
+                .map(str::to_string)
+        } else {
+            None
+        };
 
-        let clang18_unroll: Vec<String> = if is_clang && is_non_apple_clang_lt19(compiler.path()) {
-            vec!["-mllvm".to_string(), "-unroll-runtime=false".to_string()]
+        let is_lt19 = if is_clang_cl {
+            msvc_clang_cl_lt19(&root)
+        } else {
+            is_clang && is_non_apple_clang_lt19(compiler.path())
+        };
+        let clang18_unroll: Vec<String> = if is_lt19 {
+            wrap_clang_flags(&["-mllvm", "-unroll-runtime=false"])
         } else {
             Vec::new()
         };
 
         let mk_extra = |base: &[&str]| -> Vec<String> {
-            let mut v = filter_supported(&root, is_msvc, base);
+            let mut v = filter_wrapped(base);
             if let Some(ref tf) = tune_flag {
                 v.push(tf.clone());
             }
@@ -300,7 +369,7 @@ fn main() {
             v
         };
 
-        if all_supported(&root, is_msvc, &["-mssse3"]) {
+        if all_wrapped_supported(&["-mssse3"]) {
             let mut extra = mk_extra(&[
                 "-march=x86-64",
                 "-mno-sse4.1",
@@ -321,19 +390,19 @@ fn main() {
                 "-mno-f16c",
             ]);
             if is_gnu {
-                extra.extend(filter_supported(&root, is_msvc, &["-mno-sse2avx"]));
+                extra.extend(filter_wrapped(&["-mno-sse2avx"]));
             }
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_ssse3",
                 tier: "SSSE3",
                 core_defs: &["SERVAL_HAS_SSSE3_KERNELS"],
                 tu_defs: &["SERVAL_TU_SSSE3"],
-                req_flags: &["-mssse3"],
+                req_flags: wrap_clang_flags(&["-mssse3"]),
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx", "-mssse3"]) {
+        if all_wrapped_supported(&["-mavx", "-mssse3"]) {
             let mut extra = mk_extra(&[
                 "-march=x86-64",
                 "-mprefer-vector-width=128",
@@ -351,29 +420,24 @@ fn main() {
                 "-mno-f16c",
             ]);
             if is_gnu {
-                extra.extend(filter_supported(
-                    &root,
-                    is_msvc,
-                    &["-fno-tree-loop-vectorize", "-fno-tree-slp-vectorize"],
-                ));
+                extra.extend(filter_wrapped(&[
+                    "-fno-tree-loop-vectorize",
+                    "-fno-tree-slp-vectorize",
+                ]));
             } else if is_clang {
-                extra.extend(filter_supported(
-                    &root,
-                    is_msvc,
-                    &["-fno-vectorize", "-fno-slp-vectorize"],
-                ));
+                extra.extend(filter_wrapped(&["-fno-vectorize", "-fno-slp-vectorize"]));
             }
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_avx128",
                 tier: "AVX128",
                 core_defs: &["SERVAL_HAS_AVX128_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX128"],
-                req_flags: &["-mavx", "-mssse3"],
+                req_flags: wrap_clang_flags(&["-mavx", "-mssse3"]),
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx2", "-mssse3"]) {
+        if all_wrapped_supported(&["-mavx2", "-mssse3"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mno-gfni",
@@ -393,12 +457,12 @@ fn main() {
                 tier: "AVX2",
                 core_defs: &["SERVAL_HAS_AVX2_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX2"],
-                req_flags: &["-mavx2", "-mssse3"],
+                req_flags: wrap_clang_flags(&["-mavx2", "-mssse3"]),
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx2", "-mgfni"]) {
+        if all_wrapped_supported(&["-mavx2", "-mgfni"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mno-avx512f",
@@ -416,12 +480,12 @@ fn main() {
                 tier: "AVX2_GFNI",
                 core_defs: &["SERVAL_HAS_AVX2_GFNI_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX2_GFNI", "SERVAL_ENABLE_GFNI"],
-                req_flags: &["-mavx2", "-mgfni"],
+                req_flags: wrap_clang_flags(&["-mavx2", "-mgfni"]),
                 extra_flags: extra,
             });
         }
 
-        if all_supported(&root, is_msvc, &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]) {
+        if all_wrapped_supported(&["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mprefer-vector-width=512",
@@ -435,16 +499,18 @@ fn main() {
                 tier: "AVX512",
                 core_defs: &["SERVAL_HAS_AVX512_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX512"],
-                req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"],
+                req_flags: wrap_clang_flags(&["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]),
                 extra_flags: extra,
             });
         }
 
-        if all_supported(
-            &root,
-            is_msvc,
-            &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni"],
-        ) {
+        if all_wrapped_supported(&[
+            "-mavx512f",
+            "-mavx512bw",
+            "-mavx512vl",
+            "-mavx512dq",
+            "-mgfni",
+        ]) {
             let extra = mk_extra(&[
                 "-march=x86-64",
                 "-mprefer-vector-width=512",
@@ -456,7 +522,13 @@ fn main() {
                 tier: "AVX512_GFNI",
                 core_defs: &["SERVAL_HAS_AVX512_GFNI_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX512_GFNI", "SERVAL_ENABLE_GFNI"],
-                req_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mgfni"],
+                req_flags: wrap_clang_flags(&[
+                    "-mavx512f",
+                    "-mavx512bw",
+                    "-mavx512vl",
+                    "-mavx512dq",
+                    "-mgfni",
+                ]),
                 extra_flags: extra,
             });
         }
@@ -467,7 +539,7 @@ fn main() {
             tier: "SSSE3",
             core_defs: &["SERVAL_HAS_SSSE3_KERNELS"],
             tu_defs: &["SERVAL_TU_SSSE3"],
-            req_flags: &[],
+            req_flags: Vec::new(),
             extra_flags: Vec::new(),
         });
         if all_supported(&root, is_msvc, &["/arch:AVX"]) {
@@ -476,7 +548,7 @@ fn main() {
                 tier: "AVX128",
                 core_defs: &["SERVAL_HAS_AVX128_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX128"],
-                req_flags: &["/arch:AVX"],
+                req_flags: vec!["/arch:AVX".to_string()],
                 extra_flags: Vec::new(),
             });
         }
@@ -486,7 +558,7 @@ fn main() {
                 tier: "AVX2",
                 core_defs: &["SERVAL_HAS_AVX2_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX2"],
-                req_flags: &["/arch:AVX2"],
+                req_flags: vec!["/arch:AVX2".to_string()],
                 extra_flags: Vec::new(),
             });
             if msvc_supports_gfni(&root, "/arch:AVX2") {
@@ -495,7 +567,7 @@ fn main() {
                     tier: "AVX2_GFNI",
                     core_defs: &["SERVAL_HAS_AVX2_GFNI_KERNELS"],
                     tu_defs: &["SERVAL_TU_AVX2_GFNI", "SERVAL_ENABLE_GFNI"],
-                    req_flags: &["/arch:AVX2"],
+                    req_flags: vec!["/arch:AVX2".to_string()],
                     extra_flags: Vec::new(),
                 });
             }
@@ -506,7 +578,7 @@ fn main() {
                 tier: "AVX512",
                 core_defs: &["SERVAL_HAS_AVX512_KERNELS"],
                 tu_defs: &["SERVAL_TU_AVX512"],
-                req_flags: &["/arch:AVX512"],
+                req_flags: vec!["/arch:AVX512".to_string()],
                 extra_flags: Vec::new(),
             });
             if msvc_supports_gfni(&root, "/arch:AVX512") {
@@ -515,13 +587,13 @@ fn main() {
                     tier: "AVX512_GFNI",
                     core_defs: &["SERVAL_HAS_AVX512_GFNI_KERNELS"],
                     tu_defs: &["SERVAL_TU_AVX512_GFNI", "SERVAL_ENABLE_GFNI"],
-                    req_flags: &["/arch:AVX512"],
+                    req_flags: vec!["/arch:AVX512".to_string()],
                     extra_flags: Vec::new(),
                 });
             }
         }
     } else if target_arch == "aarch64" {
-        if is_msvc {
+        if is_msvc && !is_clang_cl {
             arm64_baseline_flags = filter_supported(&root, is_msvc, &["/arch:armv8.0"]);
         }
         core_global_defs.push("SERVAL_HAS_NEON");
@@ -530,21 +602,21 @@ fn main() {
             tier: "NEON",
             core_defs: &["SERVAL_HAS_NEON_KERNELS"],
             tu_defs: &["SERVAL_TU_NEON"],
-            req_flags: &[],
+            req_flags: Vec::new(),
             extra_flags: arm64_baseline_flags.clone(),
         });
-        let sha3_flags: &[&str] = if target_os == "macos" {
+        let sha3_raw: &[&str] = if target_os == "macos" {
             &["-mcpu=generic", "-march=armv8-a+sha3"]
         } else {
             &["-march=armv8-a+sha3"]
         };
-        if all_supported(&root, is_msvc, sha3_flags) {
+        if all_wrapped_supported(sha3_raw) {
             leaves.push(LeafGroup {
                 lib_name: "serval_isa_neon_sha3",
                 tier: "NEON_SHA3",
                 core_defs: &["SERVAL_HAS_NEON_SHA3_KERNELS"],
                 tu_defs: &["SERVAL_TU_NEON_SHA3"],
-                req_flags: sha3_flags,
+                req_flags: wrap_clang_flags(sha3_raw),
                 extra_flags: Vec::new(),
             });
         }
@@ -584,7 +656,7 @@ fn main() {
         for f in &leaf.extra_flags {
             lb.flag(f);
         }
-        for &f in leaf.req_flags {
+        for f in &leaf.req_flags {
             lb.flag(f);
         }
         let files = manifest_by_tier

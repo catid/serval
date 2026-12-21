@@ -331,6 +331,9 @@ static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
     if (tw.c0 != 0u && tw.bc1 != 0u && tw.cs != 0u) [[likely]] {
         for (uint32_t k = 0u; k < 16u; k += 4u) {
             auto step = [&](uint32_t j) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : "+r"(j));
+#endif
                 const uint16_t a0 = static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
                                                           static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) << 8u));
                 const uint16_t a1 = static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) |
@@ -350,6 +353,9 @@ static SERVAL_FORCE_INLINE void gf32_mac_16sym_gf16(
     }
     const bool z0 = (tw.c0 != 0u), z1 = (tw.bc1 != 0u), zs = (tw.cs != 0u);
     for (uint32_t j = 0u; j < 16u; ++j) {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(j));
+#endif
         const uint16_t a0 = static_cast<uint16_t>(static_cast<uint16_t>(p[j]) |
                                                   static_cast<uint16_t>(static_cast<uint16_t>(p[32u + j]) << 8u));
         const uint16_t a1 = static_cast<uint16_t>(static_cast<uint16_t>(p[16u + j]) |
@@ -368,6 +374,9 @@ static inline void finish_gf32_16sym(uint8_t* dst, const uint16_t acc0[16], cons
                                      bool accumulate) noexcept {
     if (accumulate) {
         for (uint32_t k = 0u; k < 16u; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+r"(k));
+#endif
             dst[k] ^= static_cast<uint8_t>(acc0[k] & 0xFFu);
             dst[32u + k] ^= static_cast<uint8_t>(acc0[k] >> 8u);
             dst[16u + k] ^= static_cast<uint8_t>(acc1[k] & 0xFFu);
@@ -375,6 +384,9 @@ static inline void finish_gf32_16sym(uint8_t* dst, const uint16_t acc0[16], cons
         }
     } else {
         for (uint32_t k = 0u; k < 16u; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+r"(k));
+#endif
             dst[k] = static_cast<uint8_t>(acc0[k] & 0xFFu);
             dst[32u + k] = static_cast<uint8_t>(acc0[k] >> 8u);
             dst[16u + k] = static_cast<uint8_t>(acc1[k] & 0xFFu);
@@ -478,6 +490,9 @@ void tiny_dot_gf32_64b_scalar(uint8_t* dst, const uint8_t* const* srcs,
         const uint8_t* const p = srcs[i];
         if (c == 1u) {
             for (uint32_t k = 0u; k < 16u; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : "+r"(k));
+#endif
                 acc0[k] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[k]) |
                                                  static_cast<uint16_t>(static_cast<uint16_t>(p[32u + k]) << 8u));
                 acc1[k] ^= static_cast<uint16_t>(static_cast<uint16_t>(p[16u + k]) |

@@ -26,9 +26,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #if defined(_WIN32)
 # include <malloc.h>
 #endif
+#include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -85,12 +88,21 @@ using Stats         = serval_stats_t;
 
 /*
  * Bind a nonthrowing C++20 callable `void(Packet, std::span<const uint8_t>) noexcept` into
- * `limits.on_recovered` and `limits.user_context` (compile-time checked via `is_nothrow_invocable`).
+ * `limits.on_recovered` and `limits.user_context`.
+ *
+ * Lifetime & callable rules:
+ *   - `bind_recovered_callback(limits, fn)` borrows the lvalue callable object `fn` (mutable or
+ *     `const` lambda, functor, or function-pointer variable) by address in `limits.user_context`;
+ *     `fn` MUST outlive every `Decoder` initialized from `limits` (temporary rvalues are deleted).
+ *   - Free functions can be bound without `user_context` via `bind_recovered_callback<&my_fn>(limits)`.
  */
 template <typename Fn>
 inline void bind_recovered_callback(DecoderLimits& limits, Fn& fn) noexcept {
-    static_assert(std::is_nothrow_invocable_r_v<void, Fn&, Packet, std::span<const uint8_t>>,
-                  "serval::bind_recovered_callback requires a noexcept callable(Packet, span<const uint8_t>)");
+    static_assert(std::is_object_v<Fn>,
+                  "serval::bind_recovered_callback(limits, fn) requires an lvalue callable object "
+                  "(for a free function f, use serval::bind_recovered_callback<&f>(limits))");
+    static_assert(std::is_nothrow_invocable_r_v<void, Fn&, Packet&, const std::span<const uint8_t>&>,
+                  "serval::bind_recovered_callback requires a noexcept callable(Packet&, const span<const uint8_t>&)");
     limits.on_recovered = [](void* ctx, Packet pkt, const uint8_t* data) noexcept {
         auto* f = static_cast<Fn*>(ctx);
         const std::span<const uint8_t> sp =
@@ -99,7 +111,28 @@ inline void bind_recovered_callback(DecoderLimits& limits, Fn& fn) noexcept {
                 : std::span<const uint8_t>{};
         (*f)(pkt, sp);
     };
-    limits.user_context = static_cast<void*>(std::addressof(fn));
+    limits.user_context = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
+}
+
+template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+void bind_recovered_callback(DecoderLimits&, Fn&&) = delete;
+
+template <auto FnPtr>
+    requires (std::is_pointer_v<decltype(FnPtr)> &&
+              std::is_function_v<std::remove_pointer_t<decltype(FnPtr)>>)
+inline void bind_recovered_callback(DecoderLimits& limits) noexcept {
+    static_assert(
+        std::is_nothrow_invocable_r_v<void, decltype(FnPtr), Packet&, const std::span<const uint8_t>&>,
+        "serval::bind_recovered_callback<&fn> requires void(Packet, std::span<const uint8_t>) noexcept");
+    limits.on_recovered = [](void*, Packet pkt, const uint8_t* data) noexcept {
+        const std::span<const uint8_t> sp =
+            (data != nullptr && pkt.bytes > 0u)
+                ? std::span<const uint8_t>(data, pkt.bytes)
+                : std::span<const uint8_t>{};
+        FnPtr(pkt, sp);
+    };
+    limits.user_context = nullptr;
 }
 
 [[nodiscard]] inline Status make_plan(const StreamParams& params,
@@ -110,6 +143,50 @@ inline void bind_recovered_callback(DecoderLimits& limits, Fn& fn) noexcept {
 
 namespace detail {
 
+[[nodiscard]] inline bool raw_overlaps_obj(const void* ptr,
+                                           size_t len,
+                                           const void* obj,
+                                           size_t obj_len) noexcept {
+    if (ptr == nullptr || len == 0u || obj == nullptr || obj_len == 0u) {
+        return false;
+    }
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t o = reinterpret_cast<uintptr_t>(obj);
+    const size_t safe_len =
+        (len > std::numeric_limits<uintptr_t>::max() - p) ? (std::numeric_limits<uintptr_t>::max() - p) : len;
+    const size_t safe_olen =
+        (obj_len > std::numeric_limits<uintptr_t>::max() - o) ? (std::numeric_limits<uintptr_t>::max() - o) : obj_len;
+    return (p < o + safe_olen) && (o < p + safe_len);
+}
+
+struct alignas(SERVAL_ALIGNMENT_BYTES) ArenaHeader {
+    RecoveredFn user_cb = nullptr;
+    void* user_ctx = nullptr;
+    uint32_t cb_depth = 0u;
+    bool deferred_free = false;
+
+    static void free_raw(ArenaHeader* h) noexcept {
+        if (h != nullptr) {
+#if defined(_WIN32)
+            _aligned_free(h);
+#else
+            std::free(h);
+#endif
+        }
+    }
+
+    static void SERVAL_CALL trampoline(void* raw_ctx, Packet pkt, const uint8_t* payload) noexcept {
+        auto* h = static_cast<ArenaHeader*>(raw_ctx);
+        ++h->cb_depth;
+        h->user_cb(h->user_ctx, pkt, payload);
+        --h->cb_depth;
+        if (h->cb_depth == 0u && h->deferred_free) {
+            free_raw(h);
+        }
+    }
+};
+static_assert(sizeof(ArenaHeader) == SERVAL_ALIGNMENT_BYTES, "ArenaHeader must preserve 64B workspace alignment");
+
 class AlignedArena {
 public:
     AlignedArena() noexcept = default;
@@ -118,13 +195,13 @@ public:
     AlignedArena& operator=(const AlignedArena&) = delete;
 
     AlignedArena(AlignedArena&& other) noexcept
-        : ptr_(std::exchange(other.ptr_, nullptr)),
+        : hdr_(std::exchange(other.hdr_, nullptr)),
           bytes_(std::exchange(other.bytes_, 0u)) {}
 
     AlignedArena& operator=(AlignedArena&& other) noexcept {
         if (this != &other) {
             release();
-            ptr_ = std::exchange(other.ptr_, nullptr);
+            hdr_ = std::exchange(other.hdr_, nullptr);
             bytes_ = std::exchange(other.bytes_, 0u);
         }
         return *this;
@@ -136,42 +213,68 @@ public:
 
     [[nodiscard]] bool allocate(size_t bytes) noexcept {
         release();
-        const size_t n = ((bytes == 0u ? SERVAL_ALIGNMENT_BYTES : bytes) +
-                          (SERVAL_ALIGNMENT_BYTES - 1u)) &
-                         ~static_cast<size_t>(SERVAL_ALIGNMENT_BYTES - 1u);
+        constexpr size_t kAlign = SERVAL_ALIGNMENT_BYTES;
+        if (bytes > std::numeric_limits<size_t>::max() - (2u * kAlign - 1u)) {
+            return false;
+        }
+        const size_t n = ((bytes == 0u ? kAlign : bytes) + (kAlign - 1u)) & ~static_cast<size_t>(kAlign - 1u);
+        const size_t total = sizeof(ArenaHeader) + n;
 #if defined(_WIN32)
-        void* p = _aligned_malloc(n, SERVAL_ALIGNMENT_BYTES);
+        void* p = _aligned_malloc(total, kAlign);
 #else
         void* p = nullptr;
-        if (posix_memalign(&p, SERVAL_ALIGNMENT_BYTES, n) != 0) {
+        if (posix_memalign(&p, kAlign, total) != 0) {
             p = nullptr;
         }
 #endif
         if (p == nullptr) {
             return false;
         }
-        ptr_ = p;
+        hdr_ = ::new (p) ArenaHeader{};
         bytes_ = n;
         return true;
     }
 
+    void bind_callback(const DecoderLimits* in_limits,
+                       DecoderLimits& scratch_limits,
+                       const DecoderLimits*& out_eff_limits) noexcept {
+        if (in_limits == nullptr || in_limits->on_recovered == nullptr || hdr_ == nullptr) {
+            out_eff_limits = in_limits;
+            return;
+        }
+        hdr_->user_cb = in_limits->on_recovered;
+        hdr_->user_ctx = in_limits->user_context;
+        hdr_->cb_depth = 0u;
+        hdr_->deferred_free = false;
+        scratch_limits = *in_limits;
+        scratch_limits.on_recovered = &ArenaHeader::trampoline;
+        scratch_limits.user_context = static_cast<void*>(hdr_);
+        out_eff_limits = &scratch_limits;
+    }
+
     void release() noexcept {
-        if (ptr_ != nullptr) {
-#if defined(_WIN32)
-            _aligned_free(ptr_);
-#else
-            std::free(ptr_);
-#endif
-            ptr_ = nullptr;
+        if (hdr_ != nullptr) {
+            ArenaHeader* h = std::exchange(hdr_, nullptr);
             bytes_ = 0u;
+            if (h->cb_depth > 0u) {
+                h->deferred_free = true;
+            } else {
+                ArenaHeader::free_raw(h);
+            }
         }
     }
 
-    [[nodiscard]] void* data() const noexcept { return ptr_; }
+    [[nodiscard]] bool in_callback() const noexcept {
+        return hdr_ != nullptr && hdr_->cb_depth > 0u;
+    }
+
+    [[nodiscard]] void* data() const noexcept {
+        return (hdr_ != nullptr) ? static_cast<void*>(hdr_ + 1) : nullptr;
+    }
     [[nodiscard]] size_t size() const noexcept { return bytes_; }
 
 private:
-    void* ptr_ = nullptr;
+    ArenaHeader* hdr_ = nullptr;
     size_t bytes_ = 0u;
 };
 
@@ -198,6 +301,7 @@ public:
 
     Encoder(Encoder&& other) noexcept
         : arena_(std::move(other.arena_)),
+          borrowed_ws_(std::exchange(other.borrowed_ws_, std::span<std::byte>{})),
           handle_(std::exchange(other.handle_, nullptr)),
           status_(std::exchange(other.status_, SERVAL_INVALID)) {}
 
@@ -205,6 +309,7 @@ public:
         if (this != &other) {
             destroy();
             arena_ = std::move(other.arena_);
+            borrowed_ws_ = std::exchange(other.borrowed_ws_, std::span<std::byte>{});
             handle_ = std::exchange(other.handle_, nullptr);
             status_ = std::exchange(other.status_, SERVAL_INVALID);
         }
@@ -247,6 +352,9 @@ public:
                               Isa isa = SERVAL_AUTO) noexcept {
         destroy();
         status_ = serval_encoder_create(&params, isa, workspace.data(), workspace.size(), &handle_);
+        if (status_ == SERVAL_OK) {
+            borrowed_ws_ = workspace;
+        }
         return status_;
     }
 
@@ -255,6 +363,7 @@ public:
             serval_encoder_destroy(handle_);
             handle_ = nullptr;
         }
+        borrowed_ws_ = std::span<std::byte>{};
         arena_.release();
         status_ = SERVAL_INVALID;
     }
@@ -302,8 +411,22 @@ public:
                                            size_t& out_emitted,
                                            const Request* request = nullptr) noexcept {
         if (!out_frames.empty() && out_frames.size() < dst_spans.size()) {
+            const void* ws_ptr = (arena_.data() != nullptr) ? arena_.data() : borrowed_ws_.data();
+            const size_t ws_len = (arena_.data() != nullptr) ? arena_.size() : borrowed_ws_.size();
+            bool aliased =
+                detail::raw_overlaps_obj(ws_ptr, ws_len, &out_emitted, sizeof(out_emitted)) ||
+                detail::raw_overlaps_obj(request, sizeof(Request), &out_emitted, sizeof(out_emitted)) ||
+                detail::raw_overlaps_obj(dst_spans.data(), dst_spans.size_bytes(), &out_emitted, sizeof(out_emitted)) ||
+                detail::raw_overlaps_obj(out_frames.data(), out_frames.size_bytes(), &out_emitted, sizeof(out_emitted));
+            for (size_t i = 0u; !aliased && i < dst_spans.size(); ++i) {
+                aliased = detail::raw_overlaps_obj(
+                    dst_spans[i].data, dst_spans[i].bytes, &out_emitted, sizeof(out_emitted));
+            }
+            if (aliased) {
+                return SERVAL_INVALID;
+            }
             out_emitted = 0u;
-            return SERVAL_SIZE;
+            return (handle_ != nullptr) ? SERVAL_SIZE : SERVAL_INVALID;
         }
         Frame* frames_ptr = out_frames.empty() ? nullptr : out_frames.data();
         return serval_encoder_emit_repair_batch(
@@ -312,6 +435,7 @@ public:
 
 private:
     detail::AlignedArena arena_{};
+    std::span<std::byte> borrowed_ws_{};
     serval_encoder_t* handle_ = nullptr;
     Status status_ = SERVAL_INVALID;
 };
@@ -340,17 +464,19 @@ public:
     Decoder& operator=(const Decoder&) = delete;
 
     Decoder(Decoder&& other) noexcept {
-        if (other.active_depth_ == 0u) {
+        if (!other.arena_.in_callback()) {
             arena_ = std::move(other.arena_);
+            borrowed_ws_ = std::exchange(other.borrowed_ws_, std::span<std::byte>{});
             handle_ = std::exchange(other.handle_, nullptr);
             status_ = std::exchange(other.status_, SERVAL_INVALID);
         }
     }
 
     Decoder& operator=(Decoder&& other) noexcept {
-        if (this != &other && active_depth_ == 0u && other.active_depth_ == 0u) {
+        if (this != &other && !arena_.in_callback() && !other.arena_.in_callback()) {
             destroy();
             arena_ = std::move(other.arena_);
+            borrowed_ws_ = std::exchange(other.borrowed_ws_, std::span<std::byte>{});
             handle_ = std::exchange(other.handle_, nullptr);
             status_ = std::exchange(other.status_, SERVAL_INVALID);
         }
@@ -369,7 +495,7 @@ public:
 
     [[nodiscard]] Status init(const StreamParams& params,
                               const DecoderLimits* limits = nullptr) noexcept {
-        if (active_depth_ > 0u) {
+        if (arena_.in_callback()) {
             return SERVAL_INVALID;
         }
         destroy();
@@ -383,7 +509,10 @@ public:
             status_ = SERVAL_NO_MEMORY;
             return status_;
         }
-        status_ = serval_decoder_create(&params, limits, arena_.data(), arena_.size(), &handle_);
+        DecoderLimits wrapped_limits{};
+        const DecoderLimits* eff_limits = limits;
+        arena_.bind_callback(limits, wrapped_limits, eff_limits);
+        status_ = serval_decoder_create(&params, eff_limits, arena_.data(), arena_.size(), &handle_);
         if (status_ != SERVAL_OK) {
             arena_.release();
         }
@@ -393,27 +522,23 @@ public:
     [[nodiscard]] Status init(const StreamParams& params,
                               std::span<std::byte> workspace,
                               const DecoderLimits* limits = nullptr) noexcept {
-        if (active_depth_ > 0u) {
+        if (arena_.in_callback()) {
             return SERVAL_INVALID;
         }
         destroy();
         status_ = serval_decoder_create(&params, limits, workspace.data(), workspace.size(), &handle_);
+        if (status_ == SERVAL_OK) {
+            borrowed_ws_ = workspace;
+        }
         return status_;
     }
 
     void destroy() noexcept {
-        if (active_depth_ > 0u) {
-            pending_destroy_ = true;
-            if (handle_ != nullptr) {
-                serval_decoder_destroy(handle_);
-            }
-            return;
-        }
-        pending_destroy_ = false;
         if (handle_ != nullptr) {
             serval_decoder_destroy(handle_);
             handle_ = nullptr;
         }
+        borrowed_ws_ = std::span<std::byte>{};
         arena_.release();
         status_ = SERVAL_INVALID;
     }
@@ -423,60 +548,42 @@ public:
     [[nodiscard]] serval_decoder_t* raw() const noexcept { return handle_; }
 
     [[nodiscard]] Status reset(uint64_t epoch = 0u) noexcept {
-        if (active_depth_ > 0u) {
-            return SERVAL_INVALID;
-        }
         return serval_decoder_reset(handle_, epoch);
     }
 
     [[nodiscard]] Status add_source(uint64_t seq,
                                     std::span<const uint8_t> payload,
                                     Priority priority = SERVAL_HIGH) noexcept {
-        if (active_depth_ > 0u) {
-            return SERVAL_INVALID;
-        }
-        ++active_depth_;
-        const Status st = serval_decoder_add_source(handle_, seq, payload.data(), payload.size(), priority);
-        --active_depth_;
-        if (pending_destroy_ && active_depth_ == 0u) {
-            destroy();
-        }
-        return st;
+        return serval_decoder_add_source(handle_, seq, payload.data(), payload.size(), priority);
     }
 
     [[nodiscard]] Status add_repair(std::span<const uint8_t> wire) noexcept {
-        if (active_depth_ > 0u) {
-            return SERVAL_INVALID;
-        }
-        ++active_depth_;
-        const Status st = serval_decoder_add_repair(handle_, wire.data(), wire.size());
-        --active_depth_;
-        if (pending_destroy_ && active_depth_ == 0u) {
-            destroy();
-        }
-        return st;
+        return serval_decoder_add_repair(handle_, wire.data(), wire.size());
     }
 
     [[nodiscard]] Status add_repair_batch(std::span<const Span> repairs,
                                           size_t& out_consumed,
                                           std::span<Status> out_statuses = {}) noexcept {
-        if (active_depth_ > 0u) {
-            out_consumed = 0u;
-            return SERVAL_INVALID;
-        }
         if (!out_statuses.empty() && out_statuses.size() < repairs.size()) {
+            const void* ws_ptr = (arena_.data() != nullptr) ? arena_.data() : borrowed_ws_.data();
+            const size_t ws_len = (arena_.data() != nullptr) ? arena_.size() : borrowed_ws_.size();
+            bool aliased =
+                detail::raw_overlaps_obj(ws_ptr, ws_len, &out_consumed, sizeof(out_consumed)) ||
+                detail::raw_overlaps_obj(repairs.data(), repairs.size_bytes(), &out_consumed, sizeof(out_consumed)) ||
+                detail::raw_overlaps_obj(out_statuses.data(), out_statuses.size_bytes(), &out_consumed, sizeof(out_consumed));
+            for (size_t i = 0u; !aliased && i < repairs.size(); ++i) {
+                aliased = detail::raw_overlaps_obj(
+                    repairs[i].data, repairs[i].bytes, &out_consumed, sizeof(out_consumed));
+            }
+            if (aliased) {
+                return SERVAL_INVALID;
+            }
             out_consumed = 0u;
-            return SERVAL_SIZE;
+            return (handle_ != nullptr && !arena_.in_callback()) ? SERVAL_SIZE : SERVAL_INVALID;
         }
         Status* st_ptr = out_statuses.empty() ? nullptr : out_statuses.data();
-        ++active_depth_;
-        const Status st = serval_decoder_add_repair_batch(
+        return serval_decoder_add_repair_batch(
             handle_, repairs.data(), repairs.size(), st_ptr, &out_consumed);
-        --active_depth_;
-        if (pending_destroy_ && active_depth_ == 0u) {
-            destroy();
-        }
-        return st;
     }
 
     [[nodiscard]] Status peek_recovered(Packet& out_packet) const noexcept {
@@ -513,16 +620,7 @@ public:
     }
 
     [[nodiscard]] Status flush() noexcept {
-        if (active_depth_ > 0u) {
-            return SERVAL_INVALID;
-        }
-        ++active_depth_;
-        const Status st = serval_decoder_flush(handle_);
-        --active_depth_;
-        if (pending_destroy_ && active_depth_ == 0u) {
-            destroy();
-        }
-        return st;
+        return serval_decoder_flush(handle_);
     }
 
     [[nodiscard]] Status stats(Stats& out_stats) const noexcept {
@@ -531,10 +629,9 @@ public:
 
 private:
     detail::AlignedArena arena_{};
+    std::span<std::byte> borrowed_ws_{};
     serval_decoder_t* handle_ = nullptr;
     Status status_ = SERVAL_INVALID;
-    uint32_t active_depth_ = 0u;
-    bool pending_destroy_ = false;
 };
 
 }  // namespace serval

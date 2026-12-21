@@ -501,6 +501,22 @@ void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& is
                     kt.mul_add_gf8(got_buf.data() + mis, src_buf.data() + mis + stride, static_cast<uint8_t>(special), len);
                     CHECK(r_sp == got_buf);
 
+                    ref_kt.scale_gf16(r_sp.data() + mis, r_sp.data() + mis + stride,
+                                      src_buf.data() + mis, src_buf.data() + mis + stride,
+                                      static_cast<uint16_t>(special), len);
+                    kt.scale_gf16(got_buf.data() + mis, got_buf.data() + mis + stride,
+                                  src_buf.data() + mis, src_buf.data() + mis + stride,
+                                  static_cast<uint16_t>(special), len);
+                    CHECK(r_sp == got_buf);
+
+                    ref_kt.mul_add_gf16(r_sp.data() + mis, r_sp.data() + mis + stride,
+                                        src_buf.data() + mis + 2u * stride, src_buf.data() + mis + 3u * stride,
+                                        static_cast<uint16_t>(special), len);
+                    kt.mul_add_gf16(got_buf.data() + mis, got_buf.data() + mis + stride,
+                                    src_buf.data() + mis + 2u * stride, src_buf.data() + mis + 3u * stride,
+                                    static_cast<uint16_t>(special), len);
+                    CHECK(r_sp == got_buf);
+
                     uint8_t* rd4[4], *gd4[4];
                     const uint8_t* sp4[4];
                     for (int p = 0; p < 4; ++p) {
@@ -551,11 +567,13 @@ void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& is
         // B1-06: stream_m2_eval_cache zero-fills dst when d == 0 or A == 0 across all ISAs!
         const uint8_t zc8[4] = {1u, 2u, 3u, 4u};
         const uint16_t zc16[4] = {5u, 6u, 7u, 8u};
-        std::vector<uint8_t> dst_d0(CB, 0xEEu), dst_a0(CB, 0xFFu), zeros(CB, 0u);
+        std::vector<uint8_t> dst_d0(CB, 0xEEu), dst_a0(CB, 0xFFu), dst_cm_a0(CB, 0xAAu), zeros(CB, 0u);
         dispatch_stream_m2_eval_cache(isa, dst_d0.data(), slab.data(), 4u, 0u, zc8, zc16, CB);
         dispatch_stream_m2_eval_cache(isa, dst_a0.data(), slab.data(), 0u, 5u, zc8, zc16, CB);
+        dispatch_stream_m2_eval_cache_cm_d5(isa, dst_cm_a0.data(), slab.data(), 0u, zc8, zc16, CB);
         CHECK(dst_d0 == zeros);
         CHECK(dst_a0 == zeros);
+        CHECK(dst_cm_a0 == zeros);
     }
     std::printf("[PASS] R2 misaligned spans, NR=8 matmul, cnt={0,1,2,31,32,33}, and B1-06 empty-cache zero-fill\n");
 }

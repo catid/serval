@@ -41,11 +41,50 @@ func (e Error) Error() string {
 	return StatusString(int32(e))
 }
 
-func checkStatus(rc C.serval_status_t) error {
-	if rc == C.SERVAL_OK {
+var (
+	errBoxedInvalid      error = ErrInvalid
+	errBoxedSize         error = ErrSize
+	errBoxedAlignment    error = ErrAlignment
+	errBoxedCapacity     error = ErrCapacity
+	errBoxedInconsistent error = ErrInconsistent
+	errBoxedUnsupported  error = ErrUnsupported
+	errBoxedExhausted    error = ErrExhausted
+	errBoxedNoMemory     error = ErrNoMemory
+	errBoxedEmpty        error = ErrEmpty
+	errBoxedDrain        error = ErrDrain
+)
+
+func statusToError(rc C.serval_status_t) error {
+	switch rc {
+	case C.SERVAL_OK:
 		return nil
+	case C.SERVAL_INVALID:
+		return errBoxedInvalid
+	case C.SERVAL_SIZE:
+		return errBoxedSize
+	case C.SERVAL_ALIGNMENT:
+		return errBoxedAlignment
+	case C.SERVAL_CAPACITY:
+		return errBoxedCapacity
+	case C.SERVAL_INCONSISTENT:
+		return errBoxedInconsistent
+	case C.SERVAL_UNSUPPORTED:
+		return errBoxedUnsupported
+	case C.SERVAL_EXHAUSTED:
+		return errBoxedExhausted
+	case C.SERVAL_NO_MEMORY:
+		return errBoxedNoMemory
+	case C.SERVAL_EMPTY:
+		return errBoxedEmpty
+	case C.SERVAL_DRAIN:
+		return errBoxedDrain
+	default:
+		return Error(rc)
 	}
-	return Error(rc)
+}
+
+func checkStatus(rc C.serval_status_t) error {
+	return statusToError(rc)
 }
 
 // ISA identifies a Serval runtime SIMD instruction set (0 = ISAAuto).

@@ -159,4 +159,77 @@ fn batch_emit_and_add_zero_allocs_up_to_257_and_partial_drain() {
         }
     );
     assert_eq!(err.batch_done(), Some(64));
+
+    // R2-C1 P2: Deterministic forced ErrorKind::Drain backpressure + resume on General u_cap=8 (deliv_cap=9 < 24)
+    let dparams = StreamParams {
+        window_packets: 64,
+        max_packet_bytes: 128,
+        framing: Framing::Varlen,
+        ..StreamParams::default()
+    };
+    let dlimits = DecoderLimits {
+        max_active_erasures: Some(8),
+        ..DecoderLimits::default()
+    };
+    let dplan = dparams.plan_with_limits(&dlimits).unwrap();
+    let mut denc = Encoder::new(&dparams).unwrap();
+    let mut ddec = Decoder::with_limits(&dparams, Some(&dlimits)).unwrap();
+
+    let mut drain_wires = vec![vec![0u8; dplan.max_repair_bytes]; 24];
+    for (s, w) in drain_wires.iter_mut().enumerate() {
+        let msg = [s as u8, 0xAB, 0xCD];
+        denc.add_source(&msg, Priority::High).unwrap();
+        let fr = denc
+            .emit_repair_into(
+                w,
+                Request {
+                    scope: Scope::Tail,
+                    ..Request::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        w.truncate(fr.bytes as usize);
+    }
+    let drain_refs: Vec<&[u8]> = drain_wires.iter().map(Vec::as_slice).collect();
+    let mut drain_outcomes = [Outcome::Accepted; 24];
+
+    let before_drain = ALLOC_CALLS.load(Ordering::SeqCst);
+    let mut toff = 0usize;
+    let mut drained = 0usize;
+    let mut drain_hits = 0usize;
+    while toff < drain_refs.len() {
+        match ddec.add_repair_batch(&drain_refs[toff..], Some(&mut drain_outcomes[toff..])) {
+            Ok(done) => {
+                toff += done;
+            }
+            Err(e) if e.kind() == ErrorKind::Drain => {
+                let done = e.batch_done().unwrap();
+                assert!(done > 0, "expected forward progress before ErrorKind::Drain");
+                toff += done;
+                drain_hits += 1;
+                while let Some(Packet { seq, bytes, .. }) = ddec.pop_recovered_into(&mut out_pkt).unwrap() {
+                    assert_eq!(bytes, 3);
+                    assert_eq!(&out_pkt[..3], &[seq as u8, 0xAB, 0xCD]);
+                    drained += 1;
+                }
+            }
+            Err(e) => panic!("unexpected ErrorKind::Drain fixture error at toff={toff}: {e}"),
+        }
+    }
+    while let Some(Packet { seq, bytes, .. }) = ddec.pop_recovered_into(&mut out_pkt).unwrap() {
+        assert_eq!(bytes, 3);
+        assert_eq!(&out_pkt[..3], &[seq as u8, 0xAB, 0xCD]);
+        drained += 1;
+    }
+    let after_drain = ALLOC_CALLS.load(Ordering::SeqCst);
+    assert!(
+        drain_hits >= 2,
+        "expected >=2 deterministic ErrorKind::Drain hits, got {drain_hits}"
+    );
+    assert_eq!(drained, 24);
+    assert_eq!(
+        after_drain, before_drain,
+        "forced ErrorKind::Drain backpressure-and-resume allocated on the heap"
+    );
 }

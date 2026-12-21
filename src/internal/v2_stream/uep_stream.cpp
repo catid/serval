@@ -376,6 +376,9 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
     size_t k = 0u;
     size_t b = 0u;
     for (; b + 16u <= gf8_len; b += 16u, k += 4u) {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(b));
+#endif
         const uint32_t w0 = load_le32(gf8_src + b + 0u);
         const uint32_t w1 = load_le32(gf8_src + b + 4u);
         const uint32_t w2 = load_le32(gf8_src + b + 8u);
@@ -385,7 +388,13 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
         store_le32(p1 + k, ((w0 >> 16u) & 0xFFu) | ((w1 >> 8u) & 0xFF00u) | (w2 & 0xFF0000u) | ((w3 & 0xFF0000u) << 8u));
         store_le32(p3 + k, (w0 >> 24u) | ((w1 >> 16u) & 0xFF00u) | ((w2 >> 8u) & 0xFF0000u) | (w3 & 0xFF000000u));
     }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
     for (; b + 4u <= gf8_len; b += 4u, ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(b));
+#endif
         p0[k] = gf8_src[b + 0u];
         p2[k] = gf8_src[b + 1u];
         p1[k] = gf8_src[b + 2u];
@@ -1036,6 +1045,8 @@ struct EncLayout {
     size_t off_coeffs32 = 0u;
     size_t off_coeffs16 = 0u;
     size_t off_coeffs8 = 0u;
+    size_t off_ord_used = 0u;
+    uint32_t ord_used_words = 0u;
     size_t total_bytes = 0u;
 };
 
@@ -1110,9 +1121,9 @@ struct UepEncoder {
     uint32_t endpoint_gf32_emits = 0u;
     uint32_t sched_turn = 0u;
     uint64_t endpoint_gf8_used = 0ULL;
-    uint64_t endpoint_gf32_low_mask = 0ULL;
-    uint64_t endpoint_gf16_low_mask = 0ULL;
+    uint16_t ord_dirty_l1 = 0u;
     bool tail_mode = false;
+    uint64_t ord_dirty_l2[16]{};
 
     bool gf8_ctx_valid = false;
     uint64_t gf8_ctx_newest = 0u;
@@ -1132,6 +1143,7 @@ struct UepEncoder {
     uint32_t* coeffs32 = nullptr;
     uint16_t* coeffs16 = nullptr;
     uint8_t* coeffs8 = nullptr;
+    uint64_t* ord_used = nullptr;
 };
 
 struct UepDecoder {
@@ -1256,14 +1268,25 @@ namespace {
     } else {
         out.off_pack_scratch = 0u;
     }
-    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qwire)) return false;
-    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qsimd)) return false;
-    if (!bump(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_raw_len)) return false;
-    if (!bump(static_cast<size_t>(out.ring_cap), out.off_tier)) return false;
-    if (!bump(256u * sizeof(const uint8_t*), out.off_src_ptrs)) return false;
-    if (!bump(256u * sizeof(uint32_t), out.off_coeffs32)) return false;
+    auto bump8 = [&](size_t bytes, size_t& off_out) noexcept -> bool {
+        size_t rem = cur & 7u;
+        if (rem != 0u && !checked_add_sz(cur, 8u - rem, cur)) return false;
+        off_out = cur;
+        return checked_add_sz(cur, bytes, cur);
+    };
+    out.ord_used_words = (out.fk == UepFieldKind::Gf16) ? 512u : 1024u;
+    if (!bump8(static_cast<size_t>(out.ord_used_words) * sizeof(uint64_t), out.off_ord_used)) return false;
+    if (!bump8(static_cast<size_t>(out.ring_cap) * sizeof(const uint8_t*), out.off_src_ptrs)) return false;
+    const size_t coeff_elem_b =
+        (out.fk == UepFieldKind::Gf32) ? sizeof(uint32_t)
+        : ((out.fk == UepFieldKind::Gf16) ? sizeof(uint16_t) : sizeof(uint8_t));
+    if (!bump8(static_cast<size_t>(out.ring_cap) * coeff_elem_b, out.off_coeffs32)) return false;
     out.off_coeffs16 = out.off_coeffs32;
     out.off_coeffs8 = out.off_coeffs32;
+    if (!bump8(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qwire)) return false;
+    if (!bump8(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_qsimd)) return false;
+    if (!bump8(static_cast<size_t>(out.ring_cap) * sizeof(uint16_t), out.off_raw_len)) return false;
+    if (!bump8(static_cast<size_t>(out.ring_cap), out.off_tier)) return false;
     return align_up_64(cur, out.total_bytes);
 }
 
@@ -1475,24 +1498,88 @@ serval_status_t uep_encoder_create(const InternalStreamOptions* opts,
     enc->ring_qsimd = start_trivial_array<uint16_t>(base + lay.off_qsimd, lay.ring_cap);
     enc->ring_raw_len = start_trivial_array<uint16_t>(base + lay.off_raw_len, lay.ring_cap);
     enc->ring_tier = start_trivial_array<uint8_t>(base + lay.off_tier, lay.ring_cap);
-    enc->src_ptrs = start_trivial_array<const uint8_t*>(base + lay.off_src_ptrs, 256u);
+    enc->src_ptrs = start_trivial_array<const uint8_t*>(base + lay.off_src_ptrs, lay.ring_cap);
     uint8_t* coeff_mem = base + lay.off_coeffs32;
     enc->coeffs32 = (lay.fk == UepFieldKind::Gf32)
-                        ? start_trivial_array<uint32_t>(coeff_mem, 256u)
+                        ? start_trivial_array<uint32_t>(coeff_mem, lay.ring_cap)
                         : nullptr;
     enc->coeffs16 = (lay.fk == UepFieldKind::Gf16)
-                        ? start_trivial_array<uint16_t>(coeff_mem, 256u)
+                        ? start_trivial_array<uint16_t>(coeff_mem, lay.ring_cap)
                         : nullptr;
     enc->coeffs8 = (lay.fk == UepFieldKind::Gf8Cauchy)
-                       ? start_trivial_array<uint8_t>(coeff_mem, 256u)
+                       ? start_trivial_array<uint8_t>(coeff_mem, lay.ring_cap)
                        : nullptr;
+    enc->ord_used = start_trivial_array<uint64_t>(base + lay.off_ord_used, lay.ord_used_words);
 
     *out_enc = enc;
     return SERVAL_STATUS_OK;
 }
 
+namespace {
+
+inline void clear_uep_ord_used(UepEncoder* enc) noexcept {
+    uint32_t l1 = enc->ord_dirty_l1;
+    if (SERVAL_LIKELY(l1 == 0u)) {
+        return;
+    }
+    while (l1 != 0u) {
+        const uint32_t blk = serval::baseline_ctz32(l1);
+        l1 &= (l1 - 1u);
+        uint64_t l2 = enc->ord_dirty_l2[blk];
+        enc->ord_dirty_l2[blk] = 0ULL;
+        const uint32_t base_w = blk << 6u;
+        while (l2 != 0ULL) {
+            const uint32_t b = serval::baseline_ctz64(l2);
+            l2 &= (l2 - 1ULL);
+            enc->ord_used[base_w + b] = 0ULL;
+        }
+    }
+    enc->ord_dirty_l1 = 0u;
+}
+
+[[nodiscard]] inline bool mark_uep_ord_used(UepEncoder* enc, uint32_t ord16) noexcept {
+    const uint32_t w = ord16 >> 6u;
+    const uint64_t bit = uint64_t{1u} << (ord16 & 63u);
+    if ((enc->ord_used[w] & bit) != 0ULL) {
+        return false;
+    }
+    enc->ord_used[w] |= bit;
+    const uint32_t blk = w >> 6u;
+    enc->ord_dirty_l2[blk] |= (uint64_t{1u} << (w & 63u));
+    enc->ord_dirty_l1 = static_cast<uint16_t>(enc->ord_dirty_l1 | (1u << blk));
+    return true;
+}
+
+[[nodiscard]] inline bool pick_next_uep_ord(const UepEncoder* enc,
+                                            uint32_t start_cur,
+                                            uint32_t limit,
+                                            uint32_t& out_ord) noexcept {
+    const uint32_t total_w = limit >> 6u;
+    const uint32_t cur = start_cur & (limit - 1u);
+    const uint32_t w0 = cur >> 6u;
+    const uint32_t b0 = cur & 63u;
+    const uint64_t first_avail = (~enc->ord_used[w0]) & (~uint64_t{0u} << b0);
+    if (SERVAL_LIKELY(first_avail != 0ULL)) {
+        out_ord = (w0 << 6u) + serval::baseline_ctz64(first_avail);
+        return true;
+    }
+    for (uint32_t step = 1u; step <= total_w; ++step) {
+        uint32_t w = w0 + step;
+        if (w >= total_w) w -= total_w;
+        const uint64_t avail = ~enc->ord_used[w];
+        if (avail != 0ULL) {
+            out_ord = (w << 6u) + serval::baseline_ctz64(avail);
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexcept {
     if (enc == nullptr || enc->magic != kUepEncMagicTag) return SERVAL_STATUS_INVALID_ARGUMENT;
+    clear_uep_ord_used(enc);
     enc->session_epoch = session_epoch;
     enc->next_seq = 0u;
     enc->next_ord31 = 0u;
@@ -1503,8 +1590,6 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     enc->endpoint_gf16_emits = 0u;
     enc->sched_turn = 0u;
     enc->endpoint_gf8_used = 0u;
-    enc->endpoint_gf32_low_mask = 0ULL;
-    enc->endpoint_gf16_low_mask = 0ULL;
     enc->tail_mode = false;
     enc->gf8_ctx_valid = false;
     enc->gf8_used_rows_mask = 0u;
@@ -1564,6 +1649,9 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
 
     const UepFieldKind fk = enc->layout.fk;
     if (force_gf32_tail) {
+        if (fk == UepFieldKind::Gf16) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
         if (ord31 >= 65536u) {
             return SERVAL_STATUS_EXHAUSTED;
         }
@@ -1917,41 +2005,19 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
         }
     } else if (wire_fk == UepFieldKind::Gf16) {
         const uint32_t ord15 = wire_ord16 & 0x7FFFu;
-        const uint32_t ahead = (ord15 - (enc->gf16_cursor & 0x7FFFu)) & 0x7FFFu;
-        if (ahead < 64u && enc->endpoint_gf16_emits + ahead < 32768u) {
-            enc->endpoint_gf16_low_mask |= (uint64_t{1u} << ahead);
-            while ((enc->endpoint_gf16_low_mask & 1ULL) != 0ULL && enc->endpoint_gf16_emits < 32768u) {
-                enc->endpoint_gf16_low_mask >>= 1u;
-                enc->gf16_cursor = (enc->gf16_cursor + 1u) & 0x7FFFu;
-                ++enc->endpoint_gf16_emits;
-            }
-        } else if (ahead < (32768u - enc->endpoint_gf16_emits)) {
-            enc->endpoint_gf16_emits += (ahead + 1u);
+        if (mark_uep_ord_used(enc, ord15)) {
+            ++enc->endpoint_gf16_emits;
+        }
+        if (ord15 == (enc->gf16_cursor & 0x7FFFu)) {
             enc->gf16_cursor = (ord15 + 1u) & 0x7FFFu;
-            enc->endpoint_gf16_low_mask = 0ULL;
         }
     } else {
-        const uint32_t cur16 = (fk == UepFieldKind::Gf8Cauchy)
-                                   ? (enc->next_gf32_ord31 & 0xFFFFu)
-                                   : (enc->next_ord31 & 0xFFFFu);
-        const uint32_t ahead = (wire_ord16 - cur16) & 0xFFFFu;
-        uint32_t new_cur = cur16;
-        if (ahead < 64u && enc->endpoint_gf32_emits + ahead < 65536u) {
-            enc->endpoint_gf32_low_mask |= (uint64_t{1u} << ahead);
-            while ((enc->endpoint_gf32_low_mask & 1ULL) != 0ULL && enc->endpoint_gf32_emits < 65536u) {
-                enc->endpoint_gf32_low_mask >>= 1u;
-                new_cur = (new_cur + 1u) & 0xFFFFu;
-                ++enc->endpoint_gf32_emits;
-            }
-        } else if (ahead < (65536u - enc->endpoint_gf32_emits)) {
-            enc->endpoint_gf32_emits += (ahead + 1u);
-            new_cur = (wire_ord16 + 1u) & 0xFFFFu;
-            enc->endpoint_gf32_low_mask = 0ULL;
+        if (mark_uep_ord_used(enc, wire_ord16)) {
+            ++enc->endpoint_gf32_emits;
         }
-        if (fk == UepFieldKind::Gf8Cauchy) {
-            enc->next_gf32_ord31 = new_cur;
-        } else {
-            enc->next_ord31 = new_cur;
+        uint32_t& cur_ref = (fk == UepFieldKind::Gf8Cauchy) ? enc->next_gf32_ord31 : enc->next_ord31;
+        if (wire_ord16 == (cur_ref & 0xFFFFu)) {
+            cur_ref = (wire_ord16 + 1u) & 0xFFFFu;
         }
     }
 
@@ -2028,11 +2094,11 @@ serval_status_t uep_encoder_emit_request(UepEncoder* enc,
             req_tier = (scope == SERVAL_NORMAL) ? 2u : req_tier;
         }
         if (force_gf32_tail) {
-            if (enc->endpoint_gf32_emits >= 65536u) {
+            if (enc->endpoint_gf32_emits >= 65536u ||
+                !pick_next_uep_ord(enc, enc->next_gf32_ord31 & 0xFFFFu, 65536u, ord31)) {
                 *out_written = 0u;
                 return SERVAL_STATUS_EXHAUSTED;
             }
-            ord31 = enc->next_gf32_ord31 & 0xFFFFu;
         } else {
             uint32_t chosen = 0u;
             for (uint32_t step = 0u; step < gf8_lim; ++step) {
@@ -2047,17 +2113,17 @@ serval_status_t uep_encoder_emit_request(UepEncoder* enc,
             ord31 = chosen_gf8_row;
         }
     } else if (is_gf16) {
-        if (enc->endpoint_gf16_emits >= 32768u) {
+        if (enc->endpoint_gf16_emits >= 32768u ||
+            !pick_next_uep_ord(enc, enc->gf16_cursor & 0x7FFFu, 32768u, ord31)) {
             *out_written = 0u;
             return SERVAL_STATUS_EXHAUSTED;
         }
-        ord31 = enc->gf16_cursor & 0x7FFFu;
     } else {
-        if (enc->endpoint_gf32_emits >= 65536u) {
+        if (enc->endpoint_gf32_emits >= 65536u ||
+            !pick_next_uep_ord(enc, enc->next_ord31 & 0xFFFFu, 65536u, ord31)) {
             *out_written = 0u;
             return SERVAL_STATUS_EXHAUSTED;
         }
-        ord31 = enc->next_ord31 & 0xFFFFu;
     }
 
     const bool has_custom = (custom_span > 0u);
@@ -2088,6 +2154,12 @@ serval_status_t uep_encoder_emit_request(UepEncoder* enc,
         }
         if (is_gf8_cauchy && !force_gf32_tail && chosen_gf8_row < gf8_lim) {
             enc->gf8_cursor = (chosen_gf8_row + 1u >= gf8_lim) ? 0u : (chosen_gf8_row + 1u);
+        } else if (is_gf8_cauchy && force_gf32_tail) {
+            enc->next_gf32_ord31 = (ord31 + 1u) & 0xFFFFu;
+        } else if (is_gf16) {
+            enc->gf16_cursor = (ord31 + 1u) & 0x7FFFu;
+        } else {
+            enc->next_ord31 = (ord31 + 1u) & 0xFFFFu;
         }
     }
     return st;
@@ -2154,7 +2226,13 @@ inline void convert_gf32_planes_to_gf8_bytes(const uint8_t* src_slot,
     const uint8_t* p3 = src_slot + 3u * gf32_plane_stride;
     size_t k = 0u;
     size_t b = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
     for (; b + 4u <= gf8_len; b += 4u, ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(b));
+#endif
         gf8_dst[b + 0u] = p0[k];
         gf8_dst[b + 1u] = p2[k];
         gf8_dst[b + 2u] = p1[k];
@@ -2268,7 +2346,7 @@ void revert_uep_decoder_gf32_to_gf8(UepDecoder* dec,
     if (dec->opts.block_id > 0ULL) {
         return dec->opts.block_id;
     }
-    return 32767ULL;
+    return std::numeric_limits<uint64_t>::max();
 }
 
 inline void purge_unpinned_stale_ring_below(UepDecoder* dec, uint64_t floor_seq) noexcept {
@@ -3332,7 +3410,8 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             size_t raw_actual_b = 0u;
             if (!validate_and_unpack_slot(fk, dec->scratch_planar, P, cur_qsimd,
                                           uep_max_slot_bytes(dec->opts), has_prefix_tier,
-                                          nullptr, 0u, raw_actual_b)) {
+                                          nullptr, 0u, raw_actual_b) ||
+                (dec->opts.fixed_size != 0u && raw_actual_b != uep_max_slot_bytes(dec->opts))) {
                 revert_promo_if_needed();
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
@@ -3861,7 +3940,8 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                         size_t tmp_actual = 0u;
                         if (!validate_and_unpack_slot(fk, dec->scratch_planar, P, cand_qs,
                                                       uep_max_slot_bytes(dec->opts), has_prefix_tier,
-                                                      nullptr, 0u, tmp_actual)) {
+                                                      nullptr, 0u, tmp_actual) ||
+                            (dec->opts.fixed_size != 0u && tmp_actual != uep_max_slot_bytes(dec->opts))) {
                             if (handle_indep_clash(r2) && evict_attempt == 0u) {
                                 retry_evict = true;
                                 break;
@@ -4043,11 +4123,10 @@ serval_status_t uep_encoder_add_source(UepEncoder* enc,
     enc->ring_tier[slot] = tier;
     enc->next_seq = seq + 1u;
     enc->tail_mode = false;
+    clear_uep_ord_used(enc);
     enc->endpoint_gf8_used = 0u;
     enc->endpoint_gf16_emits = 0u;
     enc->endpoint_gf32_emits = 0u;
-    enc->endpoint_gf32_low_mask = 0ULL;
-    enc->endpoint_gf16_low_mask = 0ULL;
     enc->gf8_ctx_valid = false;
     return SERVAL_STATUS_OK;
 }

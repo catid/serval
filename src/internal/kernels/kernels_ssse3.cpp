@@ -1235,7 +1235,7 @@ SERVAL_NOINLINE void ssse3_matmul_gf16_panel(uint8_t* d0[Rows],
 }
 
 template <int Rows>
-inline void ssse3_matmul_gf16_run_panel(uint8_t* d0[Rows],
+SERVAL_NOINLINE void ssse3_matmul_gf16_run_panel(uint8_t* d0[Rows],
                                         uint8_t* d1[Rows],
                                         const uint8_t* const* sp0_b,
                                         const uint8_t* const* sp1_b,
@@ -1248,11 +1248,17 @@ inline void ssse3_matmul_gf16_run_panel(uint8_t* d0[Rows],
     MatmulGf16BatchCol<Rows> cols[kMatmulSrcBatch];
     uint32_t num_active = 0u;
     for (uint32_t j = 0u; j < ccnt; ++j) {
-        MatmulGf16BatchCol<Rows> mc{};
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(j));
+#endif
+        MatmulGf16BatchCol<Rows>& mc = cols[num_active];
         mc.col = static_cast<uint8_t>(j);
         bool any_nz = false;
         uint8_t any_k2 = 0u;
         for (int r = 0; r < Rows; ++r) {
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+r"(r));
+#endif
             const uint16_t c = mat[static_cast<size_t>(r) * mat_stride + j];
             mc.raw[r] = c;
             const uint8_t w0 = local_gf16_lo(c);
@@ -1264,9 +1270,9 @@ inline void ssse3_matmul_gf16_run_panel(uint8_t* d0[Rows],
             if (c != 0u) any_nz = true;
             if (w1 != 0u && mc.k2[r] != 0u) any_k2 = 1u;
         }
+        mc.any_k2 = any_k2;
         if (any_nz) {
-            mc.any_k2 = any_k2;
-            cols[num_active++] = mc;
+            ++num_active;
         }
     }
     if (num_active == 0u) {

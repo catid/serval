@@ -159,13 +159,13 @@ func NewEncoderWithISA(params StreamParams, isa ISA) (*Encoder, error) {
 	scOff := alignUp64(wsBytes)
 	ws := C.serval_go_aligned_alloc(C.SERVAL_ALIGNMENT_BYTES, C.size_t(scOff+256))
 	if ws == nil {
-		return nil, ErrNoMemory
+		return nil, errBoxedNoMemory
 	}
 	cp := params.toC()
 	var h *C.serval_encoder_t
 	if st := C.serval_encoder_create(&cp, C.serval_isa_t(isa), ws, C.size_t(wsBytes), &h); st != C.SERVAL_OK {
 		C.serval_go_aligned_free(ws)
-		return nil, Error(st)
+		return nil, statusToError(st)
 	}
 	in := &encoderInner{
 		handle:    h,
@@ -179,7 +179,7 @@ func NewEncoderWithISA(params StreamParams, isa ISA) (*Encoder, error) {
 	if !in.initBatchArena() {
 		C.serval_encoder_destroy(h)
 		C.serval_go_aligned_free(ws)
-		return nil, ErrNoMemory
+		return nil, errBoxedNoMemory
 	}
 	runtime.SetFinalizer(in, (*encoderInner).close)
 	return &Encoder{inner: in}, nil
@@ -194,13 +194,13 @@ func (e *Encoder) Close() {
 
 func (e *Encoder) Reset(epoch uint64) error {
 	if e == nil || e.inner == nil {
-		return ErrInvalid
+		return errBoxedInvalid
 	}
 	in := e.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return ErrInvalid
+		return errBoxedInvalid
 	}
 	err := checkStatus(C.serval_encoder_reset(in.handle, C.uint64_t(epoch)))
 	in.mu.Unlock()
@@ -210,13 +210,13 @@ func (e *Encoder) Reset(epoch uint64) error {
 
 func (e *Encoder) AddSource(data []byte, priority Priority) (uint64, error) {
 	if e == nil || e.inner == nil {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	in := e.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	var ptr *C.uint8_t
 	if len(data) > 0 {
@@ -234,20 +234,20 @@ func (e *Encoder) AddSource(data []byte, priority Priority) (uint64, error) {
 	in.mu.Unlock()
 	runtime.KeepAlive(in)
 	if st != C.SERVAL_OK {
-		return 0, Error(st)
+		return 0, statusToError(st)
 	}
 	return seq, nil
 }
 
 func (e *Encoder) EmitRepair(dst []byte, request Request) (Frame, error) {
 	if e == nil || e.inner == nil {
-		return Frame{}, ErrInvalid
+		return Frame{}, errBoxedInvalid
 	}
 	in := e.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return Frame{}, ErrInvalid
+		return Frame{}, errBoxedInvalid
 	}
 	var ptr *C.uint8_t
 	if len(dst) > 0 {
@@ -274,9 +274,32 @@ func (e *Encoder) EmitRepair(dst []byte, request Request) (Frame, error) {
 	in.mu.Unlock()
 	runtime.KeepAlive(in)
 	if st != C.SERVAL_OK {
-		return out, Error(st)
+		return out, statusToError(st)
 	}
 	return out, nil
+}
+
+func dstSlicesOverlap(dsts [][]byte) bool {
+	for i := 0; i < len(dsts); i++ {
+		di := dsts[i]
+		if len(di) == 0 {
+			continue
+		}
+		ai := uintptr(unsafe.Pointer(&di[0]))
+		bi := ai + uintptr(len(di))
+		for j := 0; j < i; j++ {
+			dj := dsts[j]
+			if len(dj) == 0 {
+				continue
+			}
+			aj := uintptr(unsafe.Pointer(&dj[0]))
+			bj := aj + uintptr(len(dj))
+			if ai < bj && aj < bi {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // EmitRepairBatch emits len(dsts) self-describing repair frames via scatter-gather C batching
@@ -284,23 +307,26 @@ func (e *Encoder) EmitRepair(dst []byte, request Request) (Frame, error) {
 // frames may be nil if per-frame metadata is not needed; otherwise len(frames) must be >= len(dsts).
 func (e *Encoder) EmitRepairBatch(dsts [][]byte, frames []Frame, request Request) (int, error) {
 	if e == nil || e.inner == nil {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	if len(frames) > 0 && len(frames) < len(dsts) {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	if len(dsts) == 0 {
 		return 0, nil
+	}
+	if dstSlicesOverlap(dsts) {
+		return 0, errBoxedInvalid
 	}
 	in := e.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	if in.batchMem == nil || in.batchCap <= 0 {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	var reqPtr *C.serval_request_t
 	if request != (Request{}) {
@@ -357,7 +383,7 @@ func (e *Encoder) EmitRepairBatch(dsts [][]byte, frames []Frame, request Request
 		if st != C.SERVAL_OK {
 			in.mu.Unlock()
 			runtime.KeepAlive(in)
-			return total, Error(st)
+			return total, statusToError(st)
 		}
 	}
 	in.mu.Unlock()
@@ -456,7 +482,7 @@ func mapOutcome(st C.serval_status_t) (Outcome, error) {
 	if st >= 0 {
 		return Outcome(st), nil
 	}
-	return 0, Error(st)
+	return 0, statusToError(st)
 }
 
 func NewDecoder(params StreamParams, limits *DecoderLimits) (*Decoder, error) {
@@ -468,7 +494,7 @@ func NewDecoder(params StreamParams, limits *DecoderLimits) (*Decoder, error) {
 	scOff := alignUp64(wsBytes)
 	ws := C.serval_go_aligned_alloc(C.SERVAL_ALIGNMENT_BYTES, C.size_t(scOff+192))
 	if ws == nil {
-		return nil, ErrNoMemory
+		return nil, errBoxedNoMemory
 	}
 	cp := params.toC()
 	var cl C.serval_decoder_limits_t
@@ -480,7 +506,7 @@ func NewDecoder(params StreamParams, limits *DecoderLimits) (*Decoder, error) {
 	var h *C.serval_decoder_t
 	if st := C.serval_decoder_create(&cp, lptr, ws, C.size_t(wsBytes), &h); st != C.SERVAL_OK {
 		C.serval_go_aligned_free(ws)
-		return nil, Error(st)
+		return nil, statusToError(st)
 	}
 	in := &decoderInner{
 		handle:    h,
@@ -493,7 +519,7 @@ func NewDecoder(params StreamParams, limits *DecoderLimits) (*Decoder, error) {
 	if !in.initBatchArena() {
 		C.serval_decoder_destroy(h)
 		C.serval_go_aligned_free(ws)
-		return nil, ErrNoMemory
+		return nil, errBoxedNoMemory
 	}
 	runtime.SetFinalizer(in, (*decoderInner).close)
 	return &Decoder{inner: in}, nil
@@ -508,13 +534,13 @@ func (d *Decoder) Close() {
 
 func (d *Decoder) Reset(epoch uint64) error {
 	if d == nil || d.inner == nil {
-		return ErrInvalid
+		return errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return ErrInvalid
+		return errBoxedInvalid
 	}
 	err := checkStatus(C.serval_decoder_reset(in.handle, C.uint64_t(epoch)))
 	in.mu.Unlock()
@@ -524,13 +550,13 @@ func (d *Decoder) Reset(epoch uint64) error {
 
 func (d *Decoder) AddSource(seq uint64, data []byte, priority Priority) (Outcome, error) {
 	if d == nil || d.inner == nil {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	var ptr *C.uint8_t
 	if len(data) > 0 {
@@ -550,13 +576,13 @@ func (d *Decoder) AddSource(seq uint64, data []byte, priority Priority) (Outcome
 
 func (d *Decoder) AddRepair(wire []byte) (Outcome, error) {
 	if d == nil || d.inner == nil {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	var ptr *C.uint8_t
 	if len(wire) > 0 {
@@ -577,10 +603,10 @@ func (d *Decoder) AddRepair(wire []byte) (Outcome, error) {
 // Stops at the first negative status, returning the exact consumed prefix count alongside the Error.
 func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, error) {
 	if d == nil || d.inner == nil {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	if len(outcomes) > 0 && len(outcomes) < len(repairs) {
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	if len(repairs) == 0 {
 		return 0, nil
@@ -589,12 +615,12 @@ func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, err
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 
 	if in.batchMem == nil || in.batchCap <= 0 {
 		in.mu.Unlock()
-		return 0, ErrInvalid
+		return 0, errBoxedInvalid
 	}
 	spans := unsafe.Slice(in.cSpans, in.batchCap)
 	sts := unsafe.Slice(in.cStatuses, in.batchCap)
@@ -648,13 +674,13 @@ func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, err
 			if st < 0 {
 				in.mu.Unlock()
 				runtime.KeepAlive(in)
-				return total, Error(st)
+				return total, statusToError(st)
 			}
 		}
 		if oversizedIdx >= 0 {
 			in.mu.Unlock()
 			runtime.KeepAlive(in)
-			return total, ErrSize
+			return total, errBoxedSize
 		}
 		base += chunk
 	}
@@ -665,13 +691,13 @@ func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, err
 
 func (d *Decoder) PeekRecovered() (Packet, bool, error) {
 	if d == nil || d.inner == nil {
-		return Packet{}, false, ErrInvalid
+		return Packet{}, false, errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return Packet{}, false, ErrInvalid
+		return Packet{}, false, errBoxedInvalid
 	}
 	*in.pktScrat = C.serval_packet_t{}
 	st := C.serval_decoder_peek_recovered(in.handle, in.pktScrat)
@@ -688,18 +714,18 @@ func (d *Decoder) PeekRecovered() (Packet, bool, error) {
 	if st == C.SERVAL_EMPTY {
 		return Packet{}, false, nil
 	}
-	return Packet{}, false, Error(st)
+	return Packet{}, false, statusToError(st)
 }
 
 func (d *Decoder) PopRecovered(dst []byte) (Packet, bool, error) {
 	if d == nil || d.inner == nil {
-		return Packet{}, false, ErrInvalid
+		return Packet{}, false, errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return Packet{}, false, ErrInvalid
+		return Packet{}, false, errBoxedInvalid
 	}
 	var ptr *C.uint8_t
 	if len(dst) > 0 {
@@ -725,18 +751,18 @@ func (d *Decoder) PopRecovered(dst []byte) (Packet, bool, error) {
 	if st == C.SERVAL_EMPTY {
 		return Packet{}, false, nil
 	}
-	return pkt, false, Error(st)
+	return pkt, false, statusToError(st)
 }
 
 func (d *Decoder) Flush() error {
 	if d == nil || d.inner == nil {
-		return ErrInvalid
+		return errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return ErrInvalid
+		return errBoxedInvalid
 	}
 	st := C.serval_decoder_flush(in.handle)
 	in.mu.Unlock()
@@ -746,20 +772,20 @@ func (d *Decoder) Flush() error {
 
 func (d *Decoder) Stats() (Stats, error) {
 	if d == nil || d.inner == nil {
-		return Stats{}, ErrInvalid
+		return Stats{}, errBoxedInvalid
 	}
 	in := d.inner
 	in.mu.Lock()
 	if in.handle == nil {
 		in.mu.Unlock()
-		return Stats{}, ErrInvalid
+		return Stats{}, errBoxedInvalid
 	}
 	st := C.serval_decoder_stats(in.handle, in.stScrat)
 	cs := *in.stScrat
 	in.mu.Unlock()
 	runtime.KeepAlive(in)
 	if st != C.SERVAL_OK {
-		return Stats{}, Error(st)
+		return Stats{}, statusToError(st)
 	}
 	return Stats{
 		Recovered:    uint64(cs.recovered),

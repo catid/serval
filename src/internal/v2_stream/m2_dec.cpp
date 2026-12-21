@@ -2832,7 +2832,94 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     }
 
     uint16_t p_slot = kInvalidIdx;
+    uint16_t transient_slot_idx = 0u;
     bool rhs_already_scaled = false;
+
+    // Transactional pre-commit framing validation for any newly determined variable or back-reduced pivot
+    // when !exact_fixed_framing (zero branches/overhead on exact_fixed_framing!).
+    if (SERVAL_UNLIKELY(!dec->exact_fixed_framing)) {
+        if (nnz_free == 1u) {
+            const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
+            uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
+            fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+            if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, norm_rhs))) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
+            in_rhs = norm_rhs;
+            transient_slot_idx = dst_idx;
+            rhs_already_scaled = true;
+        }
+        const uint64_t* const vcm_chk = col_mask_ptr(dec, v_new);
+        bool flushed_for_chk = false;
+        uint8_t* const cand_rhs = scratch_slot_ptr(dec, 6u);
+        for (uint32_t ui = 0u; ui < u_words; ++ui) {
+            uint64_t pm = vcm_chk[ui];
+            const uint32_t p_base = ui << 6u;
+            while (pm != 0u) {
+                const uint32_t p = p_base + ctz64_baseline(pm);
+                pm &= (pm - 1ULL);
+                if (dec->piv_meta[p].free_nnz != nnz_free) {
+                    continue;
+                }
+                const uint32_t* const prow = rref_row_ptr(dec, p);
+                const uint32_t fac = prow[v_new];
+                if (nnz_free > 1u) {
+                    const uint64_t* const prmask = row_mask_ptr(dec, p);
+                    bool same_mask = true;
+                    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                        if (prmask[wi] != work_mask[wi]) {
+                            same_mask = false;
+                            break;
+                        }
+                    }
+                    if (!same_mask) {
+                        continue;
+                    }
+                    const Gf32MulPrecomp mul_fac(fac, tbl);
+                    bool prop = true;
+                    for (uint32_t wi = 0u; wi < v_words && prop; ++wi) {
+                        uint64_t ow = other_mask[wi];
+                        const uint32_t v_base = wi << 6u;
+                        while (ow != 0u) {
+                            const uint32_t wv = v_base + ctz64_baseline(ow);
+                            ow &= (ow - 1ULL);
+                            if (prow[wv] != mul_fac.mul(work_row[wv])) {
+                                prop = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!prop) {
+                        continue;
+                    }
+                }
+                if (!rhs_already_scaled) {
+                    const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
+                    uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
+                    fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+                    in_rhs = norm_rhs;
+                    transient_slot_idx = dst_idx;
+                    rhs_already_scaled = true;
+                }
+                if (!flushed_for_chk) {
+                    if (dec->panel_count > 0u) {
+                        flush_m2_panel(dec);
+                    }
+                    flushed_for_chk = true;
+                }
+                std::memcpy(cand_rhs, rhs_slot_ptr(dec, p), S);
+                const uint8_t* norm_src = in_rhs;
+                batch_matmul_gf32_1dst(*dec->kt, cand_rhs, &norm_src, 1u, &fac, S,
+                                       /*accumulate=*/true);
+                if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, cand_rhs))) {
+                    ++dec->stats.inconsistent_rejected;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+            }
+        }
+    }
+
     if (nnz_free > 1u) {
         p_slot = find_free_pivot_slot(dec);
         if (p_slot == kInvalidIdx) {
@@ -2896,10 +2983,13 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
             if (p_match == kInvalidIdx) {
                 return SERVAL_STATUS_CAPACITY_EXCEEDED;
             }
-            uint8_t* const norm_rhs = (in_rhs == scratch_slot_ptr(dec, 1u))
-                                          ? scratch_slot_ptr(dec, 2u)
-                                          : scratch_slot_ptr(dec, 1u);
-            fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+            uint8_t* norm_rhs = in_rhs;
+            if (!rhs_already_scaled) {
+                norm_rhs = (in_rhs == scratch_slot_ptr(dec, 1u))
+                               ? scratch_slot_ptr(dec, 2u)
+                               : scratch_slot_ptr(dec, 1u);
+                fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+            }
             uint8_t* const rec_pv = scratch_slot_ptr(dec, 0u);
             std::memcpy(rec_pv, rhs_slot_ptr(dec, p_match), S);
             const uint8_t* norm_src = norm_rhs;
@@ -2924,7 +3014,6 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
 
     // P0-B1 & P0-B2: For nnz_free == 1u, scale into adjacent L1d/L2-warm scratch_slot(1/2)
     // (strictly disjoint from in_rhs) and validate framing BEFORE mutating solver/ring state!
-    uint16_t transient_slot_idx = 0u;
     if (nnz_free == 1u) {
         if (!rhs_already_scaled) {
             const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
@@ -3453,10 +3542,9 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
 
-    // S-20: O(1 + S) direct zero-copy single-erasure fastpath when active_pivots == 0!
-    // Validate variable-length framing BEFORE committing project_expired_below so a rejected
-    // single-erasure equation never mutates active solver state (E-11).
-    if (SERVAL_LIKELY(total_unknowns == 1u && dec->active_pivots == 0u)) {
+    // S-20 & E-11: Evaluate and validate any independently determined single-erasure equation
+    // BEFORE committing irreversible project_expired_below, even when existing active pivots are present!
+    if (SERVAL_LIKELY(total_unknowns == 1u)) {
         const uint32_t mp = miss_packed[0];
         const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
         const uint16_t existing_v = static_cast<uint16_t>(mp >> 16u);
@@ -3482,9 +3570,25 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
                 }
             }
         }
-        if (SERVAL_LIKELY(coeff != 0u)) {
-            const uint32_t inv_piv = serval::gf32_inv_log_with_tables(coeff, tbl);
-            const size_t S = dec->coded_bytes;
+        if (SERVAL_UNLIKELY(coeff == 0u)) {
+            if (is_all_zero_bytes(in_rhs, dec->coded_bytes)) {
+                if (is_backward && !from_deferred) {
+                    ++dec->stats.backward_endpoints;
+                }
+                if (!dec->has_any_event || win_end > dec->high_end) {
+                    dec->has_any_event = true;
+                    dec->high_end = win_end;
+                }
+                ++dec->stats.dependent_repairs;
+                return SERVAL_STATUS_DEPENDENT_REPAIR;
+            }
+            ++dec->stats.inconsistent_rejected;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+
+        const uint32_t inv_piv = serval::gf32_inv_log_with_tables(coeff, tbl);
+        const size_t S = dec->coded_bytes;
+        if (SERVAL_LIKELY(dec->active_pivots == 0u)) {
             const uint32_t rslot = ring_slot_fast(dec, s);
             RingTag& rtag = dec->ring_tags[rslot];
             const bool can_direct_ring =
@@ -3553,6 +3657,13 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
                 dec->high_end = win_end;
             }
             return SERVAL_STATUS_OK;
+        } else if (!dec->exact_fixed_framing) {
+            uint8_t* const norm_rhs = scratch_slot_ptr(dec, 1u);
+            fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+            if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, norm_rhs))) {
+                ++dec->stats.inconsistent_rejected;
+                return SERVAL_STATUS_INCONSISTENT_EQUATION;
+            }
         }
     }
 
@@ -4963,13 +5074,6 @@ serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
             const uint32_t dst_slot = ring_slot_fast(dec, seq);
             const RingTag& dtag = dec->ring_tags[dst_slot];
             if (SERVAL_LIKELY(dtag.pinned_delivery == 0u && !(dtag.valid != 0u && dtag.seq > seq))) {
-                if (dec->cache_valid && dtag.valid != 0u) {
-                    const uint64_t old_seq = dtag.seq;
-                    if (old_seq >= dec->cache_lo && old_seq < dec->cache_hi &&
-                        bit_test(dec->cache_bits, static_cast<uint32_t>(old_seq) & dec->bit_mask)) {
-                        dec->cache_valid = false;
-                    }
-                }
                 observe_source_reorder_lag(dec, seq);
                 ring_store_framed_at_slot(dec, seq, dst_slot, raw_data, raw_bytes, write_len_header);
                 if (!dec->has_any_event || seq + 1u > dec->high_end) {
@@ -5564,7 +5668,6 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
     uint32_t* const u_vec = dec->scalar_scratch + static_cast<size_t>(2u) * dec->v_max;
     uint32_t* const v_vec = dec->scalar_scratch + static_cast<size_t>(3u) * dec->v_max;
     uint64_t* const miss_seqs = dec->panel_dirty_mask + dec->u_words;
-    uint32_t* const inv_row = panel_facs_ptr(dec);
     const uint8_t** const synd_ptrs = dec->batch_synd_ptrs;
 
     uint64_t win_end = 0u;
@@ -5718,8 +5821,10 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
     }
 
     // Step 3: Direct 8-lookup tower Cauchy inverse rows + single-pass 1-dst GEMM!
+    // R2-P0-1: Reuse y_vec (dead after Step 2 weight synthesis) for inv_row so panel_facs_ptr(dec) is untouched!
     // E-03: Never overwrite a live occupied ring slot before ALL e recovered frames pass
     // variable-length/padded framing validation (preserving zero-mutation fallback on failure!).
+    uint32_t* const inv_row = y_vec;
     auto build_inv_row = [&](uint32_t j, uint64_t sj) noexcept {
         const Gf32MulPrecomp mul_uj(u_vec[j], tbl);
         for (uint32_t r = 0u; r < e; ++r) {

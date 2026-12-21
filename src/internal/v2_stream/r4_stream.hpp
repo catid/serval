@@ -22,9 +22,10 @@
 //   - Wide-window equal-residue rank bound: for any erasure set sharing a single residue mod L that is
 //     jointly covered by every selected rolling repair row (common-support hypothesis), shifting the
 //     characteristic-2 polynomial origin preserves the 4-moment span, so repairs across B distinct bank
-//     base frequencies achieve rank at most 4 + B on that residue class (and at W = 2048, L = 85 * B = 24
-//     yields 2040 frequency rows + 4 moments = 2044 fixed-window rolling rank; arbitrary > 4 equal-residue
-//     bursts and full-window W = 2048 bursts are closed by GF(2^32) Cauchy overflow / SERVAL_TAIL rows).
+//     base frequencies achieve rank at most 4 + B on that residue class (and at W = 2048, L = 85, B = 24
+//     yields 2040 frequency rows + 4 moments = 2044 fixed-window R4 rolling rank upper bound, or + 6 moments
+//     = 2046 under six-moment R6; arbitrary > 4 equal-residue bursts and full-window W = 2048 bursts are
+//     closed by GF(2^32) Cauchy overflow / SERVAL_TAIL rows).
 
 #include <cstddef>
 #include <cstdint>

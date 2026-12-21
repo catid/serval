@@ -378,7 +378,7 @@ bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
         case 256u:
         case 512u:
         case 1024u:
-        case 2048u:  // 85 * 24 = 2040 freq rows (+4 moments = 2044 rolling ceiling; complemented by Cauchy overflow)
+        case 2048u:  // L = 85, B = 24 -> 2040 freq rows (+4 R4 moments = 2044 rolling rank upper bound, +6 R6 = 2046; complemented by Cauchy overflow)
             out.w = w;
             out.L = 85u;
             out.A = 17u;

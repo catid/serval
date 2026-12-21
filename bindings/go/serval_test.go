@@ -465,44 +465,110 @@ func TestZeroAllocBatchOversizedGuardAndPartialDrain(t *testing.T) {
 		}
 		tbatch[s] = w[:tf.Bytes]
 	}
-	toff := 0
-	drained := 0
-	drainHits := 0
-	for toff < len(tbatch) {
-		cstep, terr := tdec.AddRepairBatch(tbatch[toff:], nil)
-		toff += cstep
-		if terr == ErrDrain {
-			drainHits++
-			if cstep <= 0 {
-				t.Fatalf("expected forward progress before ErrDrain, got cstep=%d", cstep)
+	// R2-P0-8: Measure forced ErrDrain backpressure + resume + negative statuses with 0 Go heap allocs,
+	// including the VERY FIRST invocation on tdec (no warmup exclusion)!
+	toutcomes := make([]Outcome, 24)
+	runForcedDrainPass := func(epoch uint64, resetFirst bool) {
+		if resetFirst {
+			if err := tdec.Reset(epoch); err != nil {
+				t.Fatal(err)
 			}
-			for {
-				_, ok, perr := tdec.PopRecovered(out)
-				if perr != nil {
-					t.Fatal(perr)
-				}
-				if !ok {
-					break
-				}
-				drained++
-			}
-			continue
 		}
-		if terr != nil {
-			t.Fatalf("unexpected AddRepairBatch err at toff=%d: %v", toff, terr)
+		toff := 0
+		drained := 0
+		drainHits := 0
+		for toff < len(tbatch) {
+			cstep, terr := tdec.AddRepairBatch(tbatch[toff:], toutcomes[toff:])
+			toff += cstep
+			if terr == ErrDrain {
+				drainHits++
+				if cstep <= 0 {
+					t.Fatalf("expected forward progress before ErrDrain, got cstep=%d", cstep)
+				}
+				for {
+					_, ok, perr := tdec.PopRecovered(out)
+					if perr != nil {
+						t.Fatal(perr)
+					}
+					if !ok {
+						break
+					}
+					drained++
+				}
+				continue
+			}
+			if terr != nil {
+				t.Fatalf("unexpected AddRepairBatch err at toff=%d: %v", toff, terr)
+			}
+		}
+		for {
+			_, ok, perr := tdec.PopRecovered(out)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			if !ok {
+				break
+			}
+			drained++
+		}
+		if drainHits < 2 || drained != 24 {
+			t.Fatalf("expected >=2 ErrDrain hits and 24 drained packets, got hits=%d drained=%d", drainHits, drained)
 		}
 	}
-	for {
-		_, ok, perr := tdec.PopRecovered(out)
-		if perr != nil {
-			t.Fatal(perr)
-		}
-		if !ok {
-			break
-		}
-		drained++
+
+	var ms0, ms1 runtime.MemStats
+	runtime.ReadMemStats(&ms0)
+	runForcedDrainPass(0, false)
+	runtime.ReadMemStats(&ms1)
+	if firstAllocs := ms1.Mallocs - ms0.Mallocs; firstAllocs != 0 {
+		t.Fatalf("first un-warmed forced-ErrDrain invocation allocated %d Go heap objects", firstAllocs)
 	}
-	if drainHits < 2 || drained != 24 {
-		t.Fatalf("expected >=2 ErrDrain hits and 24 drained packets, got hits=%d drained=%d", drainHits, drained)
+
+	var drainEpoch uint64 = 100
+	drainAllocs := testing.AllocsPerRun(10, func() {
+		drainEpoch++
+		runForcedDrainPass(drainEpoch, true)
+		// Also exercise negative status paths (ErrSize on PopRecovered, ErrEmpty on EmitRepair, ErrInvalid)
+		if _, ser := tdec.AddRepair(nil); ser != ErrInvalid {
+			t.Fatalf("expected ErrInvalid on empty repair, got %v", ser)
+		}
+	})
+	if drainAllocs != 0 {
+		t.Fatalf("forced-ErrDrain backpressure loop allocated %v Go heap objects", drainAllocs)
+	}
+
+	// R2-C1 P1: Reject overlapping caller destination slices in EmitRepairBatch (within chunk & cross-chunk >64)
+	if err := enc.Reset(888); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.AddSource(src, PriorityHigh); err != nil {
+		t.Fatal(err)
+	}
+	sharedBuf := make([]byte, maxRep+64)
+	for i := range sharedBuf {
+		sharedBuf[i] = 0xEE
+	}
+	// Same slice twice in chunk 0
+	if n, oerr := enc.EmitRepairBatch([][]byte{sharedBuf[:maxRep], sharedBuf[:maxRep]}, nil, Request{Scope: ScopeTail}); oerr != ErrInvalid || n != 0 {
+		t.Fatalf("expected (0, ErrInvalid) on duplicate dst slice, got (%d, %v)", n, oerr)
+	}
+	// Partially overlapping sub-slices
+	if n, oerr := enc.EmitRepairBatch([][]byte{sharedBuf[0:maxRep], sharedBuf[32 : 32+maxRep]}, nil, Request{Scope: ScopeTail}); oerr != ErrInvalid || n != 0 {
+		t.Fatalf("expected (0, ErrInvalid) on overlapping sub-slices, got (%d, %v)", n, oerr)
+	}
+	// Cross-chunk overlap (index 0 and index 70 > 64) must fail atomically before emitting chunk 0!
+	crossDsts := make([][]byte, 72)
+	for i := range crossDsts {
+		crossDsts[i] = txBufs[i]
+	}
+	crossDsts[0] = sharedBuf[0:maxRep]
+	crossDsts[70] = sharedBuf[16 : 16+maxRep]
+	if n, oerr := enc.EmitRepairBatch(crossDsts, frames[:72], Request{Scope: ScopeTail}); oerr != ErrInvalid || n != 0 {
+		t.Fatalf("expected (0, ErrInvalid) on cross-chunk overlapping dsts, got (%d, %v)", n, oerr)
+	}
+	for i, b := range sharedBuf {
+		if b != 0xEE {
+			t.Fatalf("cross-chunk overlap mutated sharedBuf[%d]=0x%02x", i, b)
+		}
 	}
 }

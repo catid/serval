@@ -450,15 +450,17 @@ SPILL_INSN_NOHEX_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z][a-zA-Z0-9_.]*
 SPILL_X86_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s+<")
 SPILL_ARM64_BR_RE = re.compile(r"(?:^|[\s,])(?:0x)?([0-9a-fA-F]+)\s*<")
 SPILL_X86_VEC_REG_RE = re.compile(r"(?:^|[^a-zA-Z0-9_])%?[xyz]mm\d+\b", re.IGNORECASE)
+SlotKey = Tuple[str, int, str, int]
+
 SPILL_X86_ATT_SLOT_RE = re.compile(
-    r"(-?0x[0-9a-fA-F]+|-?\d+)?\(\s*(%rsp|%rbp)(?:\s*,\s*%[a-zA-Z0-9]+(?:\s*,\s*[1248])?)?\s*\)"
+    r"(-?0x[0-9a-fA-F]+|-?\d+)?\(\s*(%rsp|%rbp)(?:\s*,\s*(%[a-zA-Z][a-zA-Z0-9]*)(?:\s*,\s*([1248]))?)?\s*\)"
 )
 SPILL_X86_INTEL_SLOT_RE = re.compile(
-    r"\[\s*(rsp|rbp)(?:\s*\+\s*[a-zA-Z0-9]+(?:\s*\*\s*[1248])?)?\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]",
+    r"\[\s*(rsp|rbp)(?:\s*\+\s*([a-zA-Z][a-zA-Z0-9]*)(?:\s*\*\s*([1248]))?)?\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]",
     re.IGNORECASE,
 )
 SPILL_ARM64_SLOT_RE = re.compile(
-    r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?0x[0-9a-fA-F]+|-?\d+)(\s*,\s*mul\s+vl)?)?\s*\]",
+    r"\[\s*(sp|x29|fp)\s*(?:,\s*(?:#?(-?0x[0-9a-fA-F]+|-?\d+)(\s*,\s*mul\s+vl)?|([xw](?:[0-9]|[12][0-9]|30))(?:\s*,\s*(?:lsl|uxtw|sxtw|sxtx)\s*#?(\d+))?))?\s*\]",
     re.IGNORECASE,
 )
 SPILL_ARM64_QREG_RE = re.compile(r"\bq(?:[0-9]|[12][0-9]|3[01])\b", re.IGNORECASE)
@@ -484,6 +486,11 @@ def _fn_uses_frame_ptr(arch: str, fn_insns: Sequence[Tuple[int, str, str]]) -> b
                 if re.search(r"^\s*%rsp\s*,\s*%rbp\s*$", ops, re.IGNORECASE):
                     return True
                 if re.search(r"^\s*rbp\s*,\s*rsp\s*$", ops, re.IGNORECASE):
+                    return True
+            if lm in ("lea", "leaq"):
+                if re.search(r"\(\s*%rsp\b[^)]*\)\s*,\s*%rbp\s*$", ops, re.IGNORECASE):
+                    return True
+                if re.search(r"^\s*rbp\s*,\s*\[\s*rsp\b", ops, re.IGNORECASE):
                     return True
         return False
     for _, mnem, ops in fn_insns:
@@ -516,13 +523,22 @@ def _split_top_level_operands(ops: str) -> List[str]:
 X86_VEC_STORE_PREFIXES = (
     "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd",
     "movdqa", "movdqu", "movaps", "movups", "movapd", "movupd",
+    "vmovq", "movq", "vmovd", "movd", "vmovsd", "movsd", "vmovss", "movss",
+    "vmovhps", "vmovlps", "vmovhpd", "vmovlpd",
     "vextracti", "vextractf", "vpcompress", "vcompress",
 )
 
 
+def _format_slot_key(sl: SlotKey) -> str:
+    br, dp, idx, sc = sl
+    if idx:
+        return f"{br}+{idx}*{sc}{dp:+d}"
+    return f"{br}{dp:+d}"
+
+
 def _extract_x86_simd_stack_access(
     mnem: str, ops: str, allow_rbp: bool
-) -> Optional[Tuple[str, Tuple[str, int]]]:
+) -> Optional[Tuple[str, SlotKey]]:
     if not SPILL_X86_VEC_REG_RE.search(ops):
         return None
     low_mnem = mnem.lower()
@@ -534,31 +550,37 @@ def _extract_x86_simd_stack_access(
         if base == "rbp" and not allow_rbp:
             return None
         disp = _parse_spill_offset(att_m.group(1))
+        idx_reg = (att_m.group(3) or "").lower().lstrip("%")
+        scale = int(att_m.group(4)) if (idx_reg and att_m.group(4)) else (1 if idx_reg else 0)
+        slot: SlotKey = (base, disp, idx_reg, scale)
         parts = _split_top_level_operands(ops)
         if parts and SPILL_X86_ATT_SLOT_RE.search(parts[-1]):
             if low_mnem.startswith(X86_VEC_STORE_PREFIXES):
-                return ("W", (base, disp))
+                return ("W", slot)
             return None
-        return ("R", (base, disp))
+        return ("R", slot)
     intel_m = SPILL_X86_INTEL_SLOT_RE.search(ops)
     if intel_m:
         base = intel_m.group(1).lower()
         if base == "rbp" and not allow_rbp:
             return None
-        sign = intel_m.group(2) or "+"
-        disp = _parse_spill_offset(intel_m.group(3), sign)
+        idx_reg = (intel_m.group(2) or "").lower()
+        scale = int(intel_m.group(3)) if (idx_reg and intel_m.group(3)) else (1 if idx_reg else 0)
+        sign = intel_m.group(4) or "+"
+        disp = _parse_spill_offset(intel_m.group(5), sign)
+        slot = (base, disp, idx_reg, scale)
         parts = _split_top_level_operands(ops)
         if parts and SPILL_X86_INTEL_SLOT_RE.search(parts[0]):
             if low_mnem.startswith(X86_VEC_STORE_PREFIXES):
-                return ("W", (base, disp))
+                return ("W", slot)
             return None
-        return ("R", (base, disp))
+        return ("R", slot)
     return None
 
 
 def _extract_arm64_q_stack_access(
     mnem: str, ops: str, allow_fp: bool
-) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
+) -> Optional[Tuple[str, List[SlotKey]]]:
     low_mnem = mnem.lower()
     is_store = low_mnem in ("str", "stur", "stp")
     is_load = low_mnem in ("ldr", "ldur", "ldp")
@@ -577,18 +599,23 @@ def _extract_arm64_q_stack_access(
         base = "x29"
     if base == "x29" and not allow_fp:
         return None
+    idx_reg = (sm.group(4) or "").lower()
+    if idx_reg:
+        sh = int(sm.group(5)) if sm.group(5) else 0
+        slots: List[SlotKey] = [(base, 0, idx_reg, 1 << sh)]
+        return ("W" if is_store else "R", slots)
     disp = _parse_spill_offset(sm.group(2))
     is_mul_vl = bool(sm.group(3))
     if has_p:
         slot_base = f"{base}_pl" if (is_mul_vl and disp != 0) else f"{base}_p"
-        slots = [(slot_base, disp)]
+        slots = [(slot_base, disp, "", 0)]
     elif has_z and is_mul_vl and disp != 0:
-        slots = [(f"{base}_vl", disp)]
+        slots = [(f"{base}_vl", disp, "", 0)]
     elif has_q and low_mnem in ("stp", "ldp"):
         q_regs = SPILL_ARM64_QREG_RE.findall(ops)
-        slots = [(base, disp), (base, disp + 16)] if len(q_regs) >= 2 else [(base, disp)]
+        slots = [(base, disp, "", 0), (base, disp + 16, "", 0)] if len(q_regs) >= 2 else [(base, disp, "", 0)]
     else:
-        slots = [(base, disp)]
+        slots = [(base, disp, "", 0)]
     return ("W" if is_store else "R", slots)
 
 
@@ -663,13 +690,27 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             return False
 
         nat_loops = [(lo_a, hi_a) for lo_a, hi_a in set(loops) if _is_natural_loop(lo_a, hi_a)]
-        inner_loops = [
-            (lo_a, hi_a)
-            for lo_a, hi_a in nat_loops
-            if not any((lo2, hi2) != (lo_a, hi_a) and lo_a <= lo2 and hi2 <= hi_a for lo2, hi2 in nat_loops)
-        ]
+        fn_accesses: List[Tuple[int, str, str, List[SlotKey], str]] = []
+        fn_writes_by_slot: Dict[SlotKey, List[Tuple[int, str, str]]] = {}
+        for a, mn, ops in fn_insns:
+            if arch == "x86_64":
+                acc = _extract_x86_simd_stack_access(mn, ops, allow_rbp=uses_fp)
+                if acc is not None:
+                    rw, sl = acc
+                    fn_accesses.append((a, mn, ops, [sl], rw))
+                    if rw == "W":
+                        fn_writes_by_slot.setdefault(sl, []).append((a, mn, ops))
+            else:
+                acc_a = _extract_arm64_q_stack_access(mn, ops, allow_fp=uses_fp)
+                if acc_a is not None:
+                    rw, sls = acc_a
+                    fn_accesses.append((a, mn, ops, sls, rw))
+                    if rw == "W":
+                        for sl in sls:
+                            fn_writes_by_slot.setdefault(sl, []).append((a, mn, ops))
+
         seen: Set[Tuple[int, str]] = set()
-        for lo, hi in sorted(inner_loops):
+        for lo, hi in sorted(nat_loops):
             has_call = any(
                 (arch == "x86_64" and mn.lower() in ("call", "callq"))
                 or (arch == "arm64" and mn.lower() in ("bl", "blr"))
@@ -678,36 +719,32 @@ def detect_hot_loop_simd_spills_in_asm(asm_text: str, obj_label: str, arch: str)
             )
             if has_call:
                 continue
-            w_slots: Set[Tuple[str, int]] = set()
-            r_slots: Set[Tuple[str, int]] = set()
-            cands: List[Tuple[int, str, str, List[Tuple[str, int]], str]] = []
-            for a, mn, ops in fn_insns:
-                if not (lo <= a <= hi):
-                    continue
-                if arch == "x86_64":
-                    acc = _extract_x86_simd_stack_access(mn, ops, allow_rbp=uses_fp)
-                    if acc is not None:
-                        rw, sl = acc
-                        (w_slots if rw == "W" else r_slots).add(sl)
-                        cands.append((a, mn, ops, [sl], rw))
-                else:
-                    acc_a = _extract_arm64_q_stack_access(mn, ops, allow_fp=uses_fp)
-                    if acc_a is not None:
-                        rw, sls = acc_a
+            r_slots: Set[SlotKey] = set()
+            loop_cands: List[Tuple[int, str, str, List[SlotKey], str]] = []
+            for a, mn, ops, sls, rw in fn_accesses:
+                if lo <= a <= hi:
+                    loop_cands.append((a, mn, ops, sls, rw))
+                    if rw == "R":
                         for sl in sls:
-                            (w_slots if rw == "W" else r_slots).add(sl)
-                        cands.append((a, mn, ops, sls, rw))
-            spilled = w_slots & r_slots
+                            r_slots.add(sl)
+            spilled = {sl for sl in r_slots if sl in fn_writes_by_slot}
             if not spilled:
                 continue
-            for a, mn, ops, sls, rw in cands:
+            for sl in sorted(spilled):
+                for aw, mnw, opsw in fn_writes_by_slot[sl]:
+                    if not (lo <= aw <= hi) and (aw, "W") not in seen:
+                        seen.add((aw, "W"))
+                        findings.append(
+                            f"{obj_label}:{cur_func} preheader/outer-spill for hot-loop [0x{lo:x}..0x{hi:x}] "
+                            f"{arch} SIMD spill W [{_format_slot_key(sl)}] at 0x{aw:x}: {mnw} {opsw}"
+                        )
+            for a, mn, ops, sls, rw in loop_cands:
                 hit = [sl for sl in sls if sl in spilled]
                 if hit and (a, rw) not in seen:
                     seen.add((a, rw))
-                    br, dp = hit[0]
                     findings.append(
                         f"{obj_label}:{cur_func} hot-loop [0x{lo:x}..0x{hi:x}] {arch} SIMD spill "
-                        f"{rw} [{br}{dp:+d}] at 0x{a:x}: {mn} {ops}"
+                        f"{rw} [{_format_slot_key(hit[0])}] at 0x{a:x}: {mn} {ops}"
                     )
 
     for raw_ln in asm_text.splitlines():
@@ -1712,15 +1749,13 @@ def run_audit(args: argparse.Namespace) -> int:
                 allow_sha3=(tier == "NEON_SHA3"),
                 is_simd_leaf=(tier != "BASELINE"),
             )
-            if tier in ("NEON", "NEON_SHA3"):
-                audit_simd_hot_loop_spills(obj, "arm64", errors)
+            audit_simd_hot_loop_spills(obj, "arm64", errors)
         else:
             if tier in ("NEON", "NEON_SHA3"):
                 errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
                 continue
             insns, _ = audit_object(obj, tier, errors, args.verbose)
-            if tier != "BASELINE":
-                audit_simd_hot_loop_spills(obj, "x86_64", errors)
+            audit_simd_hot_loop_spills(obj, "x86_64", errors)
         total_insns += insns
         rel_obj_parts = obj.relative_to(build_dir).parts
         if len(rel_obj_parts) >= 2 and rel_obj_parts[0] == "CMakeFiles" and rel_obj_parts[1].endswith(".dir"):
@@ -2072,6 +2107,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise RuntimeError("zmm_idx_spill_asm (indexed %rsp) failed open!")
                 if not detect_hot_loop_simd_spills_in_asm(xmm_spill_asm, "xmm_bad.o", "x86_64"):
                     raise RuntimeError("xmm_spill_asm (16-reg XMM) failed open!")
+                prehdr_lea_rbp_spill_asm = (
+                    "0000000000000000 <kern_prehdr_lea_rbp>:\n"
+                    "   0: 48 8d a4 24 80 00 00 00 lea    0x80(%rsp),%rbp\n"
+                    "   8: c5 f9 7f 95 80 fb ff ff vmovdqa %xmm2,-0x480(%rbp)\n"
+                    "  10: c4 e2 71 00 8d 80 fb ff ff vpshufb -0x480(%rbp),%xmm1,%xmm1\n"
+                    "  19: 48 ff c8              dec    %rax\n"
+                    "  1c: 75 f2                 jne    10 <kern_prehdr_lea_rbp+0x10>\n"
+                    "  1e: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(prehdr_lea_rbp_spill_asm, "prehdr_bad.o", "x86_64"):
+                    raise RuntimeError("prehdr_lea_rbp_spill_asm (preheader store + lea %rbp + loop reload) failed open!")
+                intel_distinct_disp_clean_asm = (
+                    "0000000000000000 <kern_intel_disjoint>:\n"
+                    "   0: c5 f9 7f 44 24 40     vmovdqa [rsp + 0x40],xmm0\n"
+                    "  10: c5 f1 ef 4c 24 80     vpxor  xmm1,xmm1,[rsp + 0x80]\n"
+                    "  16: 48 ff c8              dec    rax\n"
+                    "  19: 75 f5                 jne    10 <kern_intel_disjoint+0x10>\n"
+                    "  1b: c3                    ret\n"
+                )
+                if detect_hot_loop_simd_spills_in_asm(intel_distinct_disp_clean_asm, "intel_ok.o", "x86_64"):
+                    raise RuntimeError("intel_distinct_disp_clean_asm falsely collided [rsp + 0x40] with [rsp + 0x80]!")
+                intel_prehdr_spill_asm = (
+                    "0000000000000000 <kern_intel_prehdr>:\n"
+                    "   0: c5 f9 7f 44 24 40     vmovdqa [rsp + 0x40],xmm0\n"
+                    "  10: c5 f1 ef 4c 24 40     vpxor  xmm1,xmm1,[rsp + 0x40]\n"
+                    "  16: 48 ff c8              dec    rax\n"
+                    "  19: 75 f5                 jne    10 <kern_intel_prehdr+0x10>\n"
+                    "  1b: c3                    ret\n"
+                )
+                if not detect_hot_loop_simd_spills_in_asm(intel_prehdr_spill_asm, "intel_bad.o", "x86_64"):
+                    raise RuntimeError("intel_prehdr_spill_asm failed open on [rsp + 0x40]!")
+                idx_distinct_clean_asm = (
+                    "0000000000000000 <kern_idx_disjoint>:\n"
+                    "   0: c5 f9 7f 44 c4 40     vmovdqa %xmm0,0x40(%rsp,%rax,8)\n"
+                    "  10: c5 f1 ef 4c cc 40     vpxor  0x40(%rsp,%rcx,8),%xmm1,%xmm1\n"
+                    "  16: 48 ff c8              dec    %rax\n"
+                    "  19: 75 f5                 jne    10 <kern_idx_disjoint+0x10>\n"
+                    "  1b: c3                    ret\n"
+                )
+                if detect_hot_loop_simd_spills_in_asm(idx_distinct_clean_asm, "idx_ok.o", "x86_64"):
+                    raise RuntimeError("idx_distinct_clean_asm falsely collided distinct index registers!")
                 for x_tier in ("BASELINE", "SSSE3", "AVX128", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"):
                     if check_instruction(x_tier, [0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00], "pclmulqdq", "pclmulqdq $0x0,%xmm1,%xmm0") is None:
                         raise RuntimeError(f"check_instruction({x_tier}) failed open on pclmulqdq!")

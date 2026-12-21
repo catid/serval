@@ -1135,7 +1135,7 @@ inline void neon_matmul_gf16_run_panel(uint8_t* d0[Rows],
     Mat16Col<Rows> cols[kMatmulSrcBatch];
     uint32_t num_active = 0u;
     for (uint32_t j = 0u; j < ccnt; ++j) {
-        Mat16Col<Rows> mc{};
+        Mat16Col<Rows>& mc = cols[num_active];
         mc.col = static_cast<uint8_t>(j);
         uint16_t any = 0u;
         for (int r = 0; r < Rows; ++r) {
@@ -1149,7 +1149,7 @@ inline void neon_matmul_gf16_run_panel(uint8_t* d0[Rows],
             any = static_cast<uint16_t>(any | c);
         }
         if (any != 0u) {
-            cols[num_active++] = mc;
+            ++num_active;
         }
     }
     if (num_active == 0u) {

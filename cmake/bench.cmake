@@ -28,6 +28,7 @@ if(SERVAL_BUILD_BENCHMARKS AND
     if(TARGET serval_shared)
         target_link_libraries(bench_serval PRIVATE serval_shared Threads::Threads ${CMAKE_DL_LIBS})
     else()
+        target_compile_definitions(bench_serval PRIVATE SERVAL_BENCH_STATIC_DIRECT=1)
         target_link_libraries(bench_serval PRIVATE serval::serval Threads::Threads ${CMAKE_DL_LIBS})
     endif()
 endif()

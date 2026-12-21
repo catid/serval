@@ -138,8 +138,7 @@ static bool resolve_sym(FnPtr* out, const char* name) {
 #endif
 }
 
-static bool init_bench_serval_api() {
-#if defined(_WIN32)
+[[maybe_unused]] static bool bind_direct_head_serval_api() {
     g_bapi.is_legacy = false;
     g_bapi.fn_active_isa = &serval_active_isa;
     g_bapi.fn_isa_supported = &serval_isa_supported;
@@ -155,9 +154,20 @@ static bool init_bench_serval_api() {
     g_bapi.mod_dec_add_repair = &serval_decoder_add_repair;
     g_bapi.mod_dec_pop_recovered = &serval_decoder_pop_recovered;
     return true;
+}
+
+static bool init_bench_serval_api() {
+#if defined(_WIN32)
+    return bind_direct_head_serval_api();
 #else
-    if (!resolve_sym(&g_bapi.fn_active_isa, "serval_active_isa") ||
-        !resolve_sym(&g_bapi.fn_isa_supported, "serval_isa_supported") ||
+    if (!resolve_sym(&g_bapi.fn_active_isa, "serval_active_isa")) {
+#if defined(SERVAL_BENCH_STATIC_DIRECT)
+        return bind_direct_head_serval_api();
+#else
+        return false;
+#endif
+    }
+    if (!resolve_sym(&g_bapi.fn_isa_supported, "serval_isa_supported") ||
         !resolve_sym(&g_bapi.fn_status_string, "serval_status_string") ||
         !resolve_sym(&g_bapi.fn_enc_reset, "serval_encoder_reset") ||
         !resolve_sym(&g_bapi.fn_dec_reset, "serval_decoder_reset")) {
@@ -1579,9 +1589,20 @@ static int run_sweep_m2_mt_cold(const CliConfig& cfg,
     return rc;
 }
 
+static bool is_wave4_only_r4_window(uint32_t w) {
+    return (w == 256u || w == 512u || w == 2048u);
+}
+
 static int run_sweep_m2(const CliConfig& cfg) {
     if (cfg.s < 4u || (cfg.s % 4u) != 0u) {
         std::fprintf(stderr, "[ERROR] m2 requires --s >= 4 and multiple of 4 (got %u)\n", cfg.s);
+        return 2;
+    }
+    if (g_bapi.is_legacy && is_wave4_only_r4_window(cfg.w)) {
+        std::fprintf(stderr,
+                     "[ERROR] m2 legacy pre-SERVAL_1.0 ABI has no rolling R4 profile for --w %u "
+                     "(supported legacy rolling windows: 64|128|1024|4096|8192|16384)\n",
+                     cfg.w);
         return 2;
     }
 
@@ -2612,6 +2633,8 @@ static void r4_mt_worker_run(void* raw_arg) {
                 serval_packet_t pkt{};
                 if (rc == 0 &&
                     (b_encoder_emit_repair(encs[0], &req, wire_buf, pkt_bytes + 64u, &f1) != SERVAL_OK ||
+                     f1.bytes != pkt_bytes + 8u ||
+                     (wire_buf[0] & 0x80u) != 0u ||
                      b_decoder_add_repair(rx_dec, f1.end, wire_buf, f1.bytes) != SERVAL_OK ||
                      b_decoder_pop_recovered(rx_dec, pop_tmp, pkt_bytes, &pkt) != SERVAL_OK ||
                      pkt.seq != 0u || pkt.bytes != pkt_bytes ||
@@ -2732,6 +2755,13 @@ static int run_sweep_r4(const CliConfig& cfg) {
     const uint32_t L_period = r4_period_for_w(cfg.w);
     if (L_period == 0u) {
         std::fprintf(stderr, "[ERROR] r4 unsupported --w %u (expected 64|128|256|512|1024|2048|4096|8192|16384)\n", cfg.w);
+        return 2;
+    }
+    if (g_bapi.is_legacy && is_wave4_only_r4_window(cfg.w)) {
+        std::fprintf(stderr,
+                     "[ERROR] r4 legacy pre-SERVAL_1.0 ABI has no rolling R4 profile for --w %u "
+                     "(supported legacy rolling windows: 64|128|1024|4096|8192|16384)\n",
+                     cfg.w);
         return 2;
     }
 

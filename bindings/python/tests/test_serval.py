@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import gc
 import itertools
-import tracemalloc
 import weakref
 
 import pytest
@@ -182,6 +182,8 @@ def test_s10_code_seed_byte_length_and_buffer_fallback() -> None:
     reason="CPython PyObject_GetBuffer zero-copy fastpath inactive on fallback runtimes",
 )
 def test_zero_payload_copy_on_immutable_bytes_and_readonly_memoryview() -> None:
+    import tracemalloc
+
     params = serval.StreamParams(
         window_packets=64,
         max_packet_bytes=16384,
@@ -242,6 +244,7 @@ def test_batch_partial_done_close_release_and_int_validation() -> None:
     enc.close()
     dec.close()
     assert enc._ws_raw is None and dec._ws_raw is None
+    gc.collect()
     assert ws_ref() is None
 
     with serval.Encoder(params) as enc2, serval.Decoder(params) as dec2:

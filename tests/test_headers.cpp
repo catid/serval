@@ -268,6 +268,114 @@ void test_cpp_raii_reentrancy_self_move_and_zero_byte_priority() {
         CHECK(handler.nested_repair == SERVAL_INVALID);
         CHECK(handler.nested_reset == SERVAL_INVALID);
         CHECK(!static_cast<bool>(dec));
+
+        // 2b. R2-P0-3a: Direct C serval_decoder_add_repair(dec.raw(), ...) bypassing Decoder::add_repair,
+        //     calling dec.destroy() inside callback AND reading payload after dec.destroy()!
+        struct DirectRawDestroyHandler {
+            serval::Decoder* dec = nullptr;
+            uint32_t fired = 0u;
+            uint8_t first_byte_after_destroy = 0u;
+            void operator()(serval::Packet pkt, std::span<const uint8_t> payload) noexcept {
+                ++fired;
+                CHECK(pkt.seq == 0u && payload.size() == 16u);
+                dec->destroy();
+                first_byte_after_destroy = payload[0];
+            }
+        } raw_handler;
+        serval::DecoderLimits lim_raw{};
+        serval::bind_recovered_callback(lim_raw, raw_handler);
+        serval::Decoder dec_raw(params, lim_raw);
+        CHECK(dec_raw);
+        raw_handler.dec = &dec_raw;
+        CHECK(serval_decoder_add_repair(dec_raw.raw(), wire, frame->bytes) == SERVAL_INVALID);
+        CHECK(raw_handler.fired == 1u && raw_handler.first_byte_after_destroy == static_cast<uint8_t>('r'));
+        CHECK(!static_cast<bool>(dec_raw));
+
+        // 2c. R2-P0-3b: Actual ~Decoder() + ~AlignedArena() destruction (std::optional<Decoder>::reset())
+        //     inside on_recovered, via BOTH direct C raw() and C++ add_repair()!
+        for (int via_cpp = 0; via_cpp < 2; ++via_cpp) {
+            std::optional<serval::Decoder> opt_dec;
+            uint32_t opt_fired = 0u;
+            uint8_t opt_byte = 0u;
+            auto opt_cb = [&](serval::Packet pkt, std::span<const uint8_t> payload) noexcept {
+                ++opt_fired;
+                CHECK(pkt.seq == 0u && payload.size() == 16u);
+                opt_dec.reset();
+                opt_byte = payload[1];
+            };
+            serval::DecoderLimits lim_opt{};
+            serval::bind_recovered_callback(lim_opt, opt_cb);
+            opt_dec.emplace(params, lim_opt);
+            CHECK(opt_dec.has_value() && static_cast<bool>(*opt_dec));
+            const serval::Status ost = via_cpp
+                ? opt_dec->add_repair({wire, frame->bytes})
+                : serval_decoder_add_repair(opt_dec->raw(), wire, frame->bytes);
+            CHECK(ost == SERVAL_INVALID);
+            CHECK(!opt_dec.has_value());
+            CHECK(opt_fired == 1u && opt_byte == static_cast<uint8_t>('e'));
+        }
+
+        // 2d. R2-A3 P1-1 & P1-2: const lambda, overloaded lvalue-noexcept functor, lvalue function-pointer,
+        struct OverloadedLvalueCb {
+            uint32_t hits = 0u;
+            void operator()(serval::Packet&, const std::span<const uint8_t>&) noexcept { ++hits; }
+            void operator()(serval::Packet&&, std::span<const uint8_t>&&) { ++hits; }
+        } ov_cb;
+        serval::DecoderLimits lim_ov{};
+        serval::bind_recovered_callback(lim_ov, ov_cb);
+        {
+            serval::Decoder d_ov(params, lim_ov);
+            CHECK(d_ov.add_repair({wire, frame->bytes}) == SERVAL_OK && ov_cb.hits == 1u);
+        }
+        // Also test const lambda, lvalue function-pointer,
+        //     and compile-time free function bind_recovered_callback<&fn>!
+        static uint32_t g_free_hits = 0u;
+        struct FreeCbHolder {
+            static void on_pkt(serval::Packet pkt, std::span<const uint8_t> sp) noexcept {
+                if (pkt.seq == 0u && sp.size() == 16u) {
+                    ++g_free_hits;
+                }
+            }
+        };
+        uint32_t const_hits = 0u;
+        const auto const_lambda = [&const_hits](serval::Packet pkt, std::span<const uint8_t> sp) noexcept {
+            if (pkt.seq == 0u && sp.size() == 16u) {
+                ++const_hits;
+            }
+        };
+        serval::DecoderLimits lim_const{};
+        serval::bind_recovered_callback(lim_const, const_lambda);
+        {
+            serval::Decoder d_const(params, lim_const);
+            CHECK(d_const.add_repair({wire, frame->bytes}) == SERVAL_OK && const_hits == 1u);
+        }
+        auto fn_ptr_obj = &FreeCbHolder::on_pkt;
+        serval::DecoderLimits lim_fp{};
+        serval::bind_recovered_callback(lim_fp, fn_ptr_obj);
+        {
+            serval::Decoder d_fp(params, lim_fp);
+            CHECK(d_fp.add_repair({wire, frame->bytes}) == SERVAL_OK && g_free_hits == 1u);
+        }
+        serval::DecoderLimits lim_nttp{};
+        serval::bind_recovered_callback<&FreeCbHolder::on_pkt>(lim_nttp);
+        {
+            serval::Decoder d_nttp(params, lim_nttp);
+            CHECK(d_nttp.add_repair({wire, frame->bytes}) == SERVAL_OK && g_free_hits == 2u);
+        }
+
+        // 2e. R2-A3 P1-3: C++ undersized out_frames / out_statuses with aliased progress reference -> ZERO mutation!
+        serval::MutSpan msp[2] = {{wire, sizeof(wire)}, {wire, sizeof(wire)}};
+        const size_t saved_m0 = msp[0].bytes;
+        serval::Frame short_fr[1]{};
+        CHECK(enc.emit_repair_batch(msp, short_fr, *reinterpret_cast<size_t*>(&msp[0].bytes)) == SERVAL_INVALID);
+        CHECK(msp[0].bytes == saved_m0);
+
+        serval::Decoder d_batch(params);
+        serval::Span rsp[2] = {{wire, frame->bytes}, {wire, frame->bytes}};
+        const size_t saved_r0 = rsp[0].bytes;
+        serval::Status short_st[1]{};
+        CHECK(d_batch.add_repair_batch(rsp, *reinterpret_cast<size_t*>(&rsp[0].bytes), short_st) == SERVAL_INVALID);
+        CHECK(rsp[0].bytes == saved_r0);
     }
 }
 

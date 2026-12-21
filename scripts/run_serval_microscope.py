@@ -1463,6 +1463,17 @@ def parse_and_validate_v2_output(
             parsed[k] = val
     if "threads" in parsed and parsed["threads"] != case.threads:
         return None, f"threads mismatch: got {parsed['threads']}, expected {case.threads}"
+    expected_cold = "--cold" in case.extra_args
+    expected_cache_regime = "Cold_SFU_32x" if expected_cold else "L1_L2_warm"
+    expected_spt = 32 if expected_cold else 1
+    if "cache_regime" in parsed and parsed["cache_regime"] != expected_cache_regime:
+        return None, (
+            f"cache_regime mismatch: got {parsed['cache_regime']!r}, expected {expected_cache_regime!r}"
+        )
+    if "streams_per_thread" in parsed and parsed["streams_per_thread"] != expected_spt:
+        return None, (
+            f"streams_per_thread mismatch: got {parsed['streams_per_thread']}, expected {expected_spt}"
+        )
 
     if parsed["suite"] != expected_suite:
         return None, f"suite mismatch: got {parsed['suite']!r}, expected {expected_suite!r}"
@@ -1892,27 +1903,45 @@ def build_microscope_cases(
     return cases
 
 
+def resolve_case_tool_binary(
+    tool: str,
+    build_dir: pathlib.Path,
+    competitors_dir: pathlib.Path,
+) -> pathlib.Path:
+    if tool in ("bench_serval", "bench_serval_v2"):
+        cand_b = build_dir / "bench_serval"
+        if cand_b.is_file():
+            return cand_b.resolve()
+        cand_v2 = build_dir / "bench_serval_v2"
+        if cand_v2.is_file():
+            return cand_v2.resolve()
+        return cand_b.resolve()
+    if tool == "bench_rateless":
+        return (build_dir / "bench_rateless").resolve()
+    if tool == "bench_siamese":
+        return (competitors_dir / "mode2" / "bench_siamese").resolve()
+    raise ValueError(f"Unknown tool: {tool}")
+
+
 def build_command_for_case(
     case: ServalBenchCase,
     build_dir: pathlib.Path,
     competitors_dir: pathlib.Path,
     attempt_dir: pathlib.Path,
 ) -> List[str]:
-    if case.tool == "bench_serval_v2":
-        cand_b = build_dir / "bench_serval"
-        if not cand_b.is_file():
-            cand_b = build_dir / "bench_serval_v2"
-        return [str(cand_b.resolve()), *case.extra_args]
+    bin_path = str(resolve_case_tool_binary(case.tool, build_dir, competitors_dir))
+    if case.tool in ("bench_serval", "bench_serval_v2"):
+        return [bin_path, *case.extra_args]
     if case.tool == "bench_rateless":
         return [
-            str((build_dir / "bench_rateless").resolve()),
+            bin_path,
             *case.extra_args,
             "--csv-dir",
             str(attempt_dir.resolve()),
         ]
     if case.tool == "bench_siamese":
         return [
-            str((competitors_dir / "mode2" / "bench_siamese").resolve()),
+            bin_path,
             *case.extra_args,
             "--progressive-out",
             str((attempt_dir / "siamese_progressive.csv").resolve()),
@@ -2460,6 +2489,42 @@ def run_self_test() -> int:
     _, err_r4c = parse_and_validate_v2_output(bad_r4_comb, by_id["r4_W1024_S1408_default_c4_avx2_gfni"])
     _require(err_r4c is not None, "R4 inconsistent combined_ns must be rejected")
 
+    # Verify optional cache_regime / streams_per_thread cross-checks + resolve_case_tool_binary parity
+    good_r4_meta = (
+        "bench_serval suite=r4 isa=avx2_gfni law=default W=1024 S=1408 cadence=4 "
+        "threads=1 cache_regime=L1_L2_warm streams_per_thread=1 "
+        "rollovers_req=300 rollovers_done=300 enc_ws=1718080 emits=25500 add_total=102000 late_rx_n=16 "
+        "add_p50_ns=140.0 add_p99_ns=210.0 add_mean_ns=145.00 "
+        "copy_p50_ns=28.0 copy_mean_ns=29.00 add_minus_copy_p50_ns=112.0 "
+        "emit_p50_ns=820.0 emit_p90_ns=860.0 emit_p99_ns=890.0 emit_max_ns=930.0 emit_mean_ns=825.00 "
+        "combined_ns=351.25 late_rx_p50_ns=0.0 late_rx_p99_ns=0.0 agg_gbs=9.7100 verified=1\n"
+    )
+    m_meta, err_meta = parse_and_validate_v2_output(good_r4_meta, by_id["r4_W1024_S1408_default_c4_avx2_gfni"])
+    _require(err_meta is None and m_meta is not None, f"valid modern bench_serval metadata rejected: {err_meta}")
+    _, err_bad_cr = parse_and_validate_v2_output(
+        good_r4_meta.replace("cache_regime=L1_L2_warm", "cache_regime=Cold_SFU_32x"),
+        by_id["r4_W1024_S1408_default_c4_avx2_gfni"],
+    )
+    _require(err_bad_cr is not None and "cache_regime mismatch" in err_bad_cr, "cache_regime mismatch must fail")
+    _, err_bad_spt = parse_and_validate_v2_output(
+        good_r4_meta.replace("streams_per_thread=1", "streams_per_thread=32"),
+        by_id["r4_W1024_S1408_default_c4_avx2_gfni"],
+    )
+    _require(err_bad_spt is not None and "streams_per_thread mismatch" in err_bad_spt, "streams_per_thread mismatch must fail")
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="serval_micro_selftest_") as _td:
+        _bd = pathlib.Path(_td) / "build"
+        _cd = pathlib.Path(_td) / "comp"
+        _bd.mkdir()
+        _cd.mkdir()
+        (_bd / "bench_serval").write_text("")
+        _p_cur = resolve_case_tool_binary("bench_serval_v2", _bd, _cd)
+        _require(_p_cur.name == "bench_serval" and _p_cur.is_file(), "must resolve bench_serval for live build")
+        (_bd / "bench_serval").unlink()
+        (_bd / "bench_serval_v2").write_text("")
+        _p_leg = resolve_case_tool_binary("bench_serval_v2", _bd, _cd)
+        _require(_p_leg.name == "bench_serval_v2" and _p_leg.is_file(), "must fall back to bench_serval_v2")
+
     r4_recs_full: List[Dict[str, Any]] = []
     for cad in R4_ANCHOR_CADENCES:
         r4_recs_full.append(_mk_r4_rec("avx2_gfni", "default", cad, 195.0, 800.0))
@@ -2716,11 +2781,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     needed_tools = {c.tool for c in cases}
     for tool in sorted(needed_tools):
-        p = (
-            (args.competitors_dir / "mode2" / "bench_siamese").resolve()
-            if tool == "bench_siamese"
-            else (args.build_dir / tool).resolve()
-        )
+        p = resolve_case_tool_binary(tool, args.build_dir, args.competitors_dir)
         if not p.is_file():
             print(f"ERROR: required binary not found: {p}", file=sys.stderr)
             return 1

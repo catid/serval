@@ -1805,6 +1805,9 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
                 const uint32_t half = 1u << k;
                 const uint8_t ck = flag_unk_coeff[k];
                 for (uint32_t j = 0u; j < half; ++j) {
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+r"(j));
+#endif
                     span_xor[half + j] = static_cast<uint8_t>(span_xor[j] ^ ck);
                 }
             }
@@ -2509,13 +2512,13 @@ serval_status_t t32_encoder_emit_repair(T32Encoder* enc,
     if (enc->t_count == 0u) {
         return SERVAL_STATUS_NEED_MORE_PACKETS;
     }
-    if (out_cap < kT32WireBytes) {
-        *out_written = kT32WireBytes;
-        return SERVAL_STATUS_INVALID_SIZE;
-    }
     const uint32_t lbl = static_cast<uint32_t>(repair_ord & 127u);
     if (enc->endpoint_emits >= 128u || bit128_test(enc->endpoint_labels, lbl)) {
         return SERVAL_STATUS_EXHAUSTED;
+    }
+    if (out_cap < kT32WireBytes) {
+        *out_written = kT32WireBytes;
+        return SERVAL_STATUS_INVALID_SIZE;
     }
 
     const uint64_t win_end = enc->next_seq;
@@ -3159,51 +3162,28 @@ serval_status_t t32_decoder_add_repair(T32Decoder* dec,
 }
 
 serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
+                                            uint64_t newest_seq,
                                             const uint8_t* wire_data,
                                             size_t wire_bytes) noexcept {
-    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kT32DecMagicTag || wire_data == nullptr)) {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kT32DecMagicTag ||
+                        wire_data == nullptr ||
+                        newest_seq == std::numeric_limits<uint64_t>::max())) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (SERVAL_UNLIKELY(wire_bytes != kT32WireBytes)) {
         return SERVAL_STATUS_INVALID_SIZE;
     }
-    if ((wire_data[0] & 0x80u) == 0u) {
+    ByteSpan sp_ws{}, sp_in{};
+    if (SERVAL_UNLIKELY(!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
+                        !make_span(wire_data, wire_bytes, sp_in) ||
+                        spans_overlap(sp_ws, sp_in))) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if ((wire_data[0] & 0x80u) == 0u ||
+        wire_data[1] != static_cast<uint8_t>((newest_seq + 1u) & 0xFFu)) {
         ++dec->stats.inconsistent_rejected;
         return SERVAL_STATUS_INCONSISTENT_EQUATION;
     }
-    const uint8_t end_lo8 = wire_data[1];
-    uint64_t win_end = 0u;
-    if (!dec->has_any_event) {
-        const uint64_t base_end = dec->opts.source_id;
-        const uint32_t udelta =
-            static_cast<uint32_t>(static_cast<uint8_t>(end_lo8 - static_cast<uint8_t>(base_end & 0xFFu)));
-        const uint64_t fwd = (udelta == 0u) ? 256ULL : static_cast<uint64_t>(udelta);
-        if (fwd > 128ULL || std::numeric_limits<uint64_t>::max() - base_end < fwd) {
-            ++dec->stats.inconsistent_rejected;
-            return SERVAL_STATUS_INCONSISTENT_EQUATION;
-        }
-        win_end = base_end + fwd;
-    } else {
-        const uint64_t ref_end = dec->high_end;
-        const uint32_t udelta =
-            static_cast<uint32_t>(static_cast<uint8_t>(end_lo8 - static_cast<uint8_t>(ref_end & 0xFFu)));
-        if (udelta <= 128u) {
-            const uint64_t fwd = static_cast<uint64_t>(udelta);
-            if (std::numeric_limits<uint64_t>::max() - ref_end < fwd) {
-                ++dec->stats.inconsistent_rejected;
-                return SERVAL_STATUS_INCONSISTENT_EQUATION;
-            }
-            win_end = ref_end + fwd;
-        } else {
-            const uint64_t back = static_cast<uint64_t>(256u - udelta);
-            if (ref_end <= back) {
-                ++dec->stats.inconsistent_rejected;
-                return SERVAL_STATUS_INCONSISTENT_EQUATION;
-            }
-            win_end = ref_end - back;
-        }
-    }
-    const uint64_t newest_seq = win_end - 1u;
     const uint64_t lbl = static_cast<uint64_t>(wire_data[0] & 0x7Fu);
     bool deferred = false;
     const serval_status_t st = ingest_t32_repair_core(

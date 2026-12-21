@@ -1764,7 +1764,7 @@ struct V2UepPair {
         serval_stream_params_default(&eparams);
         serval_decoder_limits_default(&dlim);
         const uint32_t eff_w = prefer_gf8 ? std::clamp(w, 16u, 224u) : std::max(241u, std::min(w, 256u));
-        is_gf8_mode = (eff_w <= 224u);
+        is_gf8_mode = prefer_gf8 || (eff_w <= 240u);
         eparams.epoch = epoch;
         eparams.window_packets = eff_w;
         eparams.max_packet_bytes = max_pkt_b;
@@ -1772,7 +1772,9 @@ struct V2UepPair {
         eparams.framing = SERVAL_VARLEN;
         dlim.max_active_erasures = std::min(u_cap_override, eff_w);
         dlim.reorder_packets = 32u;
-        dlim.pending_repairs = 32u;
+        const uint32_t max_q = (is_gf8_mode && eff_w <= 240u) ? ((240u - eff_w) / 2u) : 32u;
+        const uint32_t q_cap = std::min(32u, max_q);
+        dlim.pending_repairs = (q_cap == 0u) ? SERVAL_NONE : q_cap;
 
         if (serval_plan(&eparams, &dlim, &plan) != SERVAL_OK) {
             std::fprintf(stderr, "[FATAL] Priority UEP serval_plan(W=%u) failed\n", eff_w);
@@ -2496,6 +2498,11 @@ TrialOutcome run_trial_t10_framing(
         if (qst == SERVAL_CAPACITY) {
             out.capacity_exceeded_events += 1u;
             return 0u;
+        }
+        if (qst < 0 && qst != SERVAL_SIZE && qst != SERVAL_EXHAUSTED && qst != SERVAL_EMPTY) {
+            std::fprintf(stderr, "[FATAL] serval_uep_eval_runner unexpected dual emit_packed query error: %d\n",
+                         static_cast<int>(qst));
+            std::abort();
         }
         if (qst != SERVAL_SIZE || need_rw == 0u) return 0u;
         if (!budget.can_spend_extra_at(eff_tx, need_rw + 9u + arm.udp_ip_overhead_b, g_b)) return 0u;
@@ -3350,6 +3357,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[FATAL] verify_uep_recovered_pkt tier self-check failed!\n");
             return 2;
         }
+        // Self-check (R2-B2 GF(2^8) W > 176 planning): W = 224 clamps pending_repairs to 8 (224 + 2*8 <= 240).
+        V2UepPair w224_probe;
+        w224_probe.init(224u, 1200u, true, 192u, 1u);
     }
     std::string trace_tsv;
     std::string jobs_tsv;

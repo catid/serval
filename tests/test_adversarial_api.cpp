@@ -89,7 +89,7 @@ void test_null_alignment_invalid_options_and_s11_out_zeroing() {
     uint8_t* raw_e = static_cast<uint8_t*>(alloc_aligned64(ews + 64u));
     uint8_t* raw_d = static_cast<uint8_t*>(alloc_aligned64(dws + 64u));
 
-    // S-11: *out_enc and *out_dec MUST be zeroed to nullptr on ALL error paths (including overlap/alignment/NULL)!
+    // S-11: *out_enc and *out_dec are zeroed to nullptr on error when valid & non-overlapping (and left untouched when overlapping workspace)!
     serval_encoder_t* sentinel_e = reinterpret_cast<serval_encoder_t*>(uintptr_t{1});
     serval_decoder_t* sentinel_d = reinterpret_cast<serval_decoder_t*>(uintptr_t{1});
 

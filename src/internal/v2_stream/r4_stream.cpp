@@ -1776,18 +1776,23 @@ serval_status_t r4_encoder_emit_cauchy_batch(R4Encoder* enc,
     if (batch_count == 0u) {
         return SERVAL_STATUS_OK;
     }
-    if (batch_count == 1u) {
-        return r4_encoder_emit_cauchy_overflow(enc, cauchy_ks[0], out_bodies[0], enc->coded_bytes);
-    }
-    ByteSpan sp_ws{};
-    if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws)) {
+    size_t ks_bytes = 0u;
+    size_t ptrs_bytes = 0u;
+    ByteSpan sp_ws{}, sp_ks{}, sp_ptrs{};
+    if (!checked_mul_sz(static_cast<size_t>(batch_count), sizeof(uint32_t), ks_bytes) ||
+        !checked_mul_sz(static_cast<size_t>(batch_count), sizeof(uint8_t*), ptrs_bytes) ||
+        !make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+        !make_span(cauchy_ks, ks_bytes, sp_ks) ||
+        !make_span(out_bodies, ptrs_bytes, sp_ptrs)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     for (uint32_t r = 0u; r < batch_count; ++r) {
         ByteSpan sp_r{};
         if (out_bodies[r] == nullptr ||
             !make_span(out_bodies[r], enc->coded_bytes, sp_r) ||
-            spans_overlap(sp_ws, sp_r)) {
+            spans_overlap(sp_ws, sp_r) ||
+            spans_overlap(sp_ks, sp_r) ||
+            spans_overlap(sp_ptrs, sp_r)) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
         for (uint32_t prev = 0u; prev < r; ++prev) {
@@ -1797,6 +1802,9 @@ serval_status_t r4_encoder_emit_cauchy_batch(R4Encoder* enc,
                 return SERVAL_STATUS_INVALID_ARGUMENT;
             }
         }
+    }
+    if (batch_count == 1u) {
+        return r4_encoder_emit_cauchy_overflow(enc, cauchy_ks[0], out_bodies[0], enc->coded_bytes);
     }
     if (enc->t_count == 0u) {
         return SERVAL_STATUS_NEED_MORE_PACKETS;

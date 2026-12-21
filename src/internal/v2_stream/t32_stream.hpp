@@ -14,8 +14,8 @@
 //       [66]     1 B GF(2^8) flag marker: XOR_{flag(s)==1} invGF8_0x11D(0x80 ^ x_r ^ y_s)
 //   - Joint transactional GF(2^32) body + 8-eq GF(2) flag RREF preflight (contradictions,
 //     0x01 padding validation, and capacity checked BEFORE committing either system).
-//   - Continuous 128-repair used-label horizon across moving and frozen windows (never silently
-//     renewed by window motion; cleared only on reset()).
+//   - Per-endpoint 128-repair used-label mask with monotonic automatic cursor across moving
+//     windows (`endpoint_emits` and `endpoint_labels` reset whenever `add_source` advances the endpoint).
 //   - Workspace <= 30,912 B at default (W=64, U=32, V=64, J=16, Q=16, S=64).
 
 #include <cstddef>
@@ -123,12 +123,10 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 
 [[nodiscard]] T32DecStats t32_decoder_stats(const T32Decoder* dec) noexcept;
 
-// Unwraps 8-bit `end_lo8` relative to `opts.source_id` before any packet is observed
-// (`newest_seq in [source_id .. source_id + 127]`) and within `[-127, +128]` of `high_end`
-// once anchored. Late-joining at `seq >= 128` or across an outage `> 128` packets requires
-// re-anchoring via `t32_decoder_add_source` (or calling `t32_decoder_add_repair` with
-// explicit 64-bit `newest_seq`).
+// Ingests a 67-byte T32 repair frame at caller-supplied 64-bit `newest_seq`, cross-checking
+// both the top magic bit (`0x80`) and 8-bit modular endpoint (`wire_data[1] == ((newest_seq + 1) & 0xFF)`).
 [[nodiscard]] serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
+                                                          uint64_t newest_seq,
                                                           const uint8_t* wire_data,
                                                           size_t wire_bytes) noexcept;
 
