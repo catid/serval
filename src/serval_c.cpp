@@ -1074,39 +1074,31 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
         return SERVAL_INVALID;
     }
     size_t spans_bytes = 0u, frames_bytes = 0u;
-    const bool spans_sz_ok = checked_mul_sz(count, sizeof(serval_mut_span_t), spans_bytes);
+    if (!checked_mul_sz(count, sizeof(serval_mut_span_t), spans_bytes)) {
+        return SERVAL_INVALID;
+    }
     if (count > 0u && dst_spans != nullptr) {
-        if (!spans_sz_ok) {
-            if (raw_overlaps_span_safe(dst_spans, std::numeric_limits<size_t>::max(), sp_done)) {
+        if (!make_span(dst_spans, spans_bytes, sp_sp) || spans_overlap(sp_sp, sp_done)) {
+            return SERVAL_INVALID;
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            if (raw_overlaps_span_safe(dst_spans[i].data, dst_spans[i].bytes, sp_done)) {
                 return SERVAL_INVALID;
-            }
-        } else {
-            if (raw_overlaps_span_safe(dst_spans, spans_bytes, sp_done)) {
-                return SERVAL_INVALID;
-            }
-            if (make_span(dst_spans, spans_bytes, sp_sp)) {
-                for (size_t i = 0u; i < count; ++i) {
-                    if (raw_overlaps_span_safe(dst_spans[i].data, dst_spans[i].bytes, sp_done)) {
-                        return SERVAL_INVALID;
-                    }
-                }
             }
         }
     }
-    const bool frames_sz_ok = (out_frames == nullptr) || checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes);
-    if (count > 0u && out_frames != nullptr) {
-        if (!frames_sz_ok) {
-            if (raw_overlaps_span_safe(out_frames, std::numeric_limits<size_t>::max(), sp_done)) {
-                return SERVAL_INVALID;
-            }
-        } else if (raw_overlaps_span_safe(out_frames, frames_bytes, sp_done)) {
+    if (out_frames != nullptr) {
+        if (!checked_mul_sz(count, sizeof(serval_frame_t), frames_bytes)) {
+            return SERVAL_INVALID;
+        }
+        if (count > 0u && (!make_span(out_frames, frames_bytes, sp_fr) || spans_overlap(sp_fr, sp_done))) {
             return SERVAL_INVALID;
         }
     }
 
     // sp_done is now verified disjoint from all caller & workspace spans; safe to zero *out_emitted!
     *out_emitted = 0u;
-    if (!enc_valid || !spans_sz_ok || !frames_sz_ok) {
+    if (!enc_valid) {
         return SERVAL_INVALID;
     }
     if (request != nullptr) {
@@ -1634,39 +1626,31 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
         return SERVAL_INVALID;
     }
     size_t rep_bytes = 0u, st_bytes = 0u;
-    const bool rep_sz_ok = checked_mul_sz(count, sizeof(serval_span_t), rep_bytes);
+    if (!checked_mul_sz(count, sizeof(serval_span_t), rep_bytes)) {
+        return SERVAL_INVALID;
+    }
     if (count > 0u && repairs != nullptr) {
-        if (!rep_sz_ok) {
-            if (raw_overlaps_span_safe(repairs, std::numeric_limits<size_t>::max(), sp_cons)) {
+        if (!make_span(repairs, rep_bytes, sp_rep) || spans_overlap(sp_rep, sp_cons)) {
+            return SERVAL_INVALID;
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            if (raw_overlaps_span_safe(repairs[i].data, repairs[i].bytes, sp_cons)) {
                 return SERVAL_INVALID;
-            }
-        } else {
-            if (raw_overlaps_span_safe(repairs, rep_bytes, sp_cons)) {
-                return SERVAL_INVALID;
-            }
-            if (make_span(repairs, rep_bytes, sp_rep)) {
-                for (size_t i = 0u; i < count; ++i) {
-                    if (raw_overlaps_span_safe(repairs[i].data, repairs[i].bytes, sp_cons)) {
-                        return SERVAL_INVALID;
-                    }
-                }
             }
         }
     }
-    const bool st_sz_ok = (out_statuses == nullptr) || checked_mul_sz(count, sizeof(serval_status_t), st_bytes);
-    if (count > 0u && out_statuses != nullptr) {
-        if (!st_sz_ok) {
-            if (raw_overlaps_span_safe(out_statuses, std::numeric_limits<size_t>::max(), sp_cons)) {
-                return SERVAL_INVALID;
-            }
-        } else if (raw_overlaps_span_safe(out_statuses, st_bytes, sp_cons)) {
+    if (out_statuses != nullptr) {
+        if (!checked_mul_sz(count, sizeof(serval_status_t), st_bytes)) {
+            return SERVAL_INVALID;
+        }
+        if (count > 0u && (!make_span(out_statuses, st_bytes, sp_sts) || spans_overlap(sp_sts, sp_cons))) {
             return SERVAL_INVALID;
         }
     }
 
     // sp_cons is now verified disjoint from all caller & workspace spans; safe to zero *out_consumed!
     *out_consumed = 0u;
-    if (!dec_valid || dec->in_callback || !rep_sz_ok || !st_sz_ok) {
+    if (!dec_valid || dec->in_callback) {
         return SERVAL_INVALID;
     }
     if (count > 0u && repairs == nullptr) {

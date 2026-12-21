@@ -1167,6 +1167,9 @@ void stream_mul_add_gf32_1src_scalar(uint8_t* const* dsts, uint32_t cnt,
         const uint8_t* const sp = src + off;
         size_t j = 0u;
         for (; j + 8u <= len; j += 8u) {
+#if defined(__GNUC__) && !defined(__clang__)
+            asm volatile("" : "+r"(j));
+#endif
             store_u64(u0 + j, load_u64(sp + j) ^ load_u64(sp + q + j));
             store_u64(u1 + j, load_u64(sp + q2 + j) ^ load_u64(sp + q3 + j));
         }

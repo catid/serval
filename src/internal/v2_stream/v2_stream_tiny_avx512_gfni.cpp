@@ -263,8 +263,8 @@ static_assert(gf8_mul_ce(0x20u, 0x20u) == 0x74u);
 static_assert(gf32_mul_ce(0x80000000u ^ 42u, gf32_inv_ce(0x80000000u ^ 42u)) == 1u);
 
 static SERVAL_FORCE_INLINE uint8_t avx512_gfni_gf8_mul_rt(uint8_t a, uint8_t b) noexcept {
-    const __m128i va = _mm_cvtsi32_si128(static_cast<int>(a));
-    return static_cast<uint8_t>(_mm_cvtsi128_si32(gfmul128(va, bcast_mat128(b))));
+    if (a == 0u || b == 0u) return 0u;
+    return kGf8Ce.exp[static_cast<uint32_t>(kGf8Ce.log[a]) + static_cast<uint32_t>(kGf8Ce.log[b])];
 }
 
 static SERVAL_FORCE_INLINE uint16_t avx512_gfni_gf16_mul_beta(uint16_t x) noexcept {
@@ -3000,6 +3000,9 @@ void stream_mul_add_gf32_1src_avx512_gfni(uint8_t* const* dsts,
 
     for (uint32_t base = 0u; base < cnt; base += 32u) {
         const uint32_t n = (cnt - base > 32u) ? 32u : (cnt - base);
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
         for (uint32_t i = 0u; i < n; ++i) {
             tw_buf[i] = avx512_gfni_make_tw32(coeffs[base + i]);
         }

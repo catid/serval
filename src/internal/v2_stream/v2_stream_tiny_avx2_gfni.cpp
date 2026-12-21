@@ -251,8 +251,8 @@ static_assert(gf8_mul_ce(0x20u, 0x20u) == 0x74u);
 static_assert(gf32_mul_ce(0x80000000u ^ 42u, gf32_inv_ce(0x80000000u ^ 42u)) == 1u);
 
 static inline uint8_t avx2_gfni_gf8_mul_rt(uint8_t a, uint8_t b) noexcept {
-    const __m128i va = _mm_cvtsi32_si128(static_cast<int>(a));
-    return static_cast<uint8_t>(_mm_cvtsi128_si32(gfmul128(va, bcast_mat128(b))));
+    if (a == 0u || b == 0u) return 0u;
+    return kGf8Ce.exp[static_cast<uint32_t>(kGf8Ce.log[a]) + static_cast<uint32_t>(kGf8Ce.log[b])];
 }
 
 static inline uint16_t avx2_gfni_gf16_mul_beta(uint16_t x) noexcept {
@@ -676,7 +676,9 @@ static inline void tail_xor_store256(uint8_t* p, __m256i delta, __m256i mask) no
 
 static inline void tail_blend_store256(uint8_t* p, __m256i val, __m256i mask) noexcept {
     const __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm256_blendv_epi8(cur, val, mask));
+    const __m256i out = _mm256_or_si256(_mm256_and_si256(val, mask),
+                                        _mm256_andnot_si256(mask, cur));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), out);
 }
 
 static inline void avx2_gfni_mul_gf16_range(
@@ -1625,7 +1627,8 @@ static SERVAL_NOINLINE void stream_r4_fold_class_gf8_generic_avx2_gfni(
     const uint8_t* rho_pows,
     size_t coded_bytes,
     size_t cache_stride) noexcept {
-    // Non-production fallback for synthetic d not in {3, 5}: scalar loop (0 YMMs, 0 stack buffers).
+    // Non-production fallback for synthetic d not in {3, 5}: scalar loop (0 YMMs, 0 stack spills).
+    if (d > 8u) d = 8u;
     for (size_t off = 0u; off < coded_bytes; ++off) {
 #if defined(__GNUC__) || defined(__clang__)
         asm volatile("" : "+r"(off));

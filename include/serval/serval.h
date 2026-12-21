@@ -13,8 +13,10 @@
  * Contract & Security Notes:
  *   1. Status Sign Rule: Every status >= 0 (SERVAL_OK, SERVAL_DEFERRED, SERVAL_DUPLICATE,
  *      SERVAL_DEPENDENT, SERVAL_EXPIRED) indicates that an input packet WAS accepted/processed
- *      and MUST NOT be retried. Every status < 0 (including SERVAL_EMPTY and SERVAL_DRAIN)
- *      indicates that no packet was produced/popped or the input packet was NOT consumed.
+ *      and MUST NOT be retried. SERVAL_DRAIN and SERVAL_EMPTY guarantee non-consumption /
+ *      non-emission; other negative statuses indicate an error and non-consumption except
+ *      General-mode deferred-repair replay SERVAL_INCONSISTENT, where the triggering source
+ *      or repair was committed before a previously deferred repair failed replay.
  *   2. Backpressure & Callback Delivery: When serval_decoder_limits_t::on_recovered is non-NULL,
  *      solved packets are popped into internal callback-scratch memory and delivered synchronously
  *      to `on_recovered` so SERVAL_DRAIN never occurs. `payload` is borrowed scratch memory valid

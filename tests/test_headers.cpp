@@ -379,6 +379,114 @@ void test_cpp_raii_reentrancy_self_move_and_zero_byte_priority() {
     }
 }
 
+void test_r4_borrowed_decoder_reentrancy_and_self_destroy() {
+    struct AlignedDel {
+        void operator()(std::byte* p) const noexcept {
+            ::operator delete(p, std::align_val_t{SERVAL_ALIGNMENT_BYTES});
+        }
+    };
+    auto make_aligned_ws = [](size_t bytes) {
+        return std::unique_ptr<std::byte[], AlignedDel>(
+            static_cast<std::byte*>(::operator new(bytes, std::align_val_t{SERVAL_ALIGNMENT_BYTES})));
+    };
+    serval::StreamParams params = serval::default_stream_params();
+    params.window_packets = 32u;
+    params.max_packet_bytes = 128u;
+    serval::Encoder enc(params);
+    CHECK(enc);
+    const uint8_t msg[16] = "borrow-reentry!";
+    CHECK(enc.add_source(msg) == SERVAL_OK);
+    uint8_t wire[256]{};
+    auto frame = enc.try_emit_repair(wire);
+    CHECK(frame.has_value());
+
+    serval::Plan plan{};
+    serval::DecoderLimits probe_lim{};
+    probe_lim.on_recovered = [](void*, serval::Packet, const uint8_t*) noexcept {};
+    CHECK(serval::make_plan(params, plan, &probe_lim) == SERVAL_OK);
+
+    // 1. Borrowed Decoder reentrancy: init/move/reset/add_*/flush/undersized add_repair_batch all rejected!
+    {
+        auto ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
+        std::span<std::byte> ws(ws_raw.get(), plan.decoder_workspace_bytes);
+        serval::Decoder dec;
+        uint32_t hits = 0u;
+        auto cb = [&](serval::Packet pkt, std::span<const uint8_t> data) noexcept {
+            ++hits;
+            CHECK(pkt.seq == 0u && data.size() == sizeof(msg));
+            CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+            serval::DecoderLimits inner_lim{};
+            CHECK(dec.init(params, ws, &inner_lim) == SERVAL_INVALID);
+            CHECK(dec.init(params, &inner_lim) == SERVAL_INVALID);
+            serval::Decoder moved(std::move(dec));
+            CHECK(!moved && static_cast<bool>(dec));
+            serval::Decoder assign_dst;
+            assign_dst = std::move(dec);
+            CHECK(!assign_dst && static_cast<bool>(dec));
+            CHECK(dec.reset() == SERVAL_INVALID);
+            CHECK(dec.add_source(1u, msg) == SERVAL_INVALID);
+            CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_INVALID);
+            CHECK(dec.flush() == SERVAL_INVALID);
+            serval::Span rsp[2] = {{wire, frame->bytes}, {wire, frame->bytes}};
+            serval::Status short_st[1]{};
+            size_t consumed = 99u;
+            CHECK(dec.add_repair_batch(rsp, consumed, short_st) == SERVAL_INVALID);
+            CHECK(consumed == 0u);
+            // Payload buffer must remain intact after rejected reinit/move attempts!
+            CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+        };
+        serval::DecoderLimits lim{};
+        serval::bind_recovered_callback(lim, cb);
+        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+        CHECK(dec.add_repair({wire, frame->bytes}) == SERVAL_OK);
+        CHECK(hits == 1u);
+        // After callback returns, reinit and move must work again.
+        CHECK(dec.init(params, ws, &lim) == SERVAL_OK);
+    }
+
+    // 2. Moving a borrowed Decoder BEFORE callback runs must remain completely valid (0 dangling pointers).
+    {
+        auto ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
+        std::span<std::byte> ws(ws_raw.get(), plan.decoder_workspace_bytes);
+        uint32_t hits = 0u;
+        auto cb = [&](serval::Packet pkt, std::span<const uint8_t> data) noexcept {
+            ++hits;
+            CHECK(pkt.seq == 0u && data.size() == sizeof(msg));
+            CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+        };
+        serval::DecoderLimits lim{};
+        serval::bind_recovered_callback(lim, cb);
+        serval::Decoder d1(params, ws, &lim);
+        CHECK(d1);
+        serval::Decoder d2(std::move(d1));
+        CHECK(!d1 && d2);
+        CHECK(d2.add_repair({wire, frame->bytes}) == SERVAL_OK);
+        CHECK(hits == 1u);
+    }
+
+    // 3. Heap-allocated borrowed Decoder self-deleting inside its own callback (zero UAF under ASan!).
+    {
+        auto ws_raw = make_aligned_ws(plan.decoder_workspace_bytes);
+        std::span<std::byte> ws(ws_raw.get(), plan.decoder_workspace_bytes);
+        serval::Decoder* dyn_dec = nullptr;
+        uint32_t hits = 0u;
+        auto cb = [&](serval::Packet pkt, std::span<const uint8_t> data) noexcept {
+            ++hits;
+            CHECK(pkt.seq == 0u && data.size() == sizeof(msg));
+            delete dyn_dec;
+            dyn_dec = nullptr;
+            // Borrowed caller workspace still holds cb_scratch safely until callback returns.
+            CHECK(std::memcmp(data.data(), msg, sizeof(msg)) == 0);
+        };
+        serval::DecoderLimits lim{};
+        serval::bind_recovered_callback(lim, cb);
+        dyn_dec = new serval::Decoder(params, ws, &lim);
+        CHECK(*dyn_dec);
+        CHECK(dyn_dec->add_repair({wire, frame->bytes}) == SERVAL_INVALID);
+        CHECK(hits == 1u && dyn_dec == nullptr);
+    }
+}
+
 int main() {
     CHECK(serval::version() != nullptr && serval::version()[0] != 0);
     CHECK(serval::isa_supported(SERVAL_SCALAR));
@@ -388,6 +496,7 @@ int main() {
     test_cpp_raii_general_move_zero_byte_and_batch();
     test_cpp_raii_priority_and_borrowed_workspace();
     test_cpp_raii_reentrancy_self_move_and_zero_byte_priority();
+    test_r4_borrowed_decoder_reentrancy_and_self_destroy();
 
     std::printf("ALL HEADER & C++20 RAII TESTS PASSED!\n");
     return 0;

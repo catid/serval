@@ -2640,7 +2640,8 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
                                                          const uint32_t* in_row,
                                                          const uint64_t* in_mask,
                                                          uint8_t* in_rhs,
-                                                         bool already_reduced) noexcept {
+                                                         bool already_reduced,
+                                                         bool already_validated = false) noexcept {
     const uint32_t v_max = dec->v_max;
     const uint32_t u_words = dec->u_hi_words;
     const uint32_t v_words = dec->v_hi_words;
@@ -2837,7 +2838,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
 
     // Transactional pre-commit framing validation for any newly determined variable or back-reduced pivot
     // when !exact_fixed_framing (zero branches/overhead on exact_fixed_framing!).
-    if (SERVAL_UNLIKELY(!dec->exact_fixed_framing)) {
+    if (SERVAL_UNLIKELY(!dec->exact_fixed_framing && !already_validated)) {
         if (nnz_free == 1u) {
             const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
             uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
@@ -2852,7 +2853,7 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
         }
         const uint64_t* const vcm_chk = col_mask_ptr(dec, v_new);
         bool flushed_for_chk = false;
-        uint8_t* const cand_rhs = scratch_slot_ptr(dec, 6u);
+        uint8_t* const cand_rhs = scratch_slot_ptr(dec, 4u);
         for (uint32_t ui = 0u; ui < u_words; ++ui) {
             uint64_t pm = vcm_chk[ui];
             const uint32_t p_base = ui << 6u;
@@ -3013,20 +3014,14 @@ SERVAL_NOINLINE void compute_known_window_sum(M2Decoder* dec,
     }
 
     // P0-B1 & P0-B2: For nnz_free == 1u, scale into adjacent L1d/L2-warm scratch_slot(1/2)
-    // (strictly disjoint from in_rhs) and validate framing BEFORE mutating solver/ring state!
-    if (nnz_free == 1u) {
-        if (!rhs_already_scaled) {
-            const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
-            uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
-            fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
-            in_rhs = norm_rhs;
-            transient_slot_idx = dst_idx;
-            rhs_already_scaled = true;
-        }
-        if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, in_rhs))) {
-            ++dec->stats.inconsistent_rejected;
-            return SERVAL_STATUS_INCONSISTENT_EQUATION;
-        }
+    // (strictly disjoint from in_rhs). When !exact_fixed_framing, framing was already validated once above.
+    if (nnz_free == 1u && !rhs_already_scaled) {
+        const uint16_t dst_idx = (in_rhs == scratch_slot_ptr(dec, 1u)) ? 2u : 1u;
+        uint8_t* const norm_rhs = scratch_slot_ptr(dec, dst_idx);
+        fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
+        in_rhs = norm_rhs;
+        transient_slot_idx = dst_idx;
+        rhs_already_scaled = true;
     }
 
     uint64_t col_copy_stk[kMaxUWords];
@@ -3264,6 +3259,364 @@ void cancel_known_cauchy_window(M2Decoder* dec,
 }
 
 uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
+
+[[nodiscard]] SERVAL_NOINLINE bool validate_reduced_candidates_framing(
+    M2Decoder* dec,
+    const uint32_t* red_row,
+    const uint64_t* red_mask,
+    uint32_t nnz_free,
+    uint16_t v_piv,
+    const uint8_t* red_rhs,
+    uint16_t ignore_piv_row,
+    uint64_t live_floor,
+    bool* out_has_live_prop_match = nullptr) noexcept {
+    if (out_has_live_prop_match != nullptr) {
+        *out_has_live_prop_match = false;
+    }
+    if (dec->exact_fixed_framing && out_has_live_prop_match == nullptr) {
+        return true;
+    }
+    if (dec->panel_count > 0u) {
+        flush_m2_panel(dec);
+    }
+
+    const auto& tbl = *dec->gf16_tbl;
+    const uint32_t v_words = dec->v_hi_words;
+    const uint32_t u_words = dec->u_hi_words;
+    const size_t S = dec->coded_bytes;
+    const uint32_t inv_piv = serval::gf32_inv_log_with_tables(red_row[v_piv], tbl);
+
+    uint32_t* const norm_row = dec->scalar_scratch + dec->v_max;
+    uint64_t other_mask_stk[kMaxVWords];
+    uint64_t* const other_mask = acquire_v_scratch(dec, 2u, other_mask_stk, v_words);
+    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+        other_mask[wi] = red_mask[wi];
+    }
+    bit_clear(other_mask, v_piv);
+    if (nnz_free > 1u) {
+        const Gf32MulPrecomp mul_inv(inv_piv, tbl);
+        for (uint32_t wi = 0u; wi < v_words; ++wi) {
+            uint64_t w = other_mask[wi];
+            const uint32_t base = wi << 6u;
+            while (w != 0u) {
+                const uint32_t wv = base + ctz64_baseline(w);
+                w &= (w - 1ULL);
+                norm_row[wv] = mul_inv.mul(red_row[wv]);
+            }
+        }
+    }
+    norm_row[v_piv] = 1u;
+
+    uint8_t* const norm_rhs = scratch_slot_ptr(dec, 3u);
+    uint8_t* const cand_rhs = scratch_slot_ptr(dec, 4u);
+    bool norm_ready = false;
+
+    if (!dec->exact_fixed_framing && nnz_free == 1u &&
+        dec->var_meta[v_piv].seq >= live_floor) {
+        fast_scale_gf32(*dec->kt, norm_rhs, red_rhs, inv_piv, S);
+        norm_ready = true;
+        if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, norm_rhs))) {
+            return false;
+        }
+    }
+
+    const uint64_t* const vcm_chk = col_mask_ptr(dec, v_piv);
+    for (uint32_t ui = 0u; ui < u_words; ++ui) {
+        uint64_t pm = vcm_chk[ui];
+        const uint32_t p_base = ui << 6u;
+        while (pm != 0u) {
+            const uint32_t p = p_base + ctz64_baseline(pm);
+            pm &= (pm - 1ULL);
+            if (p == ignore_piv_row ||
+                dec->piv_meta[p].free_nnz != nnz_free ||
+                dec->piv_meta[p].piv_seq < live_floor) {
+                continue;
+            }
+            const uint32_t* const prow = rref_row_ptr(dec, p);
+            const uint32_t fac = prow[v_piv];
+            if (nnz_free > 1u) {
+                const uint64_t* const prmask = row_mask_ptr(dec, p);
+                bool same_mask = true;
+                for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                    if (prmask[wi] != red_mask[wi]) {
+                        same_mask = false;
+                        break;
+                    }
+                }
+                if (!same_mask) {
+                    continue;
+                }
+                const Gf32MulPrecomp mul_fac(fac, tbl);
+                bool prop = true;
+                for (uint32_t wi = 0u; wi < v_words && prop; ++wi) {
+                    uint64_t ow = other_mask[wi];
+                    const uint32_t v_base = wi << 6u;
+                    while (ow != 0u) {
+                        const uint32_t wv = v_base + ctz64_baseline(ow);
+                        ow &= (ow - 1ULL);
+                        if (prow[wv] != mul_fac.mul(norm_row[wv])) {
+                            prop = false;
+                            break;
+                        }
+                    }
+                }
+                if (!prop) {
+                    continue;
+                }
+            }
+            if (out_has_live_prop_match != nullptr) {
+                *out_has_live_prop_match = true;
+            }
+            if (!dec->exact_fixed_framing) {
+                if (!norm_ready) {
+                    fast_scale_gf32(*dec->kt, norm_rhs, red_rhs, inv_piv, S);
+                    norm_ready = true;
+                }
+                std::memcpy(cand_rhs, rhs_slot_ptr(dec, p), S);
+                const uint8_t* norm_src = norm_rhs;
+                batch_matmul_gf32_1dst(*dec->kt, cand_rhs, &norm_src, 1u, &fac, S,
+                                       /*accumulate=*/true);
+                if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, cand_rhs))) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] SERVAL_NOINLINE serval_status_t prevalidate_repair_before_expiry(
+    M2Decoder* dec,
+    bool is_cauchy,
+    uint32_t cauchy_k,
+    uint32_t fr,
+    const uint32_t (&a_coef)[6],
+    uint64_t win_start,
+    const uint32_t* miss_packed,
+    uint32_t total_unknowns,
+    const uint8_t* in_rhs,
+    uint64_t cand_expire_floor) noexcept {
+    const auto& tbl = *dec->gf16_tbl;
+    const uint32_t v_words = dec->v_hi_words;
+    const uint32_t u_words = dec->u_hi_words;
+    const size_t S = dec->coded_bytes;
+
+    bool expiry_frees_pivot = false;
+    if (dec->active_pivots == dec->u_cap) {
+        for (uint32_t wi = 0u; wi < v_words && !expiry_frees_pivot; ++wi) {
+            uint64_t aw = dec->active_var_mask[wi];
+            const uint32_t base = wi << 6u;
+            while (aw != 0u) {
+                const uint32_t v = base + ctz64_baseline(aw);
+                aw &= (aw - 1ULL);
+                if (dec->var_meta[v].seq < cand_expire_floor &&
+                    (dec->var_meta[v].state == static_cast<uint8_t>(VarState::Pivot) ||
+                     dec->var_meta[v].ref_count > 0u)) {
+                    expiry_frees_pivot = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint32_t* const work_row = dec->scalar_scratch;
+    uint64_t work_mask_stk[kMaxVWords];
+    uint64_t* const work_mask = acquire_v_scratch(dec, 1u, work_mask_stk, v_words);
+    uint32_t k_new_nz = 0u;
+    uint32_t coeff_new = 0u;
+    uint32_t existing_nz = 0u;
+
+    if (is_cauchy) {
+        for (uint32_t k = 0u; k < total_unknowns; ++k) {
+            const uint32_t mp = miss_packed[k];
+            const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
+            const uint16_t ev = static_cast<uint16_t>(mp >> 16u);
+            const uint32_t coeff = cauchy_coeff_gf32(tbl, cauchy_k, s);
+            if (coeff == 0u) {
+                continue;
+            }
+            if (ev == kInvalidIdx) {
+                ++k_new_nz;
+                coeff_new = coeff;
+            } else {
+                work_row[ev] = coeff;
+                bit_set(work_mask, ev);
+                ++existing_nz;
+            }
+        }
+    } else {
+        const uint32_t m_mom = dec->m_mom;
+        const uint32_t w_mask = dec->r4.w - 1u;
+        uint32_t a_lo_log[6];
+        uint32_t a_hi_log[6];
+        bool a_lo_nz[6];
+        bool a_hi_nz[6];
+        for (uint32_t i = 0u; i < m_mom; ++i) {
+            const uint16_t lo = serval::gf32_lo16(a_coef[i]);
+            const uint16_t hi = serval::gf32_hi16(a_coef[i]);
+            a_lo_nz[i] = (lo != 0u);
+            a_hi_nz[i] = (hi != 0u);
+            a_lo_log[i] = lo != 0u ? tbl.log_table[lo] : 0u;
+            a_hi_log[i] = hi != 0u ? tbl.log_table[hi] : 0u;
+        }
+        for (uint32_t k = 0u; k < total_unknowns; ++k) {
+            const uint32_t mp = miss_packed[k];
+            const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
+            const uint16_t ev = static_cast<uint16_t>(mp >> 16u);
+            const uint32_t exp_idx = mod65535_u32(fr * mod65535_u64(s));
+            uint32_t coeff = static_cast<uint32_t>(tbl.exp_table[exp_idx]) ^ a_coef[0];
+            const uint16_t y_s = static_cast<uint16_t>(s & static_cast<uint64_t>(w_mask));
+            if (y_s != 0u) {
+                const uint32_t ly = tbl.log_table[y_s];
+                uint32_t lyp = ly;
+                for (uint32_t i = 1u; i < m_mom; ++i) {
+                    const uint16_t clo = a_lo_nz[i] ? tbl.exp_table[a_lo_log[i] + lyp] : uint16_t{0u};
+                    const uint16_t chi = a_hi_nz[i] ? tbl.exp_table[a_hi_log[i] + lyp] : uint16_t{0u};
+                    coeff ^= serval::gf32_pack(clo, chi);
+                    lyp += ly;
+                    if (lyp >= 65535u) lyp -= 65535u;
+                }
+            }
+            if (coeff == 0u) {
+                continue;
+            }
+            if (ev == kInvalidIdx) {
+                ++k_new_nz;
+                coeff_new = coeff;
+            } else {
+                work_row[ev] = coeff;
+                bit_set(work_mask, ev);
+                ++existing_nz;
+            }
+        }
+    }
+
+    if (k_new_nz >= 2u) {
+        if (dec->active_pivots == dec->u_cap && !expiry_frees_pivot) {
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        }
+        return SERVAL_STATUS_OK;
+    }
+
+    if (dec->panel_count > 0u) {
+        flush_m2_panel(dec);
+    }
+
+    uint8_t* const chk_rhs = scratch_slot_ptr(dec, 5u);
+    std::memcpy(chk_rhs, in_rhs, S);
+
+    if (existing_nz > 0u && dec->active_pivots > 0u) {
+        const uint8_t* ptrs[64];
+        uint32_t c32[64];
+        uint32_t piv_cnt = 0u;
+        for (uint32_t ui = 0u; ui < u_words; ++ui) {
+            uint64_t pm = dec->active_piv_mask[ui];
+            const uint32_t p_base = ui << 6u;
+            while (pm != 0u) {
+                const uint32_t p = p_base + ctz64_baseline(pm);
+                pm &= (pm - 1ULL);
+                const uint16_t pv = dec->piv_meta[p].piv_var;
+                if (!bit_test(work_mask, pv)) {
+                    continue;
+                }
+                const uint32_t c = work_row[pv];
+                bit_clear(work_mask, pv);
+                work_row[pv] = 0u;
+                if (c == 0u) {
+                    continue;
+                }
+                const Gf32MulPrecomp mul_c(c, tbl);
+                ptrs[piv_cnt] = rhs_slot_ptr(dec, p);
+                c32[piv_cnt] = c;
+                if (++piv_cnt == 64u) {
+                    batch_matmul_gf32_1dst(*dec->kt, chk_rhs, ptrs, piv_cnt, c32, S, /*accumulate=*/true);
+                    piv_cnt = 0u;
+                }
+                const uint32_t* const prow = rref_row_ptr(dec, p);
+                const uint64_t* const rmask = row_mask_ptr(dec, p);
+                for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                    uint64_t rw = rmask[wi];
+                    const uint32_t v_base = wi << 6u;
+                    while (rw != 0u) {
+                        const uint32_t v = v_base + ctz64_baseline(rw);
+                        rw &= (rw - 1ULL);
+                        const uint32_t prod = mul_c.mul(prow[v]);
+                        if (bit_test(work_mask, v)) {
+                            const uint32_t nv = work_row[v] ^ prod;
+                            work_row[v] = nv;
+                            if (nv == 0u) {
+                                bit_clear(work_mask, v);
+                            }
+                        } else {
+                            work_row[v] = prod;
+                            bit_set(work_mask, v);
+                        }
+                    }
+                }
+            }
+        }
+        if (piv_cnt > 0u) {
+            batch_matmul_gf32_1dst(*dec->kt, chk_rhs, ptrs, piv_cnt, c32, S, /*accumulate=*/true);
+        }
+    }
+
+    uint32_t nnz_existing = 0u;
+    uint16_t v_piv = kInvalidIdx;
+    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+        uint64_t w = work_mask[wi];
+        const uint32_t base = wi << 6u;
+        while (w != 0u) {
+            const uint32_t v = base + ctz64_baseline(w);
+            w &= (w - 1ULL);
+            ++nnz_existing;
+            if (v_piv == kInvalidIdx) {
+                v_piv = static_cast<uint16_t>(v);
+            }
+        }
+    }
+
+    if (k_new_nz == 1u) {
+        if (nnz_existing == 0u) {
+            if (!dec->exact_fixed_framing) {
+                uint8_t* const norm_rhs = scratch_slot_ptr(dec, 3u);
+                fast_scale_gf32(*dec->kt, norm_rhs, chk_rhs,
+                                serval::gf32_inv_log_with_tables(coeff_new, tbl), S);
+                if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, norm_rhs))) {
+                    ++dec->stats.inconsistent_rejected;
+                    return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                }
+            }
+            return SERVAL_STATUS_OK;
+        }
+        if (dec->active_pivots == dec->u_cap && !expiry_frees_pivot) {
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        }
+        return SERVAL_STATUS_OK;
+    }
+
+    if (nnz_existing == 0u) {
+        if (is_all_zero_bytes(chk_rhs, S)) {
+            return SERVAL_STATUS_DEPENDENT_REPAIR;
+        }
+        ++dec->stats.inconsistent_rejected;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+
+    const bool need_prop_check =
+        (nnz_existing > 1u && dec->active_pivots == dec->u_cap && !expiry_frees_pivot);
+    bool has_live_prop_match = false;
+    if (!validate_reduced_candidates_framing(
+            dec, work_row, work_mask, nnz_existing, v_piv, chk_rhs,
+            /*ignore_piv_row=*/kInvalidIdx, cand_expire_floor,
+            need_prop_check ? &has_live_prop_match : nullptr)) {
+        ++dec->stats.inconsistent_rejected;
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+    if (need_prop_check && (dec->transient_pinned || !has_live_prop_match)) {
+        return SERVAL_STATUS_CAPACITY_EXCEEDED;
+    }
+    return SERVAL_STATUS_OK;
+}
 
 [[nodiscard]] serval_status_t process_repair_internal(M2Decoder* dec,
                                                       uint64_t repair_ord,
@@ -3528,6 +3881,9 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
 
     if (total_unknowns == 0u) {
         if (is_all_zero_bytes(in_rhs, dec->coded_bytes)) {
+            if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
+                (void)project_expired_below(dec, cand_expire_floor);
+            }
             if (is_backward && !from_deferred) {
                 ++dec->stats.backward_endpoints;
             }
@@ -3572,6 +3928,9 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         }
         if (SERVAL_UNLIKELY(coeff == 0u)) {
             if (is_all_zero_bytes(in_rhs, dec->coded_bytes)) {
+                if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
+                    (void)project_expired_below(dec, cand_expire_floor);
+                }
                 if (is_backward && !from_deferred) {
                     ++dec->stats.backward_endpoints;
                 }
@@ -3657,18 +4016,30 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
                 dec->high_end = win_end;
             }
             return SERVAL_STATUS_OK;
-        } else if (!dec->exact_fixed_framing) {
-            uint8_t* const norm_rhs = scratch_slot_ptr(dec, 1u);
-            fast_scale_gf32(*dec->kt, norm_rhs, in_rhs, inv_piv, S);
-            if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, norm_rhs))) {
-                ++dec->stats.inconsistent_rejected;
-                return SERVAL_STATUS_INCONSISTENT_EQUATION;
-            }
         }
     }
 
+    bool already_prevalidated = false;
     if (SERVAL_UNLIKELY(expirable_vars > 0u)) {
+        const serval_status_t pst = prevalidate_repair_before_expiry(
+            dec, is_cauchy, cauchy_k, fr, a_coef, win_start, miss_packed, total_unknowns,
+            in_rhs, cand_expire_floor);
+        if (pst != SERVAL_STATUS_OK) {
+            if (pst == SERVAL_STATUS_DEPENDENT_REPAIR) {
+                (void)project_expired_below(dec, cand_expire_floor);
+                if (is_backward && !from_deferred) {
+                    ++dec->stats.backward_endpoints;
+                }
+                if (!dec->has_any_event || win_end > dec->high_end) {
+                    dec->has_any_event = true;
+                    dec->high_end = win_end;
+                }
+                ++dec->stats.dependent_repairs;
+            }
+            return pst;
+        }
         (void)project_expired_below(dec, cand_expire_floor);
+        already_prevalidated = true;
     }
 
     uint32_t* in_row = dec->scalar_scratch;
@@ -3681,7 +4052,7 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         for (uint32_t k = 0u; k < total_unknowns; ++k) {
             const uint32_t mp = miss_packed[k];
             const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
-            uint16_t v = static_cast<uint16_t>(mp >> 16u);
+            uint16_t v = already_prevalidated ? find_var(dec, s) : static_cast<uint16_t>(mp >> 16u);
             if (v == kInvalidIdx) {
                 v = alloc_free_var(dec, s);
                 if (v == kInvalidIdx) {
@@ -3716,7 +4087,7 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         for (uint32_t k = 0u; k < total_unknowns; ++k) {
             const uint32_t mp = miss_packed[k];
             const uint64_t s = win_start + static_cast<uint64_t>(mp & 0xFFFFu);
-            uint16_t v = static_cast<uint16_t>(mp >> 16u);
+            uint16_t v = already_prevalidated ? find_var(dec, s) : static_cast<uint16_t>(mp >> 16u);
             if (v == kInvalidIdx) {
                 v = alloc_free_var(dec, s);
                 if (v == kInvalidIdx) {
@@ -3749,7 +4120,8 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
     }
 
     const serval_status_t st =
-        insert_reduced_equation_tx(dec, in_row, in_mask, in_rhs, /*already_reduced=*/false);
+        insert_reduced_equation_tx(dec, in_row, in_mask, in_rhs, /*already_reduced=*/false,
+                                   already_prevalidated);
     if (st != SERVAL_STATUS_OK) {
         for (uint32_t i = 0u; i < added_count; ++i) {
             free_var_slot(dec, static_cast<uint16_t>(added_vars[i]));
@@ -4551,19 +4923,41 @@ namespace {
     if (dec->panel_count > 0u) {
         flush_m2_panel(dec);
     }
-    observe_source_reorder_lag(dec, seq);
     const auto st_v = static_cast<VarState>(dec->var_meta[v].state);
     if (st_v == VarState::Free) {
+        const uint32_t uw_late = dec->u_hi_words;
+        uint64_t* cm = col_mask_ptr(dec, v);
+        if (SERVAL_UNLIKELY(!dec->exact_fixed_framing)) {
+            uint8_t* const cand_rhs = scratch_slot_ptr(dec, 4u);
+            for (uint32_t ui = 0u; ui < uw_late; ++ui) {
+                uint64_t pm = cm[ui];
+                const uint32_t p_base = ui << 6u;
+                while (pm != 0u) {
+                    const uint32_t p = p_base + ctz64_baseline(pm);
+                    pm &= (pm - 1ULL);
+                    if (dec->piv_meta[p].free_nnz != 1u) {
+                        continue;
+                    }
+                    const uint32_t c = rref_row_ptr(dec, p)[v];
+                    std::memcpy(cand_rhs, rhs_slot_ptr(dec, p), dec->coded_bytes);
+                    batch_matmul_gf32_1dst(*dec->kt, cand_rhs, &data, 1u, &c, dec->coded_bytes,
+                                           /*accumulate=*/true);
+                    if (SERVAL_UNLIKELY(!validate_m2_recovered_framing(dec, cand_rhs))) {
+                        ++dec->stats.inconsistent_rejected;
+                        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+                    }
+                }
+            }
+        }
+
+        observe_source_reorder_lag(dec, seq);
         inc_sat_u32(dec->stats.late_free_sources);
         uint8_t* dst_ptrs[64];
         uint32_t coeffs[64];
         uint32_t cnt = 0u;
         uint64_t det_mask_stk[kMaxUWords];
-        const uint32_t uw_late = dec->u_hi_words;
         uint64_t* det_mask = acquire_u_scratch(dec, 1u, det_mask_stk, uw_late);
         bool any_det = false;
-
-        uint64_t* cm = col_mask_ptr(dec, v);
         for (uint32_t ui = 0u; ui < uw_late; ++ui) {
             uint64_t pm = cm[ui];
             cm[ui] = 0u;
@@ -4614,7 +5008,6 @@ namespace {
         return (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) ? rst : SERVAL_STATUS_OK;
     }
 
-    inc_sat_u32(dec->stats.late_piv_sources);
     const uint16_t pv_row = dec->var_meta[v].piv_row;
     const uint32_t* prow = rref_row_ptr(dec, pv_row);
     const uint64_t* rmask = row_mask_ptr(dec, pv_row);
@@ -4623,11 +5016,14 @@ namespace {
     std::memcpy(in_rhs, rhs_slot_ptr(dec, pv_row), dec->coded_bytes);
     packet_xor(*dec->kt, in_rhs, data, dec->coded_bytes);
 
-    if (dec->piv_meta[pv_row].free_nnz == 0u) {
+    const uint32_t pv_free_nnz = dec->piv_meta[pv_row].free_nnz;
+    if (pv_free_nnz == 0u) {
         if (!is_all_zero_bytes(in_rhs, dec->coded_bytes)) {
             ++dec->stats.inconsistent_rejected;
             return SERVAL_STATUS_INCONSISTENT_EQUATION;
         }
+        observe_source_reorder_lag(dec, seq);
+        inc_sat_u32(dec->stats.late_piv_sources);
         unlink_pivot_row(dec, pv_row, /*pin_for_delivery=*/false, /*gc_unreferenced_free=*/true);
         ring_store_if_not_older(dec, seq, data);
         free_var_slot(dec, v);
@@ -4646,6 +5042,7 @@ namespace {
     const uint32_t vw_late = dec->v_hi_words;
     uint64_t in_mask_stk[kMaxVWords];
     uint64_t* in_mask = acquire_v_scratch(dec, 0u, in_mask_stk, vw_late);
+    uint16_t v_piv_chk = kInvalidIdx;
     for (uint32_t wi = 0u; wi < vw_late; ++wi) {
         uint64_t w = rmask[wi];
         in_mask[wi] = w;
@@ -4654,15 +5051,30 @@ namespace {
             const uint32_t col = base + ctz64_baseline(w);
             w &= (w - 1ULL);
             in_row[col] = prow[col];
+            if (v_piv_chk == kInvalidIdx) {
+                v_piv_chk = static_cast<uint16_t>(col);
+            }
         }
     }
 
+    if (SERVAL_UNLIKELY(!dec->exact_fixed_framing)) {
+        if (!validate_reduced_candidates_framing(
+                dec, in_row, in_mask, pv_free_nnz, v_piv_chk, in_rhs,
+                /*ignore_piv_row=*/pv_row, /*live_floor=*/0u, nullptr)) {
+            ++dec->stats.inconsistent_rejected;
+            return SERVAL_STATUS_INCONSISTENT_EQUATION;
+        }
+    }
+
+    observe_source_reorder_lag(dec, seq);
+    inc_sat_u32(dec->stats.late_piv_sources);
     unlink_pivot_row(dec, pv_row, /*pin_for_delivery=*/false, /*gc_unreferenced_free=*/false);
     ring_store_if_not_older(dec, seq, data);
     free_var_slot(dec, v);
 
     const serval_status_t st =
-        insert_reduced_equation_tx(dec, in_row, in_mask, in_rhs, /*already_reduced=*/true);
+        insert_reduced_equation_tx(dec, in_row, in_mask, in_rhs, /*already_reduced=*/true,
+                                   /*already_validated=*/true);
     if (st != SERVAL_STATUS_OK && st != SERVAL_STATUS_DEPENDENT_REPAIR) {
         return st;
     }

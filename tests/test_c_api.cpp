@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <vector>
 
@@ -667,10 +668,225 @@ void test_r2_c_api_reentrancy_aliasing_and_horizons() {
     std::printf("[PASS] R2 C99 API reentrancy, cross-chunk overlap, output aliasing, and sequence horizons\n");
 }
 
+void test_r4_m2_transactional_expiry_late_source_and_overflow() {
+    // 1. R3-P0-1: Multi-unknown repair reducing to a singleton with invalid varlen framing
+    //    must reject with SERVAL_INCONSISTENT BEFORE calling project_expired_below on unrelated rows.
+    {
+        serval_stream_params_t params{};
+        serval_stream_params_default(&params);
+        params.mode = SERVAL_MODE_GENERAL;
+        params.window_packets = 64u;
+        params.max_packet_bytes = 64u;
+        params.framing = SERVAL_VARLEN;
+
+        serval_decoder_limits_t lim{};
+        serval_decoder_limits_default(&lim);
+        lim.reorder_packets = SERVAL_NONE;
+        lim.pending_repairs = SERVAL_NONE;
+
+        serval_plan_t plan{};
+        CHECK(serval_plan(&params, &lim, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64_raw(plan.encoder_workspace_bytes);
+        void* ebuf2 = alloc_aligned64_raw(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64_raw(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_encoder_t* enc2 = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf2, plan.encoder_workspace_bytes, &enc2) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, &lim, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        auto make_pkt = [](uint64_t seq, uint8_t* buf, size_t len) {
+            for (size_t i = 0u; i < len; ++i) {
+                buf[i] = static_cast<uint8_t>((seq * 37u + i * 13u + 7u) & 0xFFu);
+            }
+        };
+
+        std::vector<uint8_t> r0(plan.max_repair_bytes);
+        std::vector<uint8_t> r1(plan.max_repair_bytes);
+        std::vector<uint8_t> r2(plan.max_repair_bytes);
+        serval_frame_t f0{}, f1{}, f2{};
+        const serval_request_t tail_req{SERVAL_TAIL, 0u, 0u};
+
+        uint8_t p0[20]{}, p1[20]{};
+        make_pkt(0u, p0, sizeof(p0));
+        make_pkt(1u, p1, sizeof(p1));
+        CHECK(serval_encoder_add_source(enc, p0, sizeof(p0), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc, p1, sizeof(p1), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc2, p0, sizeof(p0), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc2, p1, sizeof(p1), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_emit_repair(enc, nullptr, r0.data(), r0.size(), &f0) == SERVAL_OK);
+        // Drop sources 0 and 1 at decoder; ingest R0 -> unrelated active pivot on {0, 1}.
+        CHECK(serval_decoder_add_repair(dec, r0.data(), f0.bytes) == SERVAL_OK);
+
+        // ring_cap = W(64) + reorder(0) + 128 = 192. Feed 2..189, drop 190 and 191.
+        for (uint64_t s = 2u; s <= 189u; ++s) {
+            uint8_t pkt[20]{};
+            make_pkt(s, pkt, sizeof(pkt));
+            CHECK(serval_encoder_add_source(enc, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            CHECK(serval_encoder_add_source(enc2, pkt, sizeof(pkt), SERVAL_HIGH, nullptr) == SERVAL_OK);
+            CHECK(serval_decoder_add_source(dec, s, pkt, sizeof(pkt), SERVAL_HIGH) == SERVAL_OK);
+        }
+        uint8_t p190[20]{}, p191[20]{}, p192[20]{};
+        make_pkt(190u, p190, sizeof(p190));
+        make_pkt(191u, p191, sizeof(p191));
+        make_pkt(192u, p192, sizeof(p192));
+        CHECK(serval_encoder_add_source(enc, p190, sizeof(p190), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc, p191, sizeof(p191), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc2, p190, sizeof(p190), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc2, p191, sizeof(p191), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        // Emit Cauchy k=0 at win_end=192 covering {190, 191}; high_end=192 so {0, 1} stays alive!
+        CHECK(serval_encoder_emit_repair(enc, &tail_req, r1.data(), r1.size(), &f1) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, r1.data(), f1.bytes) == SERVAL_OK);
+
+        // Emit Cauchy k=0 from enc2 at win_end=193 covering 3 unknowns {190, 191, 192}.
+        // Identical Cauchy k=0 cancels {190, 191} against pivot {190, 191}, reducing to singleton x_192,
+        // while cand_expire_floor = 193 - 192 = 1 makes x_0 expirable!
+        CHECK(serval_encoder_add_source(enc2, p192, sizeof(p192), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_emit_repair(enc2, &tail_req, r2.data(), r2.size(), &f2) == SERVAL_OK);
+
+        std::vector<uint8_t> bad_r2 = r2;
+        bad_r2[8u + 2u] ^= 0xFFu;
+        bad_r2[8u + 3u] ^= 0xFFu;
+        CHECK(serval_decoder_add_repair(dec, bad_r2.data(), f2.bytes) == SERVAL_INCONSISTENT);
+
+        // Unrelated pivot {0, 1} MUST NOT have been expired! Verify by supplying source 0 -> recovers source 1!
+        serval_stats_t st_after{};
+        CHECK(serval_decoder_stats(dec, &st_after) == SERVAL_OK);
+        CHECK(st_after.projected == 0u);
+        CHECK(serval_decoder_add_source(dec, 0u, p0, sizeof(p0), SERVAL_HIGH) == SERVAL_OK);
+        uint8_t rec[64]{};
+        serval_packet_t pkt{};
+        CHECK(serval_decoder_pop_recovered(dec, rec, sizeof(rec), &pkt) == SERVAL_OK);
+        CHECK(pkt.seq == 1u && pkt.bytes == sizeof(p1) && std::memcmp(rec, p1, sizeof(p1)) == 0);
+
+        // Valid R2 must now succeed and recover x_192 cleanly.
+        CHECK(serval_decoder_add_repair(dec, r2.data(), f2.bytes) == SERVAL_OK);
+        CHECK(serval_decoder_pop_recovered(dec, rec, sizeof(rec), &pkt) == SERVAL_OK);
+        CHECK(pkt.seq == 192u && pkt.bytes == sizeof(p192) && std::memcmp(rec, p192, sizeof(p192)) == 0);
+
+        serval_encoder_destroy(enc);
+        serval_encoder_destroy(enc2);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(ebuf2);
+        std::free(dbuf);
+    }
+
+    // 2. P1-1: handle_late_source_var (both Pivot and Free branches) must validate back-reduced
+    //    varlen framing BEFORE unlinking pivots or committing the late source to the ring!
+    for (int late_is_free = 0; late_is_free <= 1; ++late_is_free) {
+        serval_stream_params_t params{};
+        serval_stream_params_default(&params);
+        params.mode = SERVAL_MODE_GENERAL;
+        params.window_packets = 64u;
+        params.max_packet_bytes = 64u;
+        params.framing = SERVAL_VARLEN;
+
+        serval_plan_t plan{};
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64_raw(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64_raw(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        uint8_t p0[16]{}, p1[16]{}, bad[52]{};
+        for (size_t i = 0u; i < sizeof(p0); ++i) {
+            p0[i] = static_cast<uint8_t>(0x11u + i);
+            p1[i] = static_cast<uint8_t>(0x41u + i);
+        }
+        std::memset(bad, 0xA5, sizeof(bad));
+
+        CHECK(serval_encoder_add_source(enc, p0, sizeof(p0), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        CHECK(serval_encoder_add_source(enc, p1, sizeof(p1), SERVAL_HIGH, nullptr) == SERVAL_OK);
+        std::vector<uint8_t> r0(plan.max_repair_bytes);
+        serval_frame_t f0{};
+        const serval_request_t tail_req{SERVAL_TAIL, 0u, 0u};
+        CHECK(serval_encoder_emit_repair(enc, &tail_req, r0.data(), r0.size(), &f0) == SERVAL_OK);
+        CHECK(serval_decoder_add_repair(dec, r0.data(), f0.bytes) == SERVAL_OK);
+
+        const uint64_t late_seq = late_is_free ? 1u : 0u;
+        const uint64_t other_seq = late_is_free ? 0u : 1u;
+        const uint8_t* real_late = late_is_free ? p1 : p0;
+        const uint8_t* real_other = late_is_free ? p0 : p1;
+
+        // Corrupt late source must fail framing validation without unlinking pivot or storing bad source.
+        CHECK(serval_decoder_add_source(dec, late_seq, bad, sizeof(bad), SERVAL_HIGH) == SERVAL_INCONSISTENT);
+        uint8_t rec[64]{};
+        serval_packet_t pkt{};
+        CHECK(serval_decoder_pop_recovered(dec, rec, sizeof(rec), &pkt) == SERVAL_EMPTY);
+
+        // Supplying the authentic late source afterwards must succeed (NOT DUPLICATE/INCONSISTENT) and recover other_seq!
+        CHECK(serval_decoder_add_source(dec, late_seq, real_late, 16u, SERVAL_HIGH) == SERVAL_OK);
+        CHECK(serval_decoder_pop_recovered(dec, rec, sizeof(rec), &pkt) == SERVAL_OK);
+        CHECK(pkt.seq == other_seq && pkt.bytes == 16u && std::memcmp(rec, real_other, 16u) == 0);
+
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(dbuf);
+    }
+
+    // 3. P1-4: Descriptor-size multiplication overflow must return SERVAL_INVALID WITHOUT zeroing
+    //    *out_emitted / *out_consumed, even when progress precedes descriptors and aliases payload[0].
+    {
+        serval_stream_params_t params{};
+        serval_stream_params_default(&params);
+        params.window_packets = 64u;
+        params.max_packet_bytes = 128u;
+        serval_plan_t plan{};
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+
+        void* ebuf = alloc_aligned64_raw(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64_raw(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        struct OrderedLayout {
+            size_t emitted;
+            size_t consumed;
+            serval_mut_span_t dsts[1];
+            serval_frame_t frames[1];
+            serval_span_t rx[1];
+            serval_status_t sts[1];
+        } lay{};
+        lay.emitted = size_t{0x12345678u};
+        lay.consumed = size_t{0x87654321u};
+        lay.dsts[0] = {reinterpret_cast<uint8_t*>(&lay.emitted), sizeof(lay.emitted)};
+        lay.rx[0] = {reinterpret_cast<const uint8_t*>(&lay.consumed), sizeof(lay.consumed)};
+
+        const size_t ovf_spans = (std::numeric_limits<size_t>::max() / sizeof(serval_mut_span_t)) + 1u;
+        const size_t ovf_frames = (std::numeric_limits<size_t>::max() / sizeof(serval_frame_t)) + 1u;
+        CHECK(serval_encoder_emit_repair_batch(enc, nullptr, lay.dsts, ovf_spans, lay.frames, &lay.emitted) == SERVAL_INVALID);
+        CHECK(lay.emitted == size_t{0x12345678u});
+        CHECK(serval_encoder_emit_repair_batch(enc, nullptr, lay.dsts, ovf_frames, lay.frames, &lay.emitted) == SERVAL_INVALID);
+        CHECK(lay.emitted == size_t{0x12345678u});
+
+        const size_t ovf_rx = (std::numeric_limits<size_t>::max() / sizeof(serval_span_t)) + 1u;
+        const size_t ovf_sts = (std::numeric_limits<size_t>::max() / sizeof(serval_status_t)) + 1u;
+        CHECK(serval_decoder_add_repair_batch(dec, lay.rx, ovf_rx, lay.sts, &lay.consumed) == SERVAL_INVALID);
+        CHECK(lay.consumed == size_t{0x87654321u});
+        CHECK(serval_decoder_add_repair_batch(dec, lay.rx, ovf_sts, lay.sts, &lay.consumed) == SERVAL_INVALID);
+        CHECK(lay.consumed == size_t{0x87654321u});
+
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(dbuf);
+    }
+
+    std::printf("[PASS] R4 M2 transactional expiry, late-source rollback, and descriptor-overflow non-mutation\n");
+}
+
 int main() {
     test_zero_hot_path_allocs_all_modes();
     test_batch_counts_and_partial_drain_resume();
     test_r2_c_api_reentrancy_aliasing_and_horizons();
+    test_r4_m2_transactional_expiry_late_source_and_overflow();
     std::printf("ALL C API TESTS PASSED!\n");
     return 0;
 }

@@ -2273,6 +2273,7 @@ static SERVAL_NOINLINE SERVAL_NO_TREE_VEC void impl_stream_r4_fold_class_gf8_gen
     uint8_t* class_base, uint32_t d_lim, const uint8_t* rho_pows,
     size_t coded_bytes, size_t cache_stride) noexcept {
     // Non-production fallback for synthetic d not in {3, 5}: scalar loop (0 vector registers, 0 spills).
+    if (d_lim > 8u) d_lim = 8u;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) unroll(disable) interleave(disable)
 #endif

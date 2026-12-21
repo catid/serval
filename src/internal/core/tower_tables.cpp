@@ -198,6 +198,9 @@ static_assert(kGf16GenPow256 == 0x0105u);
 using ScaleGf16Fn = void (*)(uint8_t*, uint8_t*, const uint8_t*, const uint8_t*, uint16_t, size_t) noexcept;
 
 // Local non-log split-nibble GF(2^16) vector scaler (zero dependency on kernels module or log tables).
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("no-tree-vectorize")))
+#endif
 void scale_gf16_nibble_256(uint8_t* lo, uint8_t* hi, uint16_t c) noexcept {
     const Tower16Twiddle tw = make_gf16_twiddle(c);
     if (tw.kind == Twiddle16Kind::Zero) {
