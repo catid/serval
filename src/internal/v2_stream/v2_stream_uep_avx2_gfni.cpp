@@ -3,7 +3,7 @@
 //
 // AVX2+GFNI v2_stream UEP compute leaves:
 //   - Retimed 2-Vec (64 B) SR4 & 1-Vec (32 B) SR6 self-reciprocal RS parity kernels
-//     (Correspondence with Jeff Reid <jeffareid@jeffareid.net>)
+//     (Correspondence with Jeff Reid)
 //   - Strided planar GF(2^32) 1-Dst UEP dot-product kernel
 // Strictly AVX2 + GFNI only (0 AVX-512/EVEX/COMDAT/.init_array/YMM spills).
 

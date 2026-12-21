@@ -7,7 +7,7 @@
 //
 // Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule
 // (`SERVAL_V2_LAW_UEP_GF8_SR_COHORT`):
-// Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+// Correspondence with Jeff Reid
 
 #include "internal/v2_stream/uep_stream.hpp"
 

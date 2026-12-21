@@ -3,7 +3,7 @@
 //
 // AVX-512+GFNI v2_stream UEP compute leaves:
 //   - Retimed 4-Vec (256 B) SR4 & 2-Vec (128 B) SR6 self-reciprocal RS parity kernels
-//     (Correspondence with Jeff Reid <jeffareid@jeffareid.net>)
+//     (Correspondence with Jeff Reid)
 //   - Strided planar GF(2^32) 1-Dst UEP dot-product kernel
 // Strictly AVX-512F/BW/DQ/VL + GFNI only (0 VBMI/VAES/COMDAT/.init_array/ZMM spills).
 

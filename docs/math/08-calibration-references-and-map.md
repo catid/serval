@@ -61,7 +61,7 @@ All unified streaming dispatch crossovers and cache layouts were calibrated on a
 - <a id="ref-bhargava2022"></a>**Fast multivariate multipoint evaluation (FOCS 2022).** V. Bhargava, S. Ghosh, Z. Guo, M. Kumar, and C. Umans, *Proc. FOCS 2022*. [arXiv:2205.00342](https://arxiv.org/abs/2205.00342)
 - <a id="ref-it2026"></a>**Fast LCH erasure decoding (IEEE TIT 2026).** C. Chen, S.-J. Lin, N. Tang, Y. S. Han, et al., *IEEE TIT*, 72(6):3784–3798, 2026. [DOI: 10.1109/TIT.2026.3685291](https://doi.org/10.1109/TIT.2026.3685291)
 - <a id="ref-thc2026"></a>**Vanishing polynomials via FWHT (2026).** N. Tang, Y. S. Han, and C. Chen, 2026. [arXiv:2611.39008](https://arxiv.org/abs/2611.39008)
-- <a id="ref-reid2026"></a>**Self-reciprocal Reed–Solomon polynomials & paired SIMD recurrences (2026).** Jeff Reid (`<jeffareid@jeffareid.net>`), correspondence on palindromic Reed–Solomon generator polynomials over `GF(2^8)` (`0x11D`) and paired-vector recurrence scheduling evaluated in Serval's priority streaming research.
+- <a id="ref-reid2026"></a>**Self-reciprocal Reed–Solomon polynomials & paired SIMD recurrences (2026).** Jeff Reid, correspondence on palindromic Reed–Solomon generator polynomials over `GF(2^8)` (`0x11D`) and paired-vector recurrence scheduling evaluated in Serval's priority streaming research.
 - <a id="ref-cheetah"></a>**Cheetah-RS, Leopard-RS, Wirehair, Siamese, CauchyCaterpillar.** Christopher A. Taylor (`<mrcatid@gmail.com>`): [Cheetah-RS](https://github.com/catid/cheetah), [Leopard-RS](https://github.com/catid/leopard), <a id="ref-wirehair"></a>[Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), and [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar).
 
 ---

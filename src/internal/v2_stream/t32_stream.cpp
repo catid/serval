@@ -1512,9 +1512,8 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             known_srcs[known_cnt] = rbody + static_cast<size_t>(cur_rslot) * kT32BodyBytes;
             known_z[known_cnt] = static_cast<uint8_t>(z);
             ++known_cnt;
-            if (rm.flag != 0u) {
-                stage_marker = static_cast<uint8_t>(stage_marker ^ kTinyTables.marker_inv_gf8[z]);
-            }
+            const uint8_t fmask = static_cast<uint8_t>(-static_cast<int8_t>(rm.flag != 0u));
+            stage_marker = static_cast<uint8_t>(stage_marker ^ (kTinyTables.marker_inv_gf8[z] & fmask));
             continue;
         }
         const uint8_t c8 = kTinyTables.marker_inv_gf8[z];
