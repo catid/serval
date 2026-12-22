@@ -6,11 +6,11 @@ Every measured throughput, latency, freeze, and workspace figure in this report 
 
 ### Headline Summary (`AMD Ryzen Threadripper 9980X`, `AVX-512+GFNI`)
 
-| Workload | Measured Performance | Key Comparison & Workspace Footprint |
+| Workload | Stream Goodput & Latency | Actual Output Throughput, Comparisons & Workspace |
 |:---|:---|:---|
-| **Rolling `R4` Repair Emission (`S = 1,408 B` fixed, `1T`)** | **`351–360 ns` (`W = 128`) · `631–651 ns` (`W = 1,024`) · `1.05–1.08 us` (`W = 4,096`)** | **`4.99–6.87 GB/s`** offered throughput at `W = 1,024` (**`4.89x–5.43x` faster** `p50` than `Siamese`; **`12.13x` faster `p50` & `32.2x` tighter `p99` at `10%` cadence, `12.06x` `p50` at `25%` cadence** at `W = 4,096`); scales to `W = 16,384` (`3.00–3.06 us`) |
-| **Incremental `M2-DEC` Decode (`S = 1,408 B`)** | **`10.10 GB/s` (`W = 128, 5%`) · `6.56 GB/s` (`W = 1,024, 5%`) `1T` · `48.63 GB/s` (`8T`, `10%`)** | **`5.60 GB/s`** (`W = 128`) and **`4.26 GB/s`** (`W = 1,024`) under `16`-packet reordering in **`1.19 MiB–2.74 MiB`** (`R = 16`, `reorder_packets = 32`; `1.27 MiB–2.78 MiB` at `R = 0`) caller workspace; **`2.28 GB/s` `1T` / `19.53 GB/s` `8T`** (`W = 128`) under `99%` independent source loss + catch-up repairs |
-| **3-Tier Priority Media & `16`-Core SFU Relays (`W = 128`)** | **`13.00–13.91 GB/s` mean (`13.08–14.02` median) `1T` · `203.4` / `209.3 GB/s` (`GF(2^16)`) & `198.7` / `204.1 GB/s` (`GF(2^8)`) at `16T` warm** | **`261.4 GB/s`** `16T` warm wire encode (`1.52 us` `p50`) & **`39.4 GB/s`** mean (`41.1` median) `16T` warm SFU relay (`16` streams); **`36.4 GB/s` encode & `18.0 GB/s` SFU relay** across **`512` cold concurrent streams** (`16T`) in **`165.50 + 401.19 KiB`** (`169,472 + 410,816 B`) per-stream workspace |
+| **Rolling `R4` Repair Emission (`S = 1,408 B` fixed, `1T`)** | **`351–360 ns` (`W = 128`) · `631–651 ns` (`W = 1,024`) · `1.05–1.08 us` (`W = 4,096`)** · **`4.99–6.87 GB/s`** offered stream (`W = 1,024`; **`37.12 GB/s`** at `8T` `25%`) | **`3.91–4.01 GB/s`** (`W = 128`) · **`2.16–2.23 GB/s`** (`W = 1,024`) standalone repair output (`1,408 B / emit_p50`; **`0.69–1.25 GB/s`** amortized at `1T`, **`9.28 GB/s`** at `8T` `25%`); **`4.89x–5.43x` faster** `p50` than `Siamese` at `W = 1,024` (**`12.06x–12.13x`** at `W = 4,096`); scales to `W = 16,384` (`3.00–3.06 us`, `0.46–0.47 GB/s` standalone emit) |
+| **Incremental `M2-DEC` Decode (`S = 1,408 B`)** | **`10.10 GB/s`** (`W = 128, 5%`) · **`6.56 GB/s`** (`W = 1,024, 5%`) `1T` · **`48.63 GB/s`** (`8T`, `W = 128, 10%`) **stream goodput** | **`0.49 GB/s`** (`1T`, `W = 128, 5%`), **`0.73 GB/s`** (`1T`, `10%`), **`0.33 GB/s`** (`1T`, `W = 1,024, 5%`), and **`4.69 GB/s`** (`8T`, `W = 128, 10%`) **rebuilt lost-byte output**; under `99%` loss **`2.19 GB/s` `1T` (`2.28` stream) / `18.73 GB/s` `8T` (`19.53` stream)** rebuilt output (`1.19–2.78 MiB` caller workspace across `W = 128..1,024` at `5%–25%` loss) |
+| **3-Tier Priority Media & `16`-Core SFU Relays (`W = 128`)** | **`13.00–13.91 GB/s`** mean (`13.08–14.02` median) `1T` · **`203.4` / `209.3 GB/s`** (`GF(2^16)`) & **`198.7` / `204.1 GB/s`** (`GF(2^8)`) `16T` warm **stream encode** | **`261.4 GB/s`** `16T` warm encode wire output (`1.52 us` `p50`), **`8.40 GB/s`** `16T` decode rebuilt lost-byte output (`55.5 GB/s` stream), & **`6.23 GB/s` rebuilt lost-byte output + `51.4 GB/s` relayed wire** (`39.4` mean / `41.1 GB/s` median stream) on `16T` warm SFU relay (**`2.71 GB/s` rebuilt + `22.3 GB/s` wire** across `512` cold streams in `165.50 + 401.19 KiB`/stream) |
 | **`1080p60` 3-Layer Live Video (`<= 1.25x` Wire Cap, `24` Held-Out `TL3_0B` Traces)** | **`8.55 s/min` ref-chain freeze / `9.91 s/min` display-tick freeze (`87.75%` playable `L0`, `100 ms` / `60 ms` RTT)** | Priority FEC + paid RTCP NACK (`HIGH`/`MED` resends) inside `1.25x` beats pure-FEC time-paced EW-RS (`9.34 / 10.14 s/min`; `9.73 / 10.72` with paid NACK), tuned EW-RS (`9.52 / 10.29 s/min`), pure-FEC equal protection (`13.52 / 14.14 s/min`), and historical `v1` equal protection + NACK (`12.67 / 13.41`) |
 | **Tiny `67`-Byte Variable-Length Framing (`W = 64, 0..64 B`)** | **`100–110 ns` emit `p50` (`111–121 ns` `p99`) · `160–221 ns` per-repair ingest `p50` (`1T`)** | Recovers `1`–`3` packet bursts (`130 ns` emit / `200–251 ns` per-repair ingest `p50` on `AVX2+GFNI`) in **`30.56 KiB`** (`5,568 + 25,728 B`) caller workspace at `W = 64` (**`42.06 KiB`** at `W = 128`) |
 
@@ -43,21 +43,24 @@ External competitor revisions recorded in [`results/competitors/environment.txt`
 
 ### 1.3 Fair-Benchmarking Rules
 1. **Payload Verification Accounting:** Every decode and SFU-relay cell initializes deterministic PRNG payloads and `memcmp`-verifies reconstructed bytes against ground truth (`verified == 1` across all `115` rows of `serval_v2_benchmarks.csv`; `verified_pkts > 0` on every `Decode` and `SFU_Relay` row of `r4_stage1_sfu_multistream.csv` and `r4_stage3_multi_isa_sr_ab.csv`, while pure `Encode` rows measure sender throughput with `verified_pkts == 0`; in `r4_stage2_full_shootout_summary.csv`, Serval arms verify recovered packets via `libserval_verified_pkts` while baseline EW-RS recovery is verified via `sim_verified_pkts`).
-2. **Exact Throughput Denominators (`GB/s = 10^9 B/s`):**
-   - `R4` (`serval_v2_benchmarks.csv`, `suite = r4`): `1,408 B / combined_ns` (fixed-size `1,408 B` packets).
-   - `M2-DEC` (`suite = m2`): `total_timed_source_packets * 1,408 B / decoder_ns` across all timed source packets (`4W` sources per warm pass, `W + 128` sources per stream per cold pass; multithreaded runs sum the maximum worker decoder time per synchronized pass).
-   - `serval_uep_sfu_bench` (`r4_stage1_sfu_multistream.csv`, `r4_stage3_multi_isa_sr_ab.csv`): Priority media workloads divide the `20,570 B` of original media per `24`-packet VBR cohort (**mean `857.08 B`**, max `1,200 B`) by elapsed seconds (`wire_GBps` is reported separately). The `General 1,204 B Slot` (`FullSlot1204`) baseline rows measure **`1,204 B` coded-slot throughput** (`fixed_size = 1`, including 4-byte length/padding).
+2. **Stream Goodput vs. Actual Output Throughput Denominators (`GB/s = 10^9 B/s`):**
+   Systematic streaming FEC benchmarks report two distinct quantities — **stream goodput** (the total protected source stream traversing the encoder or decoder per second, matching the denominator used by `Siamese`, `CauchyCaterpillar`, and `SWiF-Codec`) and **output throughput** (newly synthesized repair bytes on encode or newly solved lost bytes on decode per second). Both are surfaced side-by-side throughout this report and via [`bench/scripts/report_output_throughput.py`](bench/scripts/report_output_throughput.py):
+   - `R4` Encode (`serval_v2_benchmarks.csv`, `suite = r4`): **Offered stream goodput** = `1,408 B / combined_ns` (`enc_gbs`, aggregate across threads); **amortized repair output** = `(1,408 B / cadence) / combined_ns = enc_gbs / cadence`; **standalone repair-emit output** = `1,408 B / emit_p50_ns` (pure per-repair emission rate when `emit_repair` is called).
+   - `M2-DEC` Decode (`suite = m2`): **Stream goodput** = `total_timed_source_packets * 1,408 B / decoder_ns` (`dec_gbs`, across `4W` sources per warm pass or `W + 128` sources per stream per cold pass; multithreaded runs sum the maximum worker decoder time per synchronized pass); **reconstructed lost-byte output** = `erased_recovered_bytes / decoder_ns = dec_gbs * (lost / total_srcs)` from `bench_serval`'s deterministic SplitMix64 loss draws (`seed = 0x53455256414C3030`, `warmup = 2`, `reps = 15`, where the final `16` packets per pass are exempted from loss draws so trailing bursts resolve cleanly).
+   - Symmetric Channel Loss (`suite = sym`, `results/serval_symmetric_loss.csv`): Drops **both** source packets and blind open-loop sender repair frames (`SERVAL_NORMAL` + end-of-pass `SERVAL_TAIL`) at the same independent SplitMix64 loss rate and reports `enc_stream_gbs`, `emitted_repair_gbs` (`emitted_repair_bytes / enc_ns`), `stream_goodput_gbs`, and `rebuilt_output_gbs` (`erased_recovered_bytes / dec_ns`) directly.
+   - `serval_uep_sfu_bench` (`r4_stage1_sfu_multistream.csv`, `r4_stage3_multi_isa_sr_ab.csv`): **Stream goodput** (`offered_media_GBps` median / `mean_offered_GBps` mean) divides `20,570 B` of original media per `24`-packet VBR cohort (**mean `857.08 B`**, max `1,200 B`) by elapsed seconds; **wire output** (`wire_GBps`) measures total emitted/relayed wire bytes per second (`24` sources + `4` repairs); **reconstructed lost-byte output** (`recovered_media_GBps`) measures actual solved erased media bytes per second (`3` dropped packets per `24`-packet cohort). `General 1,204 B Slot` (`FullSlot1204`) baseline rows measure **`1,204 B` coded-slot throughput** (`fixed_size = 1`, including 4-byte length/padding).
 3. **Warm (`1` Stream/Core) vs. Cold (`32` Streams/Core) Working Sets:** `L1_L2_warm` measures steady-state `1`-stream/core throughput (`16` streams at `16` cores); `Cold_SFU_32x` rotates `32` independent stream workspaces per physical thread (`512` concurrent streams at `16` cores) to measure L3/DRAM multi-room SFU capacity.
 4. **Equal Chronological Wire Cap for Video (`<= 1.25x`):** In `1080p60` video evaluations, every codec arm operates under the identical cumulative chronological wire ceiling `1.25x`, charging every source framing byte, repair header byte, `16 B` reverse-path RTCP `NACK` and `PLI` control packets, and retransmission packet against the budget.
 
 ### 1.4 Reproducibility Commands
 
 ```bash
-# A. Regenerate all four publication PNG charts directly from the committed CSV artifacts (0 warnings):
+# A. Regenerate publication PNG charts and print stream-goodput vs. output-throughput tables from committed CSVs:
 python3 -B -W error::UserWarning bench/scripts/plot_benchmarks.py
 python3 -B -W error::UserWarning bench/scripts/plot_uep_benchmarks.py
+python3 -B bench/scripts/report_output_throughput.py
 
-# B. Build & re-run Serval R4, M2-DEC, T32, and Priority/SFU benchmarks on pinned cores:
+# B. Build & re-run Serval R4, M2-DEC, T32, Symmetric-Loss, and Priority/SFU benchmarks on pinned cores:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DSERVAL_BUILD_BENCHMARKS=ON -DSERVAL_BUILD_UEP_EVAL=ON
 cmake --build build --parallel
@@ -67,6 +70,10 @@ taskset -c 2 ./build/bench_serval --suite all --isa avx512_gfni
 taskset -c 2 ./build/bench_serval --suite r4  --isa avx512_gfni --w 1024 --s 1408 --cadence 4
 taskset -c 2 ./build/bench_serval --suite m2  --isa avx512_gfni --w 128  --s 1408 --loss 5 --reorder 0
 taskset -c 2 ./build/bench_serval --suite t32 --isa avx512_gfni --w 64   --s 64   --burst 3
+
+# Opt-in symmetric channel-loss sweep (sources + repairs both dropped at 5% and 10%, 1T & 8T):
+taskset -c 2   ./build/bench_serval --suite sym --isa avx512_gfni --threads 1 --csv-out    results/serval_symmetric_loss.csv
+taskset -c 2-9 ./build/bench_serval --suite sym --isa avx512_gfni --threads 8 --csv-append results/serval_symmetric_loss.csv
 
 # 1..16-core multi-stream SFU scaling CSV & 1T and 8T multi-ISA priority sweep CSV:
 ./build/serval_uep_sfu_bench --out-csv build/r4_stage1_sfu_multistream.csv
@@ -91,22 +98,24 @@ bash bench/competitors/scripts/run_all.sh
 
 ![Serval Causal Sliding-Window Streaming Multi-ISA Portability & External Competitors](docs/charts/mode2_isa_and_competitors.png)
 
-### 2.1 Sliding-Window Repair Emission Latency & Offered Throughput vs. Fresh Siamese (`S = 1,408 B`, 1 Core)
+### 2.1 Sliding-Window Repair Emission Latency, Stream Goodput & Repair Output vs. Fresh Siamese (`S = 1,408 B`, 1 Core)
 
-Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (`suite = r4`, `AVX-512+GFNI`, `fixed_size = 1`) vs. [`results/competitors/siamese_progressive_fresh.csv`](results/competitors/siamese_progressive_fresh.csv) (`AVX2`). `Combined (ns/pkt)` measures the amortized sender cost of `add_source` plus periodic `emit_repair` at the stated cadence (`Offered GB/s = 1,408 / combined_ns`).
+Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (`suite = r4`, `AVX-512+GFNI`, `fixed_size = 1`) vs. [`results/competitors/siamese_progressive_fresh.csv`](results/competitors/siamese_progressive_fresh.csv) (`AVX2`). `Offered Stream` (`1,408 / combined_ns`) measures protected source goodput including `add_source` and periodic `emit_repair`; `Amortized Repair Out` (`Offered / cadence`) measures continuous repair-byte generation at that cadence; `Standalone Emit Out` (`1,408 / emit_p50`) measures pure per-repair byte output speed.
 
-| Window `W` | Cadence | Serval Combined (`ns/pkt`) | Serval Offered (`GB/s`) | Serval Emit `p50 / p99` (`ns`) | Siamese Emit `p50 / p99` (`ns`) | Speedup (`p50` / `p99`) | Enc Workspace |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| `128` | `10%` (`1:10`) | `234.30` | **`6.01`** | **`351 / 401`** | `1,412 / 2,680` | **`4.02x` / `6.7x`** | `0.23 MiB` |
-| `128` | `25%` (`1:4`) | `273.70` | **`5.14`** | **`360 / 391`** | `1,031 / 1,291` | **`2.86x` / `3.3x`** | `0.23 MiB` |
-| `1,024` | `10%` (`1:10`) | `204.85` | **`6.87`** | **`651 / 721`** | `3,535 / 11,843` | **`5.43x` / `16.4x`** | `1.64 MiB` |
-| `1,024` | `25%` (`1:4`) | `282.03` | **`4.99`** | **`631 / 701`** | `3,085 / 3,763` | **`4.89x` / `5.4x`** | `1.64 MiB` |
-| `4,096` | `10%` (`1:10`) | `300.25` | **`4.69`** | **`1,082 / 1,523`** | `13,120 / 49,053` | **`12.13x` / `32.2x`** | `6.24 MiB` |
-| `4,096` | `25%` (`1:4`) | `431.40` | **`3.26`** | **`1,052 / 1,141`** | `12,689 / 15,781` | **`12.06x` / `13.8x`** | `6.24 MiB` |
-| `8,192` | `10%` (`1:10`) | `351.10` | **`4.01`** | **`1,493 / 3,014`** | — | — | `11.77 MiB` |
-| `8,192` | `25%` (`1:4`) | `549.02` | **`2.56`** | **`1,503 / 2,644`** | — | — | `11.77 MiB` |
-| `16,384` | `10%` (`1:10`) | `515.77` | **`2.73`** | **`3,064 / 6,610`** | Unsupported (`W <= 16,000`) | — | `22.84 MiB` |
-| `16,384` | `25%` (`1:4`) | `940.97` | **`1.50`** | **`3,004 / 6,420`** | Unsupported (`W <= 16,000`) | — | `22.84 MiB` |
+| Window `W` | Cadence | Combined (`ns/pkt`) | Offered Stream (`GB/s`) | Amortized Repair Out (`GB/s`) | Standalone Emit Out (`GB/s`) | Serval Emit `p50 / p99` (`ns`) | Siamese Emit `p50 / p99` (`ns`) | Speedup (`p50` / `p99`) | Enc Workspace |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `128` | `10%` (`1:10`) | `234.30` | **`6.01`** | **`0.60`** | **`4.01`** | **`351 / 401`** | `1,412 / 2,680` | **`4.02x` / `6.7x`** | `0.23 MiB` |
+| `128` | `25%` (`1:4`) | `273.70` | **`5.14`** | **`1.29`** | **`3.91`** | **`360 / 391`** | `1,031 / 1,291` | **`2.86x` / `3.3x`** | `0.23 MiB` |
+| `1,024` | `10%` (`1:10`) | `204.85` | **`6.87`** | **`0.69`** | **`2.16`** | **`651 / 721`** | `3,535 / 11,843` | **`5.43x` / `16.4x`** | `1.64 MiB` |
+| `1,024` | `25%` (`1:4`) | `282.03` | **`4.99`** | **`1.25`** | **`2.23`** | **`631 / 701`** | `3,085 / 3,763` | **`4.89x` / `5.4x`** | `1.64 MiB` |
+| `4,096` | `10%` (`1:10`) | `300.25` | **`4.69`** | **`0.47`** | **`1.30`** | **`1,082 / 1,523`** | `13,120 / 49,053` | **`12.13x` / `32.2x`** | `6.24 MiB` |
+| `4,096` | `25%` (`1:4`) | `431.40` | **`3.26`** | **`0.82`** | **`1.34`** | **`1,052 / 1,141`** | `12,689 / 15,781` | **`12.06x` / `13.8x`** | `6.24 MiB` |
+| `8,192` | `10%` (`1:10`) | `351.10` | **`4.01`** | **`0.40`** | **`0.94`** | **`1,493 / 3,014`** | — | — | `11.77 MiB` |
+| `8,192` | `25%` (`1:4`) | `549.02` | **`2.56`** | **`0.64`** | **`0.94`** | **`1,503 / 2,644`** | — | — | `11.77 MiB` |
+| `16,384` | `10%` (`1:10`) | `515.77` | **`2.73`** | **`0.27`** | **`0.46`** | **`3,064 / 6,610`** | Unsupported (`W <= 16,000`) | — | `22.84 MiB` |
+| `16,384` | `25%` (`1:4`) | `940.97` | **`1.50`** | **`0.37`** | **`0.47`** | **`3,004 / 6,420`** | Unsupported (`W <= 16,000`) | — | `22.84 MiB` |
+
+- **8-Core & Cold-Cache Rolling `R4` (`W = 1,024`, `S = 1,408 B`, `25%` Cadence, `AVX-512+GFNI`):** Across `8` warm cores (`8` streams), rolling `R4` reaches **`37.12 GB/s` offered stream goodput** and **`9.28 GB/s` amortized repair output** (`emit_p50 = 681 ns`, `2.07 GB/s`/core standalone emit). Under `Cold_SFU_32x` (`32` rotating streams/core), `1T` sustains **`2.28 GB/s` stream goodput** (`0.57 GB/s` amortized repair output, `0.95 GB/s` standalone emit at `1,482 ns` `p50`) and `8T` (`256` streams) sustains **`3.15 GB/s` stream goodput** (`0.79 GB/s` amortized repair output).
 
 ### 2.2 Rolling `R4` Portability Across All 7 CPU Backends (`W = 1,024`, `S = 1,408 B`, `25%` Cadence, 1 Core)
 
@@ -144,28 +153,28 @@ Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) a
 
 ![Serval Low-Latency Causal Streaming: M2-DEC, R4 vs Fresh Siamese, and Tiny 67-Byte Variable-Length Framing](docs/charts/v2_streaming_m2_r4_tiny.png)
 
-### 3.1 Decode Goodput Across Loss Rates & Out-of-Order Arrival (`AVX-512+GFNI`, `S = 1,408 B`, 1 Core)
+### 3.1 Decode Stream Goodput & Reconstructed Lost-Byte Output Across Loss Rates (`AVX-512+GFNI`, `S = 1,408 B`, 1 Core)
 
-Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (`suite = m2`). `R = 0` delivers packets in sequence order (default `reorder_packets = 64`); `R = 16` permutes arrivals across a `16`-packet reorder window with configured `reorder_packets = 32`. Median in-order `add_source` runs in **`30 ns` `p50`** across all window sizes `W = 128..8,192`.
+Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (`suite = m2`). `R = 0` delivers packets in sequence order (default `reorder_packets = 64`); `R = 16` permutes arrivals across a `16`-packet reorder window (`reorder_packets = 32`). `Stream Goodput` divides all timed source bytes by total decoder time (`30 ns` `p50` in-order `add_source`), while `Rebuilt Output` (`dec_gbs * lost / total_srcs`) reports newly reconstructed erased bytes per second.
 
-| Window `W` | Uniform Loss | In-Order (`R = 0`) Goodput | In-Order Source / Repair `p50` (`ns`) | Reordered (`R = 16`) Goodput | Reordered Source / Repair `p50` (`ns`) | Dec Caller Workspace (`R = 0` / `R = 16`) |
-|---:|---:|---:|---:|---:|---:|---:|
-| `128` | `5%` | **`10.10 GB/s`** | `30 / 1,021` | **`5.60 GB/s`** | `70 / 1,772` | `1.27 MiB / 1.19 MiB` |
-| `128` | `10%` | **`7.68 GB/s`** | `30 / 811` | **`4.02 GB/s`** | `100 / 1,422` | `1.27 MiB / 1.19 MiB` |
-| `128` | `15%` | **`6.24 GB/s`** | `30 / 722` | **`3.33 GB/s`** | `120 / 1,272` | `1.27 MiB / 1.19 MiB` |
-| `128` | `25%` | **`4.54 GB/s`** | `30 / 641` | **`2.35 GB/s`** | `190 / 1,141` | `1.27 MiB / 1.19 MiB` |
-| `1,024` | `5%` | **`6.56 GB/s`** | `30 / 1,773` | **`4.26 GB/s`** | `70 / 2,554` | `2.78 MiB / 2.74 MiB` |
-| `1,024` | `10%` | **`4.79 GB/s`** | `30 / 1,552` | **`3.01 GB/s`** | `100 / 2,203` | `2.78 MiB / 2.74 MiB` |
-| `1,024` | `15%` | **`3.83 GB/s`** | `30 / 1,292` | **`2.48 GB/s`** | `120 / 1,793` | `2.78 MiB / 2.74 MiB` |
-| `1,024` | `25%` | **`2.94 GB/s`** | `30 / 991` | **`1.84 GB/s`** | `190 / 1,482` | `2.78 MiB / 2.74 MiB` |
-| `4,096` | `5%` | **`4.81 GB/s`** | `30 / 2,734` | **`3.50 GB/s`** | `80 / 3,345` | `7.18 MiB / 7.14 MiB` |
-| `4,096` | `10%` | **`3.61 GB/s`** | `30 / 2,063` | **`2.34 GB/s`** | `100 / 2,845` | `7.18 MiB / 7.14 MiB` |
-| `4,096` | `15%` | **`2.89 GB/s`** | `30 / 1,813` | **`2.01 GB/s`** | `121 / 2,324` | `7.18 MiB / 7.14 MiB` |
-| `4,096` | `25%` | **`2.12 GB/s`** | `30 / 1,482` | **`1.42 GB/s`** | `190 / 2,013` | `7.18 MiB / 7.14 MiB` |
-| `8,192` | `5%` | **`3.48 GB/s`** | `30 / 3,195` | **`2.44 GB/s`** | `80 / 4,296` | `12.75 MiB / 12.71 MiB` |
-| `8,192` | `10%` | **`2.60 GB/s`** | `30 / 2,263` | **`1.74 GB/s`** | `110 / 3,004` | `12.75 MiB / 12.71 MiB` |
-| `8,192` | `15%` | **`2.00 GB/s`** | `30 / 2,053` | **`1.53 GB/s`** | `130 / 2,564` | `12.75 MiB / 12.71 MiB` |
-| `8,192` | `25%` | **`1.39 GB/s`** | `30 / 1,652` | **`1.05 GB/s`** | `191 / 2,193` | `12.75 MiB / 12.71 MiB` |
+| Window `W` | Uniform Loss | In-Order (`R = 0`) Stream Goodput | In-Order Rebuilt Output | In-Order Source / Repair `p50` (`ns`) | Reordered (`R = 16`) Stream Goodput | Reordered Rebuilt Output | Reordered Source / Repair `p50` (`ns`) | Dec Caller Workspace (`R = 0` / `R = 16`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `128` | `5%` | **`10.10 GB/s`** | **`0.49 GB/s`** | `30 / 1,021` | **`5.60 GB/s`** | **`0.27 GB/s`** | `70 / 1,772` | `1.27 MiB / 1.19 MiB` |
+| `128` | `10%` | **`7.68 GB/s`** | **`0.73 GB/s`** | `30 / 811` | **`4.02 GB/s`** | **`0.38 GB/s`** | `100 / 1,422` | `1.27 MiB / 1.19 MiB` |
+| `128` | `15%` | **`6.24 GB/s`** | **`0.87 GB/s`** | `30 / 722` | **`3.33 GB/s`** | **`0.47 GB/s`** | `120 / 1,272` | `1.27 MiB / 1.19 MiB` |
+| `128` | `25%` | **`4.54 GB/s`** | **`1.08 GB/s`** | `30 / 641` | **`2.35 GB/s`** | **`0.56 GB/s`** | `190 / 1,141` | `1.27 MiB / 1.19 MiB` |
+| `1,024` | `5%` | **`6.56 GB/s`** | **`0.33 GB/s`** | `30 / 1,773` | **`4.26 GB/s`** | **`0.21 GB/s`** | `70 / 2,554` | `2.78 MiB / 2.74 MiB` |
+| `1,024` | `10%` | **`4.79 GB/s`** | **`0.48 GB/s`** | `30 / 1,552` | **`3.01 GB/s`** | **`0.30 GB/s`** | `100 / 2,203` | `2.78 MiB / 2.74 MiB` |
+| `1,024` | `15%` | **`3.83 GB/s`** | **`0.58 GB/s`** | `30 / 1,292` | **`2.48 GB/s`** | **`0.37 GB/s`** | `120 / 1,793` | `2.78 MiB / 2.74 MiB` |
+| `1,024` | `25%` | **`2.94 GB/s`** | **`0.74 GB/s`** | `30 / 991` | **`1.84 GB/s`** | **`0.46 GB/s`** | `190 / 1,482` | `2.78 MiB / 2.74 MiB` |
+| `4,096` | `5%` | **`4.81 GB/s`** | **`0.24 GB/s`** | `30 / 2,734` | **`3.50 GB/s`** | **`0.18 GB/s`** | `80 / 3,345` | `7.18 MiB / 7.14 MiB` |
+| `4,096` | `10%` | **`3.61 GB/s`** | **`0.36 GB/s`** | `30 / 2,063` | **`2.34 GB/s`** | **`0.24 GB/s`** | `100 / 2,845` | `7.18 MiB / 7.14 MiB` |
+| `4,096` | `15%` | **`2.89 GB/s`** | **`0.43 GB/s`** | `30 / 1,813` | **`2.01 GB/s`** | **`0.30 GB/s`** | `121 / 2,324` | `7.18 MiB / 7.14 MiB` |
+| `4,096` | `25%` | **`2.12 GB/s`** | **`0.53 GB/s`** | `30 / 1,482` | **`1.42 GB/s`** | **`0.36 GB/s`** | `190 / 2,013` | `7.18 MiB / 7.14 MiB` |
+| `8,192` | `5%` | **`3.48 GB/s`** | **`0.17 GB/s`** | `30 / 3,195` | **`2.44 GB/s`** | **`0.12 GB/s`** | `80 / 4,296` | `12.75 MiB / 12.71 MiB` |
+| `8,192` | `10%` | **`2.60 GB/s`** | **`0.26 GB/s`** | `30 / 2,263` | **`1.74 GB/s`** | **`0.17 GB/s`** | `110 / 3,004` | `12.75 MiB / 12.71 MiB` |
+| `8,192` | `15%` | **`2.00 GB/s`** | **`0.30 GB/s`** | `30 / 2,053` | **`1.53 GB/s`** | **`0.23 GB/s`** | `130 / 2,564` | `12.75 MiB / 12.71 MiB` |
+| `8,192` | `25%` | **`1.39 GB/s`** | **`0.35 GB/s`** | `30 / 1,652` | **`1.05 GB/s`** | **`0.26 GB/s`** | `191 / 2,193` | `12.75 MiB / 12.71 MiB` |
 
 ### 3.2 `M2-DEC` Portability Across All 7 CPU Backends (`S = 1,408 B`, 1 Core)
 
@@ -183,21 +192,48 @@ Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (
 
 *Metric interpretation (`L99` `add_rep_p50_ns` vs. end-to-end goodput):* `add_rep_p50_ns` measures the median wall time of a **single** `add_repair` call, whereas `Goodput` (`total_timed_source_packets * 1,408 B / decoder_ns`) divides total original source payload bytes by cumulative decoder time across all ingested sources and repairs. Under `5%` loss, the benchmark emits baseline rolling repairs on a 12-source cadence (bursting 2 repairs whenever `lost_since_repair >= 4`, plus a final deficit flush), so each repair arrival typically patches newly arrived/recovered sources across ~12 sequence steps into the rolling cache (`1,021 ns` `p50` at `W = 128`) while typically ~`95%` of source packets (with the final 16 sources exempted from loss draws) traverse the `30 ns` systematic fastpath (`10.10 GB/s`). Under `99%` independent source loss (`L99`), almost all systematic packets are dropped before `add_source` and the harness emits loss-triggered repairs immediately whenever `lost_since_repair > 0` — adding one extra repair on qualifying `16`-source boundaries (`(seq + 1) % 16 == 0`) plus a trailing deficit flush at pass end. Because each dropped packet immediately triggers a repair (often leaving a single unresolved unknown with `active_pivots == 0` that resolves via `M2-DEC`'s direct single-erasure fastpath, with multi-row RREF handling overlapping/reordered deficits), individual `add_repair` calls typically advance the rolling window by one source position (aside from periodic cache bank rebuilds; `491 ns` `p50` at `W = 128`), while end-to-end goodput (`2.28 GB/s`) reflects ingesting and solving ~`1` repair frame per original source packet rather than `1` per `12` sources.
 
-| Suite & Workload (`AVX-512+GFNI`, `S = 1,408 B`) | Window `W` | Threads | Cache Regime | Goodput | Source / Repair `p50` (`ns`) | Dec Caller Workspace |
-|:---|---:|---:|:---|---:|---:|---:|
-| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `128` | `1T` | `L1_L2_warm` | **`2.28 GB/s`** | `30 / 491` | `0.88 MiB` |
-| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `1,024` | `1T` | `L1_L2_warm` | **`1.57 GB/s`** | `30 / 651` | `8.42 MiB` |
-| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `4,096` | `1T` | `L1_L2_warm` | **`0.94 GB/s`** | `30 / 1,152` | `83.44 MiB` |
-| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `8,192` | `1T` | `L1_L2_warm` | **`0.56 GB/s`** | `30 / 1,292` | `302.17 MiB` |
-| `M2-DEC` `10%` Loss (`1T` Cold_SFU_32x) | `128` | `1T` | `Cold_SFU_32x` | **`6.92 GB/s`** | `30 / 871` | `1.27 MiB` |
-| `M2-DEC` `99%` Independent Loss (`1T` Cold_SFU_32x) | `128` | `1T` | `Cold_SFU_32x` | **`1.77 GB/s`** | `30 / 631` | `0.88 MiB` |
-| `M2-DEC` `10%` Loss (`1T` Cold_SFU_32x) | `1,024` | `1T` | `Cold_SFU_32x` | **`3.19 GB/s`** | `70 / 1,562` | `2.78 MiB` |
-| `M2-DEC` `10%` Loss (`8T` L1_L2_warm) | `128` | `8T` | `L1_L2_warm` | **`48.63 GB/s`** | `40 / 802` | `1.27 MiB` |
-| `M2-DEC` `99%` Independent Loss (`8T` L1_L2_warm) | `128` | `8T` | `L1_L2_warm` | **`19.53 GB/s`** | `40 / 431` | `0.88 MiB` |
-| `M2-DEC` `10%` Loss (`8T` L1_L2_warm) | `1,024` | `8T` | `L1_L2_warm` | **`19.88 GB/s`** | `230 / 1,812` | `2.78 MiB` |
-| `M2-DEC` `10%` Loss (`8T` Cold_SFU_32x) | `128` | `8T` | `Cold_SFU_32x` | **`13.73 GB/s`** | `181 / 3,165` | `1.27 MiB` |
-| `M2-DEC` `99%` Independent Loss (`8T` Cold_SFU_32x) | `128` | `8T` | `Cold_SFU_32x` | **`5.05 GB/s`** | `130 / 1,161` | `0.88 MiB` |
-| `M2-DEC` `10%` Loss (`8T` Cold_SFU_32x) | `1,024` | `8T` | `Cold_SFU_32x` | **`6.44 GB/s`** | `231 / 8,433` | `2.78 MiB` |
+| Suite & Workload (`AVX-512+GFNI`, `S = 1,408 B`) | Window `W` | Threads | Cache Regime | Stream Goodput | Rebuilt Lost-Byte Output | Source / Repair `p50` (`ns`) | Dec Caller Workspace |
+|:---|---:|---:|:---|---:|---:|---:|---:|
+| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `128` | `1T` | `L1_L2_warm` | **`2.28 GB/s`** | **`2.19 GB/s`** | `30 / 491` | `0.88 MiB` |
+| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `1,024` | `1T` | `L1_L2_warm` | **`1.57 GB/s`** | **`1.55 GB/s`** | `30 / 651` | `8.42 MiB` |
+| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `4,096` | `1T` | `L1_L2_warm` | **`0.94 GB/s`** | **`0.93 GB/s`** | `30 / 1,152` | `83.44 MiB` |
+| `M2-DEC` `99%` Independent Loss + Catch-Up Repairs | `8,192` | `1T` | `L1_L2_warm` | **`0.56 GB/s`** | **`0.55 GB/s`** | `30 / 1,292` | `302.17 MiB` |
+| `M2-DEC` `10%` Loss (`1T` Cold_SFU_32x) | `128` | `1T` | `Cold_SFU_32x` | **`6.92 GB/s`** | **`0.65 GB/s`** | `30 / 871` | `1.27 MiB` |
+| `M2-DEC` `99%` Independent Loss (`1T` Cold_SFU_32x) | `128` | `1T` | `Cold_SFU_32x` | **`1.77 GB/s`** | **`1.64 GB/s`** | `30 / 631` | `0.88 MiB` |
+| `M2-DEC` `10%` Loss (`1T` Cold_SFU_32x) | `1,024` | `1T` | `Cold_SFU_32x` | **`3.19 GB/s`** | **`0.31 GB/s`** | `70 / 1,562` | `2.78 MiB` |
+| `M2-DEC` `10%` Loss (`8T` L1_L2_warm) | `128` | `8T` | `L1_L2_warm` | **`48.63 GB/s`** | **`4.69 GB/s`** | `40 / 802` | `1.27 MiB` |
+| `M2-DEC` `99%` Independent Loss (`8T` L1_L2_warm) | `128` | `8T` | `L1_L2_warm` | **`19.53 GB/s`** | **`18.73 GB/s`** | `40 / 431` | `0.88 MiB` |
+| `M2-DEC` `10%` Loss (`8T` L1_L2_warm) | `1,024` | `8T` | `L1_L2_warm` | **`19.88 GB/s`** | **`1.98 GB/s`** | `230 / 1,812` | `2.78 MiB` |
+| `M2-DEC` `10%` Loss (`8T` Cold_SFU_32x) | `128` | `8T` | `Cold_SFU_32x` | **`13.73 GB/s`** | **`1.29 GB/s`** | `181 / 3,165` | `1.27 MiB` |
+| `M2-DEC` `99%` Independent Loss (`8T` Cold_SFU_32x) | `128` | `8T` | `Cold_SFU_32x` | **`5.05 GB/s`** | **`4.69 GB/s`** | `130 / 1,161` | `0.88 MiB` |
+| `M2-DEC` `10%` Loss (`8T` Cold_SFU_32x) | `1,024` | `8T` | `Cold_SFU_32x` | **`6.44 GB/s`** | **`0.63 GB/s`** | `231 / 8,433` | `2.78 MiB` |
+
+### 3.4 Symmetric Channel Loss: Source + Repair Packets Both Dropped (`bench_serval --suite sym`, `S = 1,408 B`)
+
+In §3.1–§3.3, only source packets are dropped so decode numbers remain directly comparable to external competitor harnesses (`results/competitors/mode2_streaming.csv`). On a real network link, **both** systematic source packets and repair packets traverse the same lossy channel. `bench_serval --suite sym` (also invokable via `--symmetric-loss` or `--repair-loss-pct N`) models a **100% blind open-loop sender** emitting periodic `SERVAL_NORMAL` rolling repairs (`10%` inline repair + `8` end-of-pass `SERVAL_TAIL` frames at `5%` loss; `20%` inline repair + `12` `SERVAL_TAIL` frames at `10%` loss) where independent SplitMix64 draws drop **both** source packets (across the entire `4W` pass with zero tail exemption) and emitted repair frames at the same rate, requiring **`100%` byte-exact recovery** (`sources_recovered == sources_dropped`, `verified == 1`).
+
+- **CSV Artifact & Column Definitions (`results/serval_symmetric_loss.csv`):**
+  - `enc_stream_gbs` / `emitted_repair_gbs`: Sender protected source goodput (`sources_total * S / enc_ns`) and actual emitted repair-byte output throughput (`emitted_repair_bytes / enc_ns`).
+  - `stream_goodput_gbs` / `rebuilt_output_gbs`: Decoder protected source goodput (`sources_total * S / dec_ns`) and actual reconstructed lost-byte output throughput (`erased_recovered_bytes / dec_ns`).
+  - `dependent_repairs` vs. `rank_collisions`: `dependent_repairs` counts total `SERVAL_DEPENDENT` returns (surplus open-loop headroom repairs arriving when `[win_lo .. seq]` already has zero unresolved erasures, so `repairs_received = sources_recovered + dependent_repairs`), whereas `rank_collisions` counts `SERVAL_DEPENDENT` returns while at least one in-window erasure remains open (`0` across all `8` deterministic cells).
+- **Pinned `9980X` Capture Commands (~`3 s` wall time):**
+
+```bash
+taskset -c 2   ./build/bench_serval --suite sym --isa avx512_gfni --threads 1 --csv-out    results/serval_symmetric_loss.csv
+taskset -c 2-9 ./build/bench_serval --suite sym --isa avx512_gfni --threads 8 --csv-append results/serval_symmetric_loss.csv
+python3 -B bench/scripts/report_output_throughput.py --sym-csv results/serval_symmetric_loss.csv
+```
+
+| Window `W` | Symmetric Loss (`Src / Rep`) | Open-Loop Repair Rate | Threads | Deterministic `Sources Dropped / Recovered` | Deterministic `Repairs Drop / Recv / Dep` | Rank Collisions | `emitted_repair_gbs` (`9980X`) | `stream_goodput_gbs` (`9980X`) | `rebuilt_output_gbs` (`9980X`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `128` | `5% / 5%` | `10%` (`+8` tail) | `1T` | `370 / 370` (`100%`) | `47 / 838 / 468` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `128` | `10% / 10%` | `20%` (`+12` tail) | `1T` | `769 / 769` (`100%`) | `175 / 1,535 / 766` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `1,024` | `5% / 5%` | `10%` (`+8` tail) | `1T` | `2,962 / 2,962` (`100%`) | `344 / 5,911 / 2,949` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `1,024` | `10% / 10%` | `20%` (`+12` tail) | `1T` | `6,045 / 6,045` (`100%`) | `1,241 / 11,224 / 5,179` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `128` | `5% / 5%` | `10%` (`+8` tail) | `8T` | `3,031 / 3,031` (`100%`) | `335 / 6,745 / 3,714` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `128` | `10% / 10%` | `20%` (`+12` tail) | `8T` | `6,133 / 6,133` (`100%`) | `1,322 / 12,358 / 6,225` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `1,024` | `5% / 5%` | `10%` (`+8` tail) | `8T` | `24,473 / 24,473` (`100%`) | `2,527 / 47,513 / 23,040` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| `1,024` | `10% / 10%` | `20%` (`+12` tail) | `8T` | `49,139 / 49,139` (`100%`) | `9,948 / 89,772 / 40,633` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
 
 ---
 
@@ -244,7 +280,7 @@ Source: [`simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv`](sim
 
 ### 5.2 1-Core Multi-ISA Priority Media & SFU Relay Median Throughput (`W = 128`, `1,200 B` Max Payload)
 
-Source: [`simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv`](simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv) (`offered_media_GBps` **medians** across `24` source + `4` repair packet cohorts with `3` dropped packets/cohort, `857.08 B` mean original media payload; `AVX-512+GFNI` warm `1T` Priority `GF(2^8)` encode mean is `13.91 GB/s`; `General 1,204 B Slot` measures `1,204 B` coded-slot throughput; `Cold_SFU_32x` rotates `32` concurrent stream pairs on `1` physical core).
+Source: [`simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv`](simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv) (`offered_media_GBps` **stream-goodput medians** across `24` source + `4` repair packet cohorts with `3` dropped packets/cohort, `857.08 B` mean original media payload; on `AVX-512+GFNI` `1T` warm, actual wire/rebuilt outputs are `17.51 GB/s` `GF(2^8)` & `17.84 GB/s` `GF(2^16)` encode `wire_GBps`, `0.59 GB/s` decode `recovered_media_GBps` [`0.65 GB/s` cold], and `0.43 GB/s` SFU relay `recovered_media_GBps` + `3.57 GB/s` `wire_GBps`; `General 1,204 B Slot` measures `1,204 B` coded-slot throughput).
 
 | CPU Backend (`W = 128`, `1T` Median `GB/s`) | Priority `GF(2^8)` Encode (Warm / Cold) | Priority `GF(2^16)` Encode (Warm / Cold) | Priority `GF(2^8)` Decode (Warm / Cold) | Priority `GF(2^8)` SFU Relay (Warm / Cold) | General `1,204 B` Slot Encode / Decode (Warm) |
 |:---|---:|---:|---:|---:|---:|
@@ -260,16 +296,16 @@ Source: [`simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv`](simulatio
 
 Source: [`simulations/uep_eval/results/r4_stage1_sfu_multistream.csv`](simulations/uep_eval/results/r4_stage1_sfu_multistream.csv) (`1T..8T` columns report **`mean_offered_GBps`** [`1T` warm Priority `GF(2^8)` median is `13.08 GB/s` and `GF(2^16)` median is `13.44 GB/s`]; `16T` reports both mean and median). Configured with `reorder_packets = 16`, `max_active_erasures = 32` (`64` on General `R4`), and `pending_repairs = 0` (`GF(2^8)` Priority), `64` (`GF(2^16)` Priority), or `16` (General `R4`), Priority `GF(2^8)` per-stream caller workspaces occupy **`165.50 KiB` (`169,472 B`) encoder** and **`401.19 KiB` (`410,816 B`) decoder** (`168.38 KiB` + `401.19 KiB` for `GF(2^16)`). At `16` cores in `Cold_SFU_32x`, `512` independent streams run concurrently (`283.3 MiB` across `512` encoder/decoder pairs; `366.1 MiB` including the `512` SFU egress encoder arenas).
 
-| Workload (`AVX-512+GFNI`, `W = 128`) | Cache Regime (`Streams/Core`) | `1T` Mean (`GB/s`) | `2T` Mean (`GB/s`) | `4T` Mean (`GB/s`) | `8T` Mean (`GB/s`) | `16T` Mean / Median (`GB/s`) | `16T` `p50 / p99` (`us`) |
-|:---|:---|---:|---:|---:|---:|---:|---:|
-| Priority `GF(2^8)` Norm-Cauchy Encode | Warm (`1`, `16` @ `16T`) | `13.00` | `26.06` | `51.52` | `100.63` | **`198.7`** / `204.1` | `1.58 / 1.70` |
-| Priority `GF(2^16)` Cauchy Encode | Warm (`1`, `16` @ `16T`) | `13.41` | `26.34` | `52.38` | `104.42` | **`203.4`** / `209.3` | `1.52 / 1.65` |
-| Priority `GF(2^8)` Norm-Cauchy Encode | Cold (`32`, `512` @ `16T`) | `12.02` | `14.29` | `19.31` | `23.25` | **`36.4`** / `35.6` | `3.35 / 5.21` |
-| General Rolling `R4` Encode (`1,204 B` Coded Slot) | Warm (`1`, `16` @ `16T`) | `4.10` | `8.03` | `16.24` | `30.90` | **`62.3`** / `62.8` | `6.68 / 10.06` |
-| Priority `GF(2^8)` H-First Schur Decode | Warm (`1`, `16` @ `16T`) | `3.75` | — | — | — | **`55.5`** / `55.5` | `6.00 / 6.79` |
-| Priority `GF(2^8)` H-First Schur Decode | Cold (`32`, `512` @ `16T`) | `5.97` | — | — | — | **`40.8`** / `38.8` | `9.55 / 11.58` |
-| Priority `GF(2^8)` `Decode -> Re-Encode` SFU Relay | Warm (`1`, `16` @ `16T`) | `2.83` | `5.65` | `10.82` | `20.87` | **`39.4`** / `41.1` | `7.62 / 8.41` |
-| Priority `GF(2^8)` `Decode -> Re-Encode` SFU Relay | Cold (`32`, `512` @ `16T`) | `2.94` | `4.53` | `7.32` | `10.81` | **`18.0`** / `17.9` | `18.65 / 23.30` |
+| Workload (`AVX-512+GFNI`, `W = 128`) | Cache Regime (`Streams/Core`) | `1T` Mean (`GB/s`) | `2T` Mean (`GB/s`) | `4T` Mean (`GB/s`) | `8T` Mean (`GB/s`) | `16T` Stream Mean / Median (`GB/s`) | `16T` Wire / Rebuilt Out (`GB/s`) | `16T` `p50 / p99` (`us`) |
+|:---|:---|---:|---:|---:|---:|---:|---:|---:|
+| Priority `GF(2^8)` Norm-Cauchy Encode | Warm (`1`, `16` @ `16T`) | `13.00` | `26.06` | `51.52` | `100.63` | **`198.7`** / `204.1` | **`254.9`** wire (`—` rebuilt) | `1.58 / 1.70` |
+| Priority `GF(2^16)` Cauchy Encode | Warm (`1`, `16` @ `16T`) | `13.41` | `26.34` | `52.38` | `104.42` | **`203.4`** / `209.3` | **`261.4`** wire (`—` rebuilt) | `1.52 / 1.65` |
+| Priority `GF(2^8)` Norm-Cauchy Encode | Cold (`32`, `512` @ `16T`) | `12.02` | `14.29` | `19.31` | `23.25` | **`36.4`** / `35.6` | **`44.4`** wire (`—` rebuilt) | `3.35 / 5.21` |
+| General Rolling `R4` Encode (`1,204 B` Coded Slot) | Warm (`1`, `16` @ `16T`) | `4.10` | `8.03` | `16.24` | `30.90` | **`62.3`** / `62.8` | **`73.9`** wire (`—` rebuilt) | `6.68 / 10.06` |
+| Priority `GF(2^8)` H-First Schur Decode | Warm (`1`, `16` @ `16T`) | `3.75` | — | — | — | **`55.5`** / `55.5` | `60.9` wire / **`8.40` rebuilt** | `6.00 / 6.79` |
+| Priority `GF(2^8)` H-First Schur Decode | Cold (`32`, `512` @ `16T`) | `5.97` | — | — | — | **`40.8`** / `38.8` | `42.5` wire / **`5.87` rebuilt** | `9.55 / 11.58` |
+| Priority `GF(2^8)` `Decode -> Re-Encode` SFU Relay | Warm (`1`, `16` @ `16T`) | `2.83` | `5.65` | `10.82` | `20.87` | **`39.4`** / `41.1` | **`51.4` wire / `6.23` rebuilt** | `7.62 / 8.41` |
+| Priority `GF(2^8)` `Decode -> Re-Encode` SFU Relay | Cold (`32`, `512` @ `16T`) | `2.94` | `4.53` | `7.32` | `10.81` | **`18.0`** / `17.9` | **`22.3` wire / `2.71` rebuilt** | `18.65 / 23.30` |
 
 ---
 

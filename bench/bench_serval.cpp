@@ -916,9 +916,17 @@ struct CliConfig {
     bool        reps_set;
     uint64_t    seed;
     uint32_t    threads;
+    bool        threads_set;
     bool        cold;
     bool        smoke;
     bool        verify;
+    bool        symmetric_loss;
+    uint32_t    repair_loss_pct;
+    bool        repair_loss_set;
+    uint32_t    repair_pct;
+    bool        repair_pct_set;
+    const char* csv_out;
+    bool        csv_append;
 };
 
 // ============================================================================
@@ -3703,9 +3711,749 @@ static int run_sweep_tiny(const CliConfig& cfg, const char* suite_name) {
     return rc;
 }
 
+
+// ============================================================================
+// Sweep 4 (sym): Opt-In Symmetric Channel Loss (Sources + Repairs Both Dropped)
+//   - Zero changes to existing m2 / r4 / t32 / all paths, defaults, or floors.
+//   - Blind open-loop sender emits inline rolling R4 repairs at repair_pct%
+//     plus a fixed end-of-pass SERVAL_TAIL flush; independent SplitMix64 draws
+//     drop BOTH source packets (loss_pct%) and emitted repair frames
+//     (repair_loss_pct%, equal to loss_pct% under --symmetric-loss).
+//   - Reports stream_goodput_gbs, rebuilt_output_gbs (erased_recovered_bytes / dec_ns),
+//     emitted_repair_gbs (emitted_repair_bytes / enc_ns), sources_dropped,
+//     repairs_dropped, repairs_received, dependent_repairs, and rank_collisions.
+// ============================================================================
+
+struct SymPopRec {
+    uint32_t st_i;
+    uint32_t seq;
+};
+
+struct SymWorkerCtx {
+    const CliConfig* cfg;
+    serval_stream_params_t params;
+    serval_decoder_limits_t dec_limits;
+    size_t enc_ws_bytes;
+    size_t dec_ws_bytes;
+    uint32_t src_loss_pct;
+    uint32_t rep_loss_pct;
+    uint32_t repair_pct;
+    uint32_t tail_repairs;
+    uint32_t tid;
+    uint32_t streams_per_thread;
+    uint32_t warmup_passes;
+    uint32_t timed_passes;
+    uint32_t per_pass_srcs;
+    uint32_t max_repairs_per_stream;
+    SimpleSpinBarrier* barrier;
+
+    double* emit_ns;
+    size_t max_emit_samples;
+    size_t n_emit;
+
+    double* add_src_ns;
+    size_t max_src_samples;
+    size_t n_add_src;
+
+    double* add_rep_ns;
+    size_t max_rep_samples;
+    size_t n_add_rep;
+
+    uint64_t* pass_enc_ns;
+    uint64_t* pass_dec_ns;
+
+    uint64_t sources_total;
+    uint64_t sources_dropped;
+    uint64_t sources_recovered;
+    uint64_t repairs_emitted;
+    uint64_t repairs_dropped;
+    uint64_t repairs_received;
+    uint64_t dependent_repairs;
+    uint64_t rank_collisions;
+    uint64_t emitted_repair_bytes;
+    uint64_t erased_recovered_bytes;
+    uint64_t verified_checks;
+    int rc;
+};
+
+static bool sym_timed_drain(serval_decoder_t* dec,
+                            uint32_t st_i,
+                            uint32_t total_srcs,
+                            size_t pkt_bytes,
+                            uint8_t* pop_pool,
+                            uint8_t* scratch_pop,
+                            SymPopRec* pop_recs,
+                            size_t max_pop_recs,
+                            size_t* io_pop_cnt,
+                            uint8_t* popped_flags_st,
+                            uint64_t* io_pass_dec_ns,
+                            uint32_t* out_drained) {
+    uint32_t cnt = 0u;
+    for (;;) {
+        const size_t idx = *io_pop_cnt;
+        uint8_t* pdst = (idx < max_pop_recs) ? (pop_pool + idx * pkt_bytes) : scratch_pop;
+        serval_packet_t pkt{};
+        uint64_t t0 = 0u, t1 = 0u, dt = 0u;
+        if (!now_ns(&t0)) return false;
+        const serval_status_t pst = b_decoder_pop_recovered(dec, pdst, pkt_bytes, &pkt);
+        if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) return false;
+        *io_pass_dec_ns += dt;
+        if (pst == SERVAL_EMPTY) {
+            if (out_drained != nullptr) *out_drained = cnt;
+            return true;
+        }
+        if (pst != SERVAL_OK || pkt.seq >= total_srcs || pkt.bytes != pkt_bytes || idx >= max_pop_recs) {
+            return false;
+        }
+        if (popped_flags_st[pkt.seq] != 0u) {
+            return false;
+        }
+        popped_flags_st[pkt.seq] = 1u;
+        pop_recs[idx].st_i = st_i;
+        pop_recs[idx].seq = static_cast<uint32_t>(pkt.seq);
+        *io_pop_cnt = idx + 1u;
+        ++cnt;
+    }
+}
+
+static void sym_worker_fn(void* arg) {
+    SymWorkerCtx* ctx = static_cast<SymWorkerCtx*>(arg);
+    const CliConfig& cfg = *ctx->cfg;
+    const uint32_t spt = ctx->streams_per_thread;
+    const uint32_t total_srcs = ctx->per_pass_srcs;
+    const size_t pkt_bytes = static_cast<size_t>(cfg.s);
+    const size_t wire_stride = align_up_64(pkt_bytes + 64u);
+    const uint64_t tid_salt = static_cast<uint64_t>(ctx->tid + 1u) * UINT64_C(0xD1B54A32D192ED03);
+
+    size_t enc_total_ws = 0u, dec_total_ws = 0u, src_pool_bytes = 0u;
+    size_t flags_bytes = 0u, total_rep_slots = 0u, rep_pool_bytes = 0u;
+    size_t pop_pool_bytes = 0u, pop_recs_bytes = 0u;
+    size_t rep_meta_u32_bytes = 0u;
+    if (!checked_mul_sz(ctx->enc_ws_bytes, static_cast<size_t>(spt), &enc_total_ws) ||
+        !checked_mul_sz(ctx->dec_ws_bytes, static_cast<size_t>(spt), &dec_total_ws) ||
+        !checked_mul_sz(static_cast<size_t>(total_srcs), pkt_bytes, &src_pool_bytes) ||
+        !checked_mul_sz(static_cast<size_t>(spt), static_cast<size_t>(total_srcs), &flags_bytes) ||
+        !checked_mul_sz(static_cast<size_t>(spt), static_cast<size_t>(ctx->max_repairs_per_stream), &total_rep_slots) ||
+        !checked_mul_sz(total_rep_slots, wire_stride, &rep_pool_bytes) ||
+        !checked_mul_sz(flags_bytes, pkt_bytes, &pop_pool_bytes) ||
+        !checked_mul_sz(flags_bytes, sizeof(SymPopRec), &pop_recs_bytes) ||
+        !checked_mul_sz(total_rep_slots, sizeof(uint32_t), &rep_meta_u32_bytes)) {
+        ctx->rc = 2;
+        spin_barrier_abort(ctx->barrier);
+        return;
+    }
+
+    uint8_t* enc_ws_all = alloc_aligned_64(enc_total_ws);
+    uint8_t* dec_ws_all = alloc_aligned_64(dec_total_ws);
+    uint8_t* src_pool = alloc_aligned_64(src_pool_bytes);
+    uint8_t* rep_pool = alloc_aligned_64(rep_pool_bytes);
+    uint8_t* pop_pool = alloc_aligned_64(pop_pool_bytes);
+    uint8_t* scratch_pop = alloc_aligned_64(pkt_bytes + 64u);
+    uint8_t* src_drop_all = static_cast<uint8_t*>(std::calloc(flags_bytes, 1u));
+    uint8_t* popped_all = static_cast<uint8_t*>(std::calloc(flags_bytes, 1u));
+    uint8_t* emit_cnt_seq = static_cast<uint8_t*>(std::calloc(total_srcs, 1u));
+    uint8_t* rep_drop_all = static_cast<uint8_t*>(std::calloc(total_rep_slots, 1u));
+    uint32_t* rep_len_all = static_cast<uint32_t*>(std::malloc(rep_meta_u32_bytes));
+    SymPopRec* pop_recs = static_cast<SymPopRec*>(std::malloc(pop_recs_bytes));
+
+    if (!enc_ws_all || !dec_ws_all || !src_pool || !rep_pool || !pop_pool || !scratch_pop ||
+        !src_drop_all || !popped_all || !emit_cnt_seq || !rep_drop_all || !rep_len_all || !pop_recs) {
+        free_aligned_64(enc_ws_all); free_aligned_64(dec_ws_all);
+        free_aligned_64(src_pool); free_aligned_64(rep_pool);
+        free_aligned_64(pop_pool); free_aligned_64(scratch_pop);
+        std::free(src_drop_all); std::free(popped_all); std::free(emit_cnt_seq);
+        std::free(rep_drop_all); std::free(rep_len_all); std::free(pop_recs);
+        ctx->rc = 1;
+        spin_barrier_abort(ctx->barrier);
+        return;
+    }
+
+    const uint64_t pkt_seed = cfg.seed ^ tid_salt;
+    for (uint32_t i = 0u; i < total_srcs; ++i) {
+        fill_seq_unique_packet(src_pool + static_cast<size_t>(i) * pkt_bytes, pkt_bytes, pkt_seed, i);
+    }
+
+    // Precompute blind open-loop inline repair emission schedule (depends ONLY on repair_pct!)
+    uint32_t inline_repairs_per_stream = 0u;
+    {
+        uint32_t acc = 0u;
+        for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
+            acc += ctx->repair_pct;
+            uint8_t c = 0u;
+            while (acc >= 100u) {
+                acc -= 100u;
+                ++c;
+                ++inline_repairs_per_stream;
+            }
+            emit_cnt_seq[seq] = c;
+        }
+    }
+    const uint32_t emits_per_stream = inline_repairs_per_stream + ctx->tail_repairs;
+    if (emits_per_stream > ctx->max_repairs_per_stream) {
+        free_aligned_64(enc_ws_all); free_aligned_64(dec_ws_all);
+        free_aligned_64(src_pool); free_aligned_64(rep_pool);
+        free_aligned_64(pop_pool); free_aligned_64(scratch_pop);
+        std::free(src_drop_all); std::free(popped_all); std::free(emit_cnt_seq);
+        std::free(rep_drop_all); std::free(rep_len_all); std::free(pop_recs);
+        ctx->rc = 2;
+        spin_barrier_abort(ctx->barrier);
+        return;
+    }
+
+    serval_encoder_t* encs[kColdStreamsPerThread]{};
+    serval_decoder_t* decs[kColdStreamsPerThread]{};
+    int rc = 0;
+    for (uint32_t st_i = 0u; st_i < spt; ++st_i) {
+        serval_stream_params_t p_st = ctx->params;
+        make_code_seed(p_st.code_seed, (cfg.seed ^ tid_salt) + static_cast<uint64_t>(st_i) * UINT64_C(0x1111));
+        uint8_t* ews = enc_ws_all + static_cast<size_t>(st_i) * ctx->enc_ws_bytes;
+        uint8_t* dws = dec_ws_all + static_cast<size_t>(st_i) * ctx->dec_ws_bytes;
+        if (b_encoder_create(&p_st, ctx->dec_limits.isa, ews, ctx->enc_ws_bytes, &encs[st_i]) != SERVAL_OK ||
+            b_decoder_create(&p_st, &ctx->dec_limits, dws, ctx->dec_ws_bytes, &decs[st_i]) != SERVAL_OK) {
+            rc = 1;
+            break;
+        }
+    }
+    if (rc != 0) {
+        spin_barrier_abort(ctx->barrier);
+    }
+
+    for (uint32_t pass_idx = 0u; rc == 0 && pass_idx < ctx->warmup_passes + ctx->timed_passes; ++pass_idx) {
+        const bool is_timed = (pass_idx >= ctx->warmup_passes);
+        std::memset(src_drop_all, 0, flags_bytes);
+        std::memset(popped_all, 0, flags_bytes);
+        std::memset(rep_drop_all, 0, total_rep_slots);
+
+        uint64_t pass_src_dropped = 0u;
+        uint64_t pass_rep_dropped = 0u;
+        for (uint32_t st_i = 0u; st_i < spt; ++st_i) {
+            const uint64_t ep_id = static_cast<uint64_t>(pass_idx) * static_cast<uint64_t>(spt) + st_i + 1u;
+            if (b_encoder_reset(encs[st_i], ep_id) != SERVAL_OK ||
+                b_decoder_reset(decs[st_i], ep_id) != SERVAL_OK) {
+                rc = 1;
+                break;
+            }
+            const uint64_t ps = (cfg.seed ^ tid_salt) + ep_id * UINT64_C(0x9E3779B97F4A7C15);
+            uint64_t rng_src = ps ^ UINT64_C(0xCAFEBABE12345678);
+            uint64_t rng_rep = ps ^ UINT64_C(0x55AA55AA13579BDF);
+
+            uint8_t* sdrop = src_drop_all + static_cast<size_t>(st_i) * total_srcs;
+            for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
+                if ((splitmix64_next(&rng_src) % 100u) < ctx->src_loss_pct) {
+                    sdrop[seq] = 1u;
+                    ++pass_src_dropped;
+                }
+            }
+            uint8_t* rdrop = rep_drop_all + static_cast<size_t>(st_i) * emits_per_stream;
+            for (uint32_t r = 0u; r < emits_per_stream; ++r) {
+                if ((splitmix64_next(&rng_rep) % 100u) < ctx->rep_loss_pct) {
+                    rdrop[r] = 1u;
+                    ++pass_rep_dropped;
+                }
+            }
+        }
+        if (rc != 0) {
+            spin_barrier_abort(ctx->barrier);
+            break;
+        }
+
+        // -------------------------------------------------------------------
+        // Phase 1 (TIMED ENCODER): Blind open-loop add_source + emit_repair
+        // -------------------------------------------------------------------
+        if (!spin_barrier_wait(ctx->barrier)) { rc = 1; break; }
+        uint64_t pass_enc_ns = 0u;
+        uint64_t pass_rep_emitted = 0u;
+        uint64_t pass_rep_bytes = 0u;
+        const serval_request_t req_norm{SERVAL_NORMAL, 0u, 0u};
+        const serval_request_t req_tail{SERVAL_TAIL, 0u, 0u};
+
+        for (uint32_t st_i = 0u; rc == 0 && st_i < spt; ++st_i) {
+            uint32_t r_ord = 0u;
+            const size_t base_slot = static_cast<size_t>(st_i) * emits_per_stream;
+            for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
+                const uint8_t* sptr = src_pool + static_cast<size_t>(seq) * pkt_bytes;
+                uint64_t t0 = 0u, t1 = 0u, dt = 0u;
+                if (!now_ns(&t0)) { rc = 1; break; }
+                const serval_status_t ast = b_encoder_add_source(encs[st_i], seq, sptr, pkt_bytes, SERVAL_HIGH);
+                if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt) || ast != SERVAL_OK) { rc = 1; break; }
+                pass_enc_ns += dt;
+
+                const uint32_t c_here = emit_cnt_seq[seq];
+                for (uint32_t c = 0u; c < c_here; ++c) {
+                    const size_t slot = base_slot + r_ord;
+                    uint8_t* wdst = rep_pool + slot * wire_stride;
+                    serval_frame_t frame{};
+                    uint64_t e0 = 0u, e1 = 0u, edt = 0u;
+                    if (!now_ns(&e0)) { rc = 1; break; }
+                    const serval_status_t est = b_encoder_emit_repair(encs[st_i], &req_norm, wdst, wire_stride, &frame);
+                    if (!now_ns(&e1) || !checked_elapsed_ns(e0, e1, &edt) || est != SERVAL_OK || frame.bytes < pkt_bytes) {
+                        rc = 1;
+                        break;
+                    }
+                    pass_enc_ns += edt;
+                    rep_len_all[slot] = frame.bytes;
+                    ++r_ord;
+                    ++pass_rep_emitted;
+                    pass_rep_bytes += pkt_bytes;
+                    if (is_timed && ctx->n_emit < ctx->max_emit_samples) {
+                        ctx->emit_ns[ctx->n_emit++] = static_cast<double>(edt);
+                    }
+                }
+                if (rc != 0) break;
+            }
+            for (uint32_t tr = 0u; rc == 0 && tr < ctx->tail_repairs; ++tr) {
+                const size_t slot = base_slot + r_ord;
+                uint8_t* wdst = rep_pool + slot * wire_stride;
+                serval_frame_t frame{};
+                uint64_t e0 = 0u, e1 = 0u, edt = 0u;
+                if (!now_ns(&e0)) { rc = 1; break; }
+                const serval_status_t est = b_encoder_emit_repair(encs[st_i], &req_tail, wdst, wire_stride, &frame);
+                if (!now_ns(&e1) || !checked_elapsed_ns(e0, e1, &edt) || est != SERVAL_OK || frame.bytes < pkt_bytes) {
+                    rc = 1;
+                    break;
+                }
+                pass_enc_ns += edt;
+                rep_len_all[slot] = frame.bytes;
+                ++r_ord;
+                ++pass_rep_emitted;
+                pass_rep_bytes += pkt_bytes;
+                if (is_timed && ctx->n_emit < ctx->max_emit_samples) {
+                    ctx->emit_ns[ctx->n_emit++] = static_cast<double>(edt);
+                }
+            }
+        }
+        if (rc != 0) {
+            spin_barrier_abort(ctx->barrier);
+            break;
+        }
+        if (!spin_barrier_wait(ctx->barrier)) { rc = 1; break; }
+
+        // -------------------------------------------------------------------
+        // Phase 2 (TIMED DECODER): Ingest surviving sources AND surviving repairs
+        // -------------------------------------------------------------------
+        if (!spin_barrier_wait(ctx->barrier)) { rc = 1; break; }
+        uint64_t pass_dec_ns = 0u;
+        uint64_t pass_rep_received = 0u;
+        uint64_t pass_dep_repairs = 0u;
+        uint64_t pass_rank_collisions = 0u;
+        size_t pop_cnt = 0u;
+
+        for (uint32_t st_i = 0u; rc == 0 && st_i < spt; ++st_i) {
+            const uint8_t* sdrop = src_drop_all + static_cast<size_t>(st_i) * total_srcs;
+            uint8_t* pflags = popped_all + static_cast<size_t>(st_i) * total_srcs;
+            const uint8_t* rdrop = rep_drop_all + static_cast<size_t>(st_i) * emits_per_stream;
+            const size_t base_slot = static_cast<size_t>(st_i) * emits_per_stream;
+            uint32_t r_ord = 0u;
+
+            for (uint32_t seq = 0u; seq < total_srcs; ++seq) {
+                if (sdrop[seq] == 0u) {
+                    const uint8_t* sptr = src_pool + static_cast<size_t>(seq) * pkt_bytes;
+                    uint64_t call_dt = 0u;
+                    serval_status_t dst = SERVAL_DRAIN;
+                    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+                        uint64_t t0 = 0u, t1 = 0u, dt = 0u;
+                        if (!now_ns(&t0)) { rc = 1; break; }
+                        dst = b_decoder_add_source(decs[st_i], seq, sptr, pkt_bytes, SERVAL_HIGH);
+                        if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
+                        pass_dec_ns += dt;
+                        call_dt += dt;
+                        if (dst != SERVAL_DRAIN) break;
+                        uint32_t dr = 0u;
+                        if (!sym_timed_drain(decs[st_i], st_i, total_srcs, pkt_bytes, pop_pool, scratch_pop,
+                                             pop_recs, flags_bytes, &pop_cnt, pflags, &pass_dec_ns, &dr) || dr == 0u) {
+                            rc = 1;
+                            break;
+                        }
+                    }
+                    if (rc != 0 || (dst != SERVAL_OK && dst != SERVAL_DUPLICATE)) { rc = 1; break; }
+                    if (is_timed && ctx->n_add_src < ctx->max_src_samples) {
+                        ctx->add_src_ns[ctx->n_add_src++] = static_cast<double>(call_dt);
+                    }
+                    if (!sym_timed_drain(decs[st_i], st_i, total_srcs, pkt_bytes, pop_pool, scratch_pop,
+                                         pop_recs, flags_bytes, &pop_cnt, pflags, &pass_dec_ns, nullptr)) {
+                        rc = 1;
+                        break;
+                    }
+                }
+
+                const uint32_t reps_now = static_cast<uint32_t>(emit_cnt_seq[seq]) +
+                                          ((seq + 1u == total_srcs) ? ctx->tail_repairs : 0u);
+                for (uint32_t c = 0u; c < reps_now; ++c) {
+                    const uint32_t cur_r = r_ord++;
+                    if (rdrop[cur_r] != 0u) {
+                        continue; // Repair packet lost on the symmetric channel!
+                    }
+                    ++pass_rep_received;
+
+                    const size_t slot = base_slot + cur_r;
+                    const uint8_t* wptr = rep_pool + slot * wire_stride;
+                    const size_t wlen = static_cast<size_t>(rep_len_all[slot]);
+                    uint64_t call_dt = 0u;
+                    serval_status_t rst = SERVAL_DRAIN;
+                    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+                        uint64_t t0 = 0u, t1 = 0u, dt = 0u;
+                        if (!now_ns(&t0)) { rc = 1; break; }
+                        rst = b_decoder_add_repair(decs[st_i], static_cast<uint64_t>(seq) + 1u, wptr, wlen);
+                        if (!now_ns(&t1) || !checked_elapsed_ns(t0, t1, &dt)) { rc = 1; break; }
+                        pass_dec_ns += dt;
+                        call_dt += dt;
+                        if (rst != SERVAL_DRAIN) break;
+                        uint32_t dr = 0u;
+                        if (!sym_timed_drain(decs[st_i], st_i, total_srcs, pkt_bytes, pop_pool, scratch_pop,
+                                             pop_recs, flags_bytes, &pop_cnt, pflags, &pass_dec_ns, &dr) || dr == 0u) {
+                            rc = 1;
+                            break;
+                        }
+                    }
+                    if (rc != 0 || (rst != SERVAL_OK && rst != SERVAL_DEPENDENT && rst != SERVAL_DEFERRED)) {
+                        rc = 1;
+                        break;
+                    }
+                    if (rst == SERVAL_DEPENDENT) {
+                        ++pass_dep_repairs;
+                        const uint32_t win_lo = (seq + 1u > cfg.w) ? (seq + 1u - cfg.w) : 0u;
+                        for (uint32_t ws = win_lo; ws <= seq; ++ws) {
+                            if (sdrop[ws] != 0u && pflags[ws] == 0u) {
+                                ++pass_rank_collisions;
+                                break;
+                            }
+                        }
+                    }
+                    if (is_timed && ctx->n_add_rep < ctx->max_rep_samples) {
+                        ctx->add_rep_ns[ctx->n_add_rep++] = static_cast<double>(call_dt);
+                    }
+                    if (!sym_timed_drain(decs[st_i], st_i, total_srcs, pkt_bytes, pop_pool, scratch_pop,
+                                         pop_recs, flags_bytes, &pop_cnt, pflags, &pass_dec_ns, nullptr)) {
+                        rc = 1;
+                        break;
+                    }
+                }
+                if (rc != 0) break;
+            }
+        }
+        if (rc != 0) {
+            spin_barrier_abort(ctx->barrier);
+            break;
+        }
+        if (!spin_barrier_wait(ctx->barrier)) { rc = 1; break; }
+
+        // -------------------------------------------------------------------
+        // Phase 3 (UNTIMED): Bit-exact 100% recovery & memcmp verification
+        // -------------------------------------------------------------------
+        uint64_t pass_src_rec = 0u;
+        for (size_t k = 0u; k < pop_cnt; ++k) {
+            const uint32_t st_i = pop_recs[k].st_i;
+            const uint32_t seq = pop_recs[k].seq;
+            if (src_drop_all[static_cast<size_t>(st_i) * total_srcs + seq] != 0u) {
+                ++pass_src_rec;
+            }
+            if (cfg.verify) {
+                const uint8_t* got = pop_pool + k * pkt_bytes;
+                const uint8_t* exp = src_pool + static_cast<size_t>(seq) * pkt_bytes;
+                if (std::memcmp(got, exp, pkt_bytes) != 0) {
+                    std::fprintf(stderr, "[VERIFY FAIL] sym payload mismatch tid=%u stream=%u seq=%u\n",
+                                 ctx->tid, st_i, seq);
+                    rc = 1;
+                    break;
+                }
+                if (is_timed) ++ctx->verified_checks;
+            }
+        }
+        if (rc == 0 && pass_src_rec != pass_src_dropped) {
+            std::fprintf(stderr,
+                         "[VERIFY FAIL] sym incomplete recovery tid=%u pass=%u: recovered=%llu dropped=%llu\n",
+                         ctx->tid, pass_idx,
+                         static_cast<unsigned long long>(pass_src_rec),
+                         static_cast<unsigned long long>(pass_src_dropped));
+            rc = 1;
+        }
+        if (rc != 0) {
+            spin_barrier_abort(ctx->barrier);
+            break;
+        }
+
+        if (is_timed) {
+            const uint32_t tp = pass_idx - ctx->warmup_passes;
+            ctx->pass_enc_ns[tp] = pass_enc_ns;
+            ctx->pass_dec_ns[tp] = pass_dec_ns;
+            ctx->sources_total += static_cast<uint64_t>(spt) * static_cast<uint64_t>(total_srcs);
+            ctx->sources_dropped += pass_src_dropped;
+            ctx->sources_recovered += pass_src_rec;
+            ctx->repairs_emitted += pass_rep_emitted;
+            ctx->repairs_dropped += pass_rep_dropped;
+            ctx->repairs_received += pass_rep_received;
+            ctx->dependent_repairs += pass_dep_repairs;
+            ctx->rank_collisions += pass_rank_collisions;
+            ctx->emitted_repair_bytes += pass_rep_bytes;
+            ctx->erased_recovered_bytes += pass_src_rec * static_cast<uint64_t>(pkt_bytes);
+        }
+    }
+
+    free_aligned_64(enc_ws_all); free_aligned_64(dec_ws_all);
+    free_aligned_64(src_pool); free_aligned_64(rep_pool);
+    free_aligned_64(pop_pool); free_aligned_64(scratch_pop);
+    std::free(src_drop_all); std::free(popped_all); std::free(emit_cnt_seq);
+    std::free(rep_drop_all); std::free(rep_len_all); std::free(pop_recs);
+    ctx->rc = rc;
+}
+
+static int run_sym_single_cell(const CliConfig& cfg, FILE* csv_fp) {
+    if (cfg.s < 4u || (cfg.s % 4u) != 0u) {
+        std::fprintf(stderr, "[ERROR] sym requires --s >= 4 and multiple of 4 (got %u)\n", cfg.s);
+        return 2;
+    }
+    const uint32_t src_loss = cfg.loss_pct;
+    const uint32_t rep_loss = cfg.repair_loss_set ? cfg.repair_loss_pct : src_loss;
+    if (src_loss >= 95u || rep_loss >= 95u) {
+        std::fprintf(stderr, "[ERROR] sym requires loss and repair_loss < 95 (got %u, %u)\n", src_loss, rep_loss);
+        return 2;
+    }
+    const uint32_t max_loss = (src_loss > rep_loss) ? src_loss : rep_loss;
+    const uint32_t rep_pct = cfg.repair_pct_set
+        ? cfg.repair_pct
+        : ((max_loss == 0u) ? 10u : ((max_loss <= 5u) ? 10u : ((max_loss <= 10u) ? 20u : (max_loss * 2u + 5u))));
+    const uint32_t tail_reps = (max_loss <= 5u) ? 8u : ((max_loss <= 10u) ? 12u : (max_loss + 8u));
+
+    serval_stream_params_t params{};
+    serval_decoder_limits_t dec_limits{};
+    serval_plan_t plan{};
+    serval_stream_params_default(&params);
+    serval_decoder_limits_default(&dec_limits);
+    params.window_packets = cfg.w;
+    params.max_packet_bytes = cfg.s;
+    params.mode = SERVAL_MODE_AUTO;
+    params.framing = SERVAL_FIXED_SIZE;
+    params.epoch = 1u;
+    make_code_seed(params.code_seed, cfg.seed ^ UINT64_C(0x2222));
+
+    dec_limits.isa = static_cast<serval_isa_t>(cfg.isa);
+    if (cfg.w > dec_limits.max_active_erasures) {
+        dec_limits.max_active_erasures = cfg.w;
+    }
+    if (cfg.reorder > 0u) {
+        dec_limits.reorder_packets = (cfg.reorder < 32u) ? 32u : cfg.reorder;
+    }
+
+    const serval_status_t pst = b_plan(&params, &dec_limits, &plan);
+    if (pst != SERVAL_OK) {
+        std::fprintf(stderr, "[ERROR] sym b_plan(W=%u,S=%u) failed: %d (%s)\n",
+                     cfg.w, cfg.s, pst, b_status_string(pst));
+        return 1;
+    }
+
+    const uint32_t spt = cfg.cold ? kColdStreamsPerThread : 1u;
+    const char* cache_regime = cfg.cold ? "Cold_SFU_32x" : "L1_L2_warm";
+    const uint32_t warmup_passes = cfg.smoke ? 0u : cfg.warmup;
+    const uint32_t timed_passes = cfg.smoke ? 1u : cfg.reps;
+    const uint32_t per_pass_srcs = cfg.smoke ? (cfg.w + 256u) : (cfg.cold ? (cfg.w + 128u) : (cfg.w * 4u));
+    const uint32_t max_reps = static_cast<uint32_t>(
+        (static_cast<uint64_t>(per_pass_srcs) * static_cast<uint64_t>(rep_pct)) / 100u + tail_reps + 32u);
+
+    size_t per_stream_srcs = 0u, per_stream_reps = 0u;
+    size_t worker_srcs = 0u, worker_reps = 0u;
+    size_t total_srcs_cap = 0u, total_reps_cap = 0u, total_pass_slots = 0u;
+    if (!checked_mul_sz(static_cast<size_t>(timed_passes), static_cast<size_t>(per_pass_srcs), &per_stream_srcs) ||
+        !checked_mul_sz(static_cast<size_t>(timed_passes), static_cast<size_t>(max_reps), &per_stream_reps) ||
+        !checked_mul_sz(per_stream_srcs, static_cast<size_t>(spt), &worker_srcs) ||
+        !checked_mul_sz(per_stream_reps, static_cast<size_t>(spt), &worker_reps) ||
+        !checked_mul_sz(worker_srcs, static_cast<size_t>(cfg.threads), &total_srcs_cap) ||
+        !checked_mul_sz(worker_reps, static_cast<size_t>(cfg.threads), &total_reps_cap) ||
+        !checked_mul_sz(static_cast<size_t>(timed_passes), static_cast<size_t>(cfg.threads), &total_pass_slots)) {
+        std::fprintf(stderr, "[ERROR] sym sample size overflow\n");
+        return 2;
+    }
+
+    double* all_emit = static_cast<double*>(std::calloc(total_reps_cap, sizeof(double)));
+    double* all_src = static_cast<double*>(std::calloc(total_srcs_cap, sizeof(double)));
+    double* all_rep = static_cast<double*>(std::calloc(total_reps_cap, sizeof(double)));
+    uint64_t* all_enc_ns = static_cast<uint64_t*>(std::calloc(total_pass_slots, sizeof(uint64_t)));
+    uint64_t* all_dec_ns = static_cast<uint64_t*>(std::calloc(total_pass_slots, sizeof(uint64_t)));
+    SymWorkerCtx* ctxs = static_cast<SymWorkerCtx*>(std::calloc(cfg.threads, sizeof(SymWorkerCtx)));
+    if (!all_emit || !all_src || !all_rep || !all_enc_ns || !all_dec_ns || !ctxs) {
+        std::free(all_emit); std::free(all_src); std::free(all_rep);
+        std::free(all_enc_ns); std::free(all_dec_ns); std::free(ctxs);
+        return 1;
+    }
+
+    SimpleSpinBarrier barrier{};
+    spin_barrier_init(&barrier, cfg.threads);
+    for (uint32_t t = 0u; t < cfg.threads; ++t) {
+        ctxs[t].cfg = &cfg;
+        ctxs[t].params = params;
+        ctxs[t].dec_limits = dec_limits;
+        ctxs[t].enc_ws_bytes = plan.encoder_workspace_bytes;
+        ctxs[t].dec_ws_bytes = plan.decoder_workspace_bytes;
+        ctxs[t].src_loss_pct = src_loss;
+        ctxs[t].rep_loss_pct = rep_loss;
+        ctxs[t].repair_pct = rep_pct;
+        ctxs[t].tail_repairs = tail_reps;
+        ctxs[t].tid = t;
+        ctxs[t].streams_per_thread = spt;
+        ctxs[t].warmup_passes = warmup_passes;
+        ctxs[t].timed_passes = timed_passes;
+        ctxs[t].per_pass_srcs = per_pass_srcs;
+        ctxs[t].max_repairs_per_stream = max_reps;
+        ctxs[t].barrier = &barrier;
+        ctxs[t].emit_ns = all_emit + static_cast<size_t>(t) * worker_reps;
+        ctxs[t].max_emit_samples = worker_reps;
+        ctxs[t].add_src_ns = all_src + static_cast<size_t>(t) * worker_srcs;
+        ctxs[t].max_src_samples = worker_srcs;
+        ctxs[t].add_rep_ns = all_rep + static_cast<size_t>(t) * worker_reps;
+        ctxs[t].max_rep_samples = worker_reps;
+        ctxs[t].pass_enc_ns = all_enc_ns + static_cast<size_t>(t) * timed_passes;
+        ctxs[t].pass_dec_ns = all_dec_ns + static_cast<size_t>(t) * timed_passes;
+    }
+
+    int rc = run_worker_pool(cfg.threads, sym_worker_fn, ctxs, sizeof(SymWorkerCtx), &barrier) ? 0 : 1;
+    size_t m_emit = 0u, m_src = 0u, m_rep = 0u;
+    uint64_t tot_srcs = 0u, tot_src_drop = 0u, tot_src_rec = 0u;
+    uint64_t tot_rep_emit = 0u, tot_rep_drop = 0u, tot_rep_recv = 0u;
+    uint64_t tot_dep = 0u, tot_coll = 0u;
+    uint64_t tot_rep_bytes = 0u, tot_rec_bytes = 0u, tot_ver = 0u;
+
+    for (uint32_t t = 0u; t < cfg.threads; ++t) {
+        if (ctxs[t].rc != 0) rc = ctxs[t].rc;
+        if (t > 0u) {
+            std::memmove(all_emit + m_emit, ctxs[t].emit_ns, ctxs[t].n_emit * sizeof(double));
+            std::memmove(all_src + m_src, ctxs[t].add_src_ns, ctxs[t].n_add_src * sizeof(double));
+            std::memmove(all_rep + m_rep, ctxs[t].add_rep_ns, ctxs[t].n_add_rep * sizeof(double));
+        }
+        m_emit += ctxs[t].n_emit;
+        m_src += ctxs[t].n_add_src;
+        m_rep += ctxs[t].n_add_rep;
+        tot_srcs += ctxs[t].sources_total;
+        tot_src_drop += ctxs[t].sources_dropped;
+        tot_src_rec += ctxs[t].sources_recovered;
+        tot_rep_emit += ctxs[t].repairs_emitted;
+        tot_rep_drop += ctxs[t].repairs_dropped;
+        tot_rep_recv += ctxs[t].repairs_received;
+        tot_dep += ctxs[t].dependent_repairs;
+        tot_coll += ctxs[t].rank_collisions;
+        tot_rep_bytes += ctxs[t].emitted_repair_bytes;
+        tot_rec_bytes += ctxs[t].erased_recovered_bytes;
+        tot_ver += ctxs[t].verified_checks;
+    }
+
+    uint64_t sync_enc_ns = 0u, sync_dec_ns = 0u;
+    for (uint32_t p_i = 0u; p_i < timed_passes; ++p_i) {
+        uint64_t max_e = 0u, max_d = 0u;
+        for (uint32_t t = 0u; t < cfg.threads; ++t) {
+            if (ctxs[t].pass_enc_ns[p_i] > max_e) max_e = ctxs[t].pass_enc_ns[p_i];
+            if (ctxs[t].pass_dec_ns[p_i] > max_d) max_d = ctxs[t].pass_dec_ns[p_i];
+        }
+        sync_enc_ns += max_e;
+        sync_dec_ns += max_d;
+    }
+
+    if (rc == 0) {
+        const DistStats s_emit = compute_stats(all_emit, m_emit);
+        const DistStats s_src = compute_stats(all_src, m_src);
+        const DistStats s_rep = compute_stats(all_rep, m_rep);
+        const double total_source_bytes = static_cast<double>(tot_srcs) * static_cast<double>(cfg.s);
+        const double enc_stream_gbs = (sync_enc_ns > 0u) ? (total_source_bytes / static_cast<double>(sync_enc_ns)) : 0.0;
+        const double emitted_repair_gbs = (sync_enc_ns > 0u) ? (static_cast<double>(tot_rep_bytes) / static_cast<double>(sync_enc_ns)) : 0.0;
+        const double stream_goodput_gbs = (sync_dec_ns > 0u) ? (total_source_bytes / static_cast<double>(sync_dec_ns)) : 0.0;
+        const double rebuilt_output_gbs = (sync_dec_ns > 0u) ? (static_cast<double>(tot_rec_bytes) / static_cast<double>(sync_dec_ns)) : 0.0;
+        const uint32_t verified_flag =
+            (cfg.verify && tot_src_rec == tot_src_drop && (tot_src_drop == 0u || tot_ver >= tot_src_drop)) ? 1u : 0u;
+        if (cfg.verify && verified_flag != 1u) rc = 1;
+
+        std::printf(
+            "bench_serval suite=sym isa=%s W=%u S=%u loss=%u repair_loss=%u repair_pct=%u threads=%u cache_regime=%s streams_per_thread=%u "
+            "enc_ws=%zu dec_ws=%zu sources_total=%llu sources_dropped=%llu sources_recovered=%llu "
+            "repairs_emitted=%llu repairs_dropped=%llu repairs_received=%llu dependent_repairs=%llu rank_collisions=%llu "
+            "emit_p50_ns=%.1f add_src_p50_ns=%.1f add_rep_p50_ns=%.1f "
+            "enc_stream_gbs=%.4f emitted_repair_gbs=%.4f stream_goodput_gbs=%.4f rebuilt_output_gbs=%.4f verified=%u\n",
+            cfg.isa_name, cfg.w, cfg.s, src_loss, rep_loss, rep_pct, cfg.threads, cache_regime, spt,
+            plan.encoder_workspace_bytes, plan.decoder_workspace_bytes,
+            static_cast<unsigned long long>(tot_srcs),
+            static_cast<unsigned long long>(tot_src_drop),
+            static_cast<unsigned long long>(tot_src_rec),
+            static_cast<unsigned long long>(tot_rep_emit),
+            static_cast<unsigned long long>(tot_rep_drop),
+            static_cast<unsigned long long>(tot_rep_recv),
+            static_cast<unsigned long long>(tot_dep),
+            static_cast<unsigned long long>(tot_coll),
+            s_emit.p50, s_src.p50, s_rep.p50,
+            enc_stream_gbs, emitted_repair_gbs, stream_goodput_gbs, rebuilt_output_gbs, verified_flag);
+
+        if (csv_fp != nullptr) {
+            std::fprintf(csv_fp,
+                "sym,%s,%u,%u,%u,%u,%u,%u,%s,%zu,%zu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%u\n",
+                cfg.isa_name, cfg.w, cfg.s, src_loss, rep_loss, rep_pct, cfg.threads, cache_regime,
+                plan.encoder_workspace_bytes, plan.decoder_workspace_bytes,
+                static_cast<unsigned long long>(tot_srcs),
+                static_cast<unsigned long long>(tot_src_drop),
+                static_cast<unsigned long long>(tot_src_rec),
+                static_cast<unsigned long long>(tot_rep_emit),
+                static_cast<unsigned long long>(tot_rep_drop),
+                static_cast<unsigned long long>(tot_rep_recv),
+                static_cast<unsigned long long>(tot_dep),
+                static_cast<unsigned long long>(tot_coll),
+                s_emit.p50, s_src.p50, s_rep.p50,
+                enc_stream_gbs, emitted_repair_gbs, stream_goodput_gbs, rebuilt_output_gbs, verified_flag);
+            std::fflush(csv_fp);
+        }
+    }
+
+    std::free(all_emit); std::free(all_src); std::free(all_rep);
+    std::free(all_enc_ns); std::free(all_dec_ns); std::free(ctxs);
+    return rc;
+}
+
+static int run_sweep_sym(const CliConfig& cfg) {
+    FILE* csv_fp = nullptr;
+    if (cfg.csv_out != nullptr) {
+        csv_fp = std::fopen(cfg.csv_out, cfg.csv_append ? "a" : "w");
+        if (csv_fp == nullptr) {
+            std::fprintf(stderr, "[FATAL] Failed to open CSV output %s\n", cfg.csv_out);
+            return 1;
+        }
+        if (!cfg.csv_append) {
+            std::fprintf(csv_fp,
+                "suite,isa,W,S,loss,repair_loss,repair_pct,threads,cache_regime,enc_ws,dec_ws,"
+                "sources_total,sources_dropped,sources_recovered,repairs_emitted,repairs_dropped,"
+                "repairs_received,dependent_repairs,rank_collisions,emit_p50_ns,add_src_p50_ns,"
+                "add_rep_p50_ns,enc_stream_gbs,emitted_repair_gbs,stream_goodput_gbs,rebuilt_output_gbs,verified\n");
+        }
+    }
+
+    int rc = 0;
+    // If neither --w nor --loss was explicitly fixed on --suite sym, sweep the canonical
+    // (W in {128, 1024} x loss in {5%, 10%}) symmetric-loss matrix (across 1T & 8T unless --threads fixed).
+    if (!cfg.w_set && !cfg.loss_set) {
+        const uint32_t ws[2] = {128u, 1024u};
+        const uint32_t losses[2] = {5u, 10u};
+        const uint32_t ths[2] = {1u, 8u};
+        const uint32_t n_th = cfg.threads_set ? 1u : 2u;
+        for (uint32_t ti = 0u; ti < n_th && rc == 0; ++ti) {
+            for (uint32_t wi = 0u; wi < 2u && rc == 0; ++wi) {
+                for (uint32_t li = 0u; li < 2u && rc == 0; ++li) {
+                    CliConfig sub = cfg;
+                    sub.threads = cfg.threads_set ? cfg.threads : ths[ti];
+                    sub.w = ws[wi];
+                    sub.w_set = true;
+                    if (!cfg.s_set) sub.s = 1408u;
+                    sub.loss_pct = losses[li];
+                    sub.loss_set = true;
+                    if (!cfg.repair_loss_set) sub.repair_loss_pct = losses[li];
+                    rc |= run_sym_single_cell(sub, csv_fp);
+                }
+            }
+        }
+    } else {
+        rc = run_sym_single_cell(cfg, csv_fp);
+    }
+
+    if (csv_fp != nullptr) {
+        std::fclose(csv_fp);
+    }
+    return rc;
+}
+
 static void print_usage(const char* prog) {
     std::fprintf(stderr,
-        "Usage: %s --suite <m2|r4|t32|all> [options]\n"
+        "Usage: %s --suite <m2|r4|t32|sym|all> [options]\n"
         "  --isa <auto|avx512_gfni|avx512|avx2_gfni|avx2|avx128|ssse3|neon|scalar>\n"
         "  --w <u32>          Window size (m2/r4: 64|128|256|512|1024|2048|4096|8192|16384; t32: 1..128)\n"
         "  --s <u32>          Packet bytes (m2/r4: 4..65536 mult of 4; t32: 64)\n"
@@ -3721,7 +4469,12 @@ static void print_usage(const char* prog) {
         "  --reps <u32>       Timed repetitions (1..100000, default 15)\n"
         "  --seed <u64>       Deterministic seed (decimal unsigned 64-bit)\n"
         "  --smoke            Fast functional verification (no long timing loops)\n"
-        "  --no-verify        Skip bit-exact verification (sets verified=0)\n",
+        "  --no-verify        Skip bit-exact verification (sets verified=0)\n"
+        "  --symmetric-loss   Opt-in symmetric channel loss (drops repairs at --loss rate too)\n"
+        "  --repair-loss-pct <u32> Explicit repair drop percentage (0..94, activates sym mode)\n"
+        "  --repair-pct <u32> Sender inline repair rate %% for sym mode (default 10%%@5%%, 20%%@10%%)\n"
+        "  --csv-out <path>   Write sym mode CSV rows (with header) to <path>\n"
+        "  --csv-append <path> Append sym mode CSV rows (no header) to <path>\n",
         prog);
 }
 
@@ -3810,6 +4563,7 @@ int main(int argc, char** argv) {
             cfg.reps_set = true;
         } else if (std::strcmp(a, "--threads") == 0) {
             if (!parse_u32_strict(need_val(), &cfg.threads) || cfg.threads == 0u || cfg.threads > kMaxBenchThreads) return 2;
+            cfg.threads_set = true;
         } else if (std::strcmp(a, "--cold") == 0) {
             cfg.cold = true;
         } else if (std::strcmp(a, "--seed") == 0) {
@@ -3818,6 +4572,20 @@ int main(int argc, char** argv) {
             cfg.smoke = true;
         } else if (std::strcmp(a, "--no-verify") == 0) {
             cfg.verify = false;
+        } else if (std::strcmp(a, "--symmetric-loss") == 0) {
+            cfg.symmetric_loss = true;
+        } else if (std::strcmp(a, "--repair-loss-pct") == 0) {
+            if (!parse_u32_strict(need_val(), &cfg.repair_loss_pct) || cfg.repair_loss_pct >= 95u) return 2;
+            cfg.repair_loss_set = true;
+        } else if (std::strcmp(a, "--repair-pct") == 0) {
+            if (!parse_u32_strict(need_val(), &cfg.repair_pct) || cfg.repair_pct == 0u || cfg.repair_pct > 300u) return 2;
+            cfg.repair_pct_set = true;
+        } else if (std::strcmp(a, "--csv-out") == 0) {
+            cfg.csv_out = need_val();
+            cfg.csv_append = false;
+        } else if (std::strcmp(a, "--csv-append") == 0) {
+            cfg.csv_out = need_val();
+            cfg.csv_append = true;
         } else {
             std::fprintf(stderr, "[FATAL] Unknown option: %s\n", a);
             return 2;
@@ -3827,10 +4595,11 @@ int main(int argc, char** argv) {
     const bool is_m2 = (std::strcmp(cfg.suite, "m2") == 0);
     const bool is_r4 = (std::strcmp(cfg.suite, "r4") == 0);
     const bool is_t32 = (std::strcmp(cfg.suite, "t32") == 0);
+    const bool is_sym = (std::strcmp(cfg.suite, "sym") == 0);
     const bool is_all = (std::strcmp(cfg.suite, "all") == 0);
-    if (!is_m2 && !is_r4 && !is_t32 && !is_all) {
+    if (!is_m2 && !is_r4 && !is_t32 && !is_sym && !is_all) {
         std::fprintf(stderr,
-            "[FATAL] Unknown --suite '%s' (expected m2|r4|t32|all)\n",
+            "[FATAL] Unknown --suite '%s' (expected m2|r4|t32|sym|all)\n",
             cfg.suite);
         return 2;
     }
@@ -3852,6 +4621,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (is_sym || ((is_m2 || is_all) && (cfg.symmetric_loss || cfg.repair_loss_set))) {
+        return run_sweep_sym(cfg);
+    }
     if (is_m2) return run_sweep_m2(cfg);
     if (is_r4) return run_sweep_r4(cfg);
     if (is_t32) {
