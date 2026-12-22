@@ -2,7 +2,7 @@
 
 When packets drop during a voice call, live video broadcast, or multiplayer match, waiting on a retransmission round trip causes a visible stutter — while classical block erasure codes add their own buffering delay by waiting to collect a full batch of packets before sending parity.
 
-**Serval** is a sliding-window streaming erasure-coding library that protects and rebuilds live packets in flight with **zero block-buffering delay**. It is written in zero-allocation C99/C++20 (`SIMD`-accelerated across `8` CPU backends on x86-64 and ARM64) with Rust, Go, and Python bindings.
+**Serval** is a sliding-window streaming erasure-coding library that protects and rebuilds live packets in flight with **zero block-buffering delay**. It is written in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, Edge ARM64 for iOS/Android/Raspberry Pi, and freestanding WebAssembly `SIMD128`) with Rust, Go, Python, SwiftPM, and WebAssembly/TypeScript bindings.
 
 ![Serval streaming FEC animation: priority and standard packets flow through a sliding window with inline rolling repairs recovering burst losses in-flight](docs/charts/serval_stream_demo.gif)
 
@@ -80,11 +80,11 @@ int main() {
 }
 ```
 
-For pure C99 zero-allocation caller workspaces (`serval_plan`, `serval_encoder_create`, `serval_decoder_create`), priority scopes, `SERVAL_TAIL` blackout bursts, and Rust/Go/Python setup, see **[docs/USAGE.md](docs/USAGE.md)** and **[examples/stream_c_example.c](examples/stream_c_example.c)**.
+For pure C99 zero-allocation caller workspaces (`serval_plan`, `serval_encoder_create`, `serval_decoder_create`), priority scopes, `SERVAL_TAIL` blackout bursts, mobile/Edge ARM64 packaging (SwiftPM, iOS XCFramework, Android NDK), and Rust/Go/Python/WebAssembly setup, see **[docs/USAGE.md](docs/USAGE.md)** and **[examples/stream_c_example.c](examples/stream_c_example.c)**.
 
 ## Documentation, Proofs & Whitepaper
 
-- **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, caller workspaces, priority tiers, CMake (`serval::serval`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, and **[Python](bindings/python/README.md)**.
+- **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, caller workspaces, priority tiers, CMake (`serval::serval`), iOS/Android/Raspberry Pi Edge ARM64 (`Package.swift`, `scripts/build_android.sh`, `scripts/build_ios_xcframework.sh`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)**, and freestanding WebAssembly `SIMD128` (**[bindings/wasm/](bindings/wasm/serval.mjs)**).
 - **[BENCHMARKS.md](BENCHMARKS.md)** & **[simulations/README.md](simulations/README.md)** — Full `9980X` multi-ISA tables, competitor shootouts, `1080p60` priority video, `16`-core SFU relays, and UDP loopback simulations.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** — 5-minute math overview, split chapter derivations ([`docs/math/`](docs/math/01-paradigms-and-tower.md)), wire/kernel layouts, and `31` machine-checked Lean 4 theorems.
 - **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([TDCommons #14146](https://www.tdcommons.org/dpubs_series/14146), [Zenodo DOI 10.5281/zenodo.25472227](https://doi.org/10.5281/zenodo.25472227), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — Causal sliding-window, rolling-moment, multi-tier priority UEP, and tiny-packet streaming FEC technical whitepaper.

@@ -1,6 +1,6 @@
 # Serval Integration & Usage Guide
 
-Serval provides one unified, zero-dependency causal sliding-window erasure-coding API in **C99** ([`include/serval/serval.h`](../include/serval/serval.h), exact `21` exports) and **C++20** ([`include/serval/serval.hpp`](../include/serval/serval.hpp)), with first-party **[Rust](../bindings/rust/README.md)**, **[Go](../bindings/go/README.md)**, and **[Python](../bindings/python/README.md)** bindings.
+Serval provides one unified, zero-dependency causal sliding-window erasure-coding API in **C99** ([`include/serval/serval.h`](../include/serval/serval.h), exact `21` exports) and **C++20** ([`include/serval/serval.hpp`](../include/serval/serval.hpp)), with Edge ARM64 packaging (iOS SwiftPM/XCFramework, Android NDK 16 KiB pages, Raspberry Pi) and first-party **[Rust](../bindings/rust/README.md)**, **[Go](../bindings/go/README.md)**, **[Python](../bindings/python/README.md)**, and freestanding WebAssembly `SIMD128` (**[`bindings/wasm/`](../bindings/wasm/serval.mjs)**) bindings.
 
 ---
 
@@ -20,6 +20,12 @@ find_package(serval CONFIG REQUIRED)
 target_compile_features(my_app PRIVATE cxx_std_20)
 target_link_libraries(my_app PRIVATE serval::serval)
 ```
+
+### Mobile, Edge ARM64 & WebAssembly
+
+- **iOS / macOS / Apple Silicon (SwiftPM & XCFramework):** Add this repository as a SwiftPM package ([`Package.swift`](../Package.swift), `CServal` library target) or build a multi-slice XCFramework with `./scripts/build_ios_xcframework.sh`. Runtime dispatch selects `NEON_V80`, `NEON_PMULL`, or `NEON_SHA3` automatically.
+- **Android NDK (16 KiB pages) & Raspberry Pi:** Cross-compile `arm64-v8a`, `armeabi-v7a`, and `x86_64` with `ANDROID_NDK_HOME=/path/to/ndk ./scripts/build_android.sh` (`-DSERVAL_ANDROID_16K_PAGES=ON` is enabled automatically on Android for Android 15+ 16 KiB page alignment). Native Linux ARM64 targets (Raspberry Pi 3/4/5, Neoverse) build with standard CMake using automatic runtime sub-tier dispatch and OS page-size detection (`4 KiB` / `16 KiB` / `64 KiB`).
+- **WebAssembly `SIMD128` (`bindings/wasm/`):** Build freestanding zero-import reactor modules (`serval_simd128.wasm` and `serval_scalar.wasm`, `--stack-first` 256 KiB stack guard) with `WASI_SYSROOT=/path/to/wasi-sysroot ./scripts/build_wasm.sh`, then verify bit-exact parity and benchmarks in Node.js with `node bindings/wasm/test_node.mjs`.
 
 ---
 
@@ -184,3 +190,4 @@ See [`examples/stream_c_example.c`](../examples/stream_c_example.c) for a comple
   - **Rust ([`bindings/rust/`](../bindings/rust/README.md)):** `cd bindings/rust && cargo test --workspace --release && cargo run --example demo`
   - **Go ([`bindings/go/`](../bindings/go/README.md)):** `cd bindings/go && ./build_native.sh && go test -race -count=1 ./... && GOEXPERIMENT=cgocheck2 go test -race -count=1 ./... && go run ./cmd/demo`
   - **Python ([`bindings/python/`](../bindings/python/README.md)):** `cd bindings/python && python3 -m pip install -e . --no-build-isolation && python3 -B -m pytest && python3 -B demo.py`
+  - **WebAssembly / TypeScript ([`bindings/wasm/`](../bindings/wasm/serval.mjs)):** Zero-import ESM wrapper ([`serval.mjs`](../bindings/wasm/serval.mjs)) and TypeScript declarations ([`serval.d.ts`](../bindings/wasm/serval.d.ts)) — `WASI_SYSROOT=/path/to/wasi-sysroot ./scripts/build_wasm.sh && node bindings/wasm/test_node.mjs`
