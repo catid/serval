@@ -1,4 +1,4 @@
-# <img src="docs/logo.svg" alt="Serval logo" width="64" height="64" align="absmiddle">&nbsp; Serval — Real-Time Packet Recovery for Live Streams
+# <img src="docs/logo.svg" alt="Serval logo" width="64" height="64" align="absmiddle">&nbsp; Serval — Packet Recovery for Live Streams
 
 When packets drop during a voice call, live video broadcast, or multiplayer match, waiting on a retransmission round trip causes a visible stutter — while classical block erasure codes add their own buffering delay by waiting to collect a full batch of packets before sending parity.
 
