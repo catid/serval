@@ -101,6 +101,8 @@ Serval builds on the finite-field tower transforms of [`catid/cheetah`](https://
 
 Full bibliographic citations live in **[Ch. 5 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**), alongside **[math.md](math.md)**.
 
+*Note: AI research tools (including Google Gemini and OpenAI models) assisted with algorithm exploration, proof search, and benchmarking; all formal theorems are machine-checked in Lean 4 and all implementations are independently tested and verified.*
+
 ## License
 
 BSD-3-Clause — see **[License.md](License.md)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
