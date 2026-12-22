@@ -163,6 +163,7 @@ struct RingModRecipTable {
     uint64_t recip[193]{};
 };
 
+#if defined(__SIZEOF_INT128__)
 consteval RingModRecipTable make_ring_mod_recip_table() noexcept {
     RingModRecipTable t{};
     for (uint32_t d = 2u; d <= 192u; ++d) {
@@ -172,6 +173,7 @@ consteval RingModRecipTable make_ring_mod_recip_table() noexcept {
 }
 
 static constexpr RingModRecipTable kRingModRecip = make_ring_mod_recip_table();
+#endif
 
 [[nodiscard]] SERVAL_NOINLINE uint32_t slow_mod_ring_cap(uint64_t seq, uint32_t cap) noexcept {
     return static_cast<uint32_t>(seq % static_cast<uint64_t>(cap));

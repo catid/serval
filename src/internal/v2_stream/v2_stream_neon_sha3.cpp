@@ -12,12 +12,12 @@
 
 #if (defined(__aarch64__) || defined(_M_ARM64))
 
-#if !defined(__ARM_FEATURE_SHA3)
+#if !defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_SWIFTPM_BUILD)
 # error "v2_stream_neon_sha3.cpp must be compiled with FEAT_SHA3 enabled (-march=armv8-a+sha3)"
 #endif
-#if (!defined(__APPLE__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || \
+#if (!defined(__APPLE__) && !defined(SERVAL_SWIFTPM_BUILD) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES) || \
                              defined(__ARM_FEATURE_ATOMICS))) || \
-    (!(defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)) && \
+    (!defined(__APPLE__) && !defined(SERVAL_SWIFTPM_BUILD) && \
      (defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || \
       defined(__ARM_FEATURE_FP16_FML))) || \
     defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) || defined(__ARM_FEATURE_MATMUL_INT8) || \
@@ -34,11 +34,21 @@
 #endif
 
 namespace {
+#if defined(SERVAL_SWIFTPM_BUILD) && defined(__clang__) && !defined(__ARM_FEATURE_SHA3)
+# pragma clang attribute push(__attribute__((target("sha3"))), apply_to=function)
+# define SERVAL_V2_SWIFTPM_POP_SHA3 1
+# define __ARM_FEATURE_SHA3 1
+#endif
 inline namespace v2_neon_sha3 {
 
 #include "internal/v2_stream/v2_stream_arm64_impl.hpp"
 
 }  // namespace v2_neon_sha3
+#if defined(SERVAL_V2_SWIFTPM_POP_SHA3)
+# undef __ARM_FEATURE_SHA3
+# undef SERVAL_V2_SWIFTPM_POP_SHA3
+# pragma clang attribute pop
+#endif
 }  // namespace
 
 namespace serval::v2::stream {

@@ -149,6 +149,33 @@ void fill_payload(uint8_t* dst, size_t len, uint64_t seq, uint32_t kind) {
     }
 }
 
+void test_m2_workspace_boundary() {
+    using namespace serval::v2;
+    using namespace serval::v2::stream;
+    for (uint32_t cap : {64u, 95u, 96u, 97u}) {
+        InternalStreamOptions opts{};
+        opts.role = SERVAL_V2_ROLE_DECODER;
+        opts.isa = SERVAL_V2_ISA_AUTO;
+        opts.profile = SERVAL_WIRE_V2_STREAM_R4;
+        opts.w = 128u;
+        opts.packet_bytes = 1200u;
+        opts.u_cap = cap;
+        opts.v_max = cap * 2u;
+        size_t bytes = 0u;
+        CHECK(m2_decoder_workspace_bytes(&opts, &bytes) == SERVAL_OK);
+        constexpr size_t guard = 512u;
+        auto* buf = static_cast<uint8_t*>(alloc_aligned64(bytes + guard));
+        CHECK(buf != nullptr);
+        std::memset(buf, 0xa5, bytes + guard);
+        M2Decoder* dec = nullptr;
+        CHECK(m2_decoder_create(&opts, buf, bytes, &dec) == SERVAL_OK);
+        CHECK(m2_decoder_reset(dec, 1u) == SERVAL_OK);
+        m2_decoder_destroy(dec);
+        for (size_t i = 0; i < guard; ++i) CHECK(buf[bytes + i] == 0xa5);
+        std::free(buf);
+    }
+}
+
 // 1. Variable-Length Protected Framing (0 .. 65,536 B)
 void test_variable_length_protected_framing() {
     const size_t kLens[] = {
@@ -3536,6 +3563,7 @@ void test_wave4_r8_uep_regressions() {
 }
 
 int main() {
+    test_m2_workspace_boundary();
     test_variable_length_protected_framing();
     test_tiny_continuous_10k_blackout_and_6hole_nullspace();
     test_wide_blackout_m2_decoder();

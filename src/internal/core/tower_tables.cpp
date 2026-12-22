@@ -8,7 +8,7 @@
 
 // Strict baseline-ISA guard (x86-scoped, excluding ARM64EC which defines _M_X64; the ARM64
 // baseline is enforced via -march=armv8-a / /arch:armv8.0). Kept in sync with the codec TUs.
-#if !defined(_M_ARM64EC) && \
+#if !defined(SERVAL_SWIFTPM_BUILD) && !defined(_M_ARM64EC) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
 #if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
     defined(__SSE4A__) || defined(__3dNOW__) || defined(__3dNOW_A__) || defined(__POPCNT__) || \

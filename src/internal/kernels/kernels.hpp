@@ -205,10 +205,15 @@ static_assert(std::is_trivially_copyable_v<KernelTable>,
 static_assert(verify_kernel_table_manifest(),
               "KernelTable fields must match SERVAL_KERNEL_TABLE_FOR_EACH_SLOT (9 slots)");
 
+[[nodiscard]] bool arm64_has_pmull() noexcept;
+[[nodiscard]] bool arm64_has_aes() noexcept;
+[[nodiscard]] bool arm64_has_dotprod() noexcept;
+[[nodiscard]] bool arm64_has_i8mm() noexcept;
 [[nodiscard]] bool arm64_has_sha3() noexcept;
 
 [[nodiscard]] const KernelTable& get_kernels_scalar() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_neon() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_neon_pmull() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_neon_sha3() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_ssse3() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_avx128() noexcept;

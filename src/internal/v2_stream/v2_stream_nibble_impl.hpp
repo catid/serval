@@ -299,15 +299,15 @@ static inline void vec_xor_range(uint8_t* dst, const uint8_t* src, size_t n) noe
     }
 }
 
-template <typename Ops>
+template <typename Ops, bool NonTrivial = false>
 static inline void vec_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_t c,
                                      size_t n, bool accumulate) noexcept {
     if (n == 0u) return;
-    if (c == 0u) {
+    if (!NonTrivial && c == 0u) {
         if (!accumulate) vec_zero_range<Ops>(dst, n);
         return;
     }
-    if (c == 1u) {
+    if (!NonTrivial && c == 1u) {
         if (accumulate) {
             vec_xor_range<Ops>(dst, src, n);
         } else if (dst != src) {
@@ -936,11 +936,13 @@ static SERVAL_FORCE_INLINE void gf32_mac_acc4_lanes8_narrow(
 //    16-reg ISAs: 2 KiB L1D-slab hoisted-LUT sweep (0 spills, 2 splits/vec).
 // ============================================================================
 
+// Cache blocking is per half-plane, independent of OS page size. MTU-sized
+// packets fit in one slab on either path, including iOS efficiency cores.
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
-// Apple Silicon M-series (128 KiB 8-way L1d, 16 KiB pages): 12 x 8 KiB = 96 KiB stays L1d-resident.
+// Apple ARM64 (including iOS). Up to 12 x 8 KiB for larger payloads.
 static constexpr size_t kNibbleEvalSlab = 8192u;
 #else
-// Neoverse-V2 / Cortex-A / x86-64 (32-64 KiB L1d): 12 x 2 KiB = 24 KiB prevents L1d set thrashing.
+// Android, Pi and other targets. 12 x 2 KiB leaves 8 KiB of a 32 KiB L1d.
 static constexpr size_t kNibbleEvalSlab = 2048u;
 #endif
 
@@ -3634,11 +3636,19 @@ static SERVAL_FORCE_INLINE void vec_mul_gf32_c32_slab_impl(uint8_t* dp, const ui
         return;
     }
     if ((c >> 8u) == 0u) {
+        // Zero and one were handled above. Rechecking them on each plane
+        // makes Clang save the live NEON lookup table across bzero calls.
+        // GCC already folds these checks and grows the slab if specialized.
+#if defined(__clang__) && (defined(__aarch64__) || defined(_M_ARM64))
+        constexpr bool skip_trivial = true;
+#else
+        constexpr bool skip_trivial = false;
+#endif
         const uint8_t c8 = static_cast<uint8_t>(c);
-        vec_mul_gf8_range<Ops>(dp, sp, c8, n, accumulate);
-        vec_mul_gf8_range<Ops>(dp + q, sp + q, c8, n, accumulate);
-        vec_mul_gf8_range<Ops>(dp + q * 2u, sp + q * 2u, c8, n, accumulate);
-        vec_mul_gf8_range<Ops>(dp + q * 3u, sp + q * 3u, c8, n, accumulate);
+        vec_mul_gf8_range<Ops, skip_trivial>(dp, sp, c8, n, accumulate);
+        vec_mul_gf8_range<Ops, skip_trivial>(dp + q, sp + q, c8, n, accumulate);
+        vec_mul_gf8_range<Ops, skip_trivial>(dp + q * 2u, sp + q * 2u, c8, n, accumulate);
+        vec_mul_gf8_range<Ops, skip_trivial>(dp + q * 3u, sp + q * 3u, c8, n, accumulate);
         return;
     }
     if ((c >> 16u) == 0u) {

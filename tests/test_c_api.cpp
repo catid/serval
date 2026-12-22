@@ -22,7 +22,10 @@
 #include <new>
 #include <vector>
 
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
+// These interposers call private glibc entry points. Bionic has no __libc_*
+// equivalents and does not provide aligned_alloc before Android API 28.
+// Keep the C++ allocation checks active on every platform.
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__SANITIZE_ADDRESS__)
 # if defined(__has_feature)
 #  if !__has_feature(address_sanitizer)
 #   define SERVAL_INTERCEPT_LIBC_MALLOC 1
@@ -30,10 +33,6 @@
 # else
 #  define SERVAL_INTERCEPT_LIBC_MALLOC 1
 # endif
-#endif
-
-#if defined(SERVAL_INTERCEPT_LIBC_MALLOC)
-# include <dlfcn.h>
 #endif
 
 #define CHECK(cond)                                                                        \

@@ -29,6 +29,14 @@ if(NOT _serval_export_cnt EQUAL 21)
     message(FATAL_ERROR "Expected exact 21 SERVAL_1.0 exported symbols, got ${_serval_export_cnt}")
 endif()
 
+# Check the Mach-O list on every host, including Linux CI.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/serval.exports")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/serval.exports" _serval_macho_exports)
+list(TRANSFORM _serval_exported_symbols PREPEND "_" OUTPUT_VARIABLE _serval_expected_macho)
+if(NOT _serval_macho_exports STREQUAL _serval_expected_macho)
+    message(FATAL_ERROR "src/serval.exports must match the SERVAL_1.0 C99 manifest")
+endif()
+
 if(SERVAL_BUILD_TESTS AND BUILD_TESTING)
     foreach(_cpp_test IN ITEMS
         test_tower

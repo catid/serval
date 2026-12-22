@@ -549,6 +549,17 @@ void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& is
     }
     const uint32_t cnts[] = {0u, 1u, 2u, 31u, 32u, 33u};
     for (IsaLevel isa : isas) {
+        constexpr size_t bytes_tail = 4u * 31u;
+        for (uint32_t c = 0u; c <= 256u; ++c) {
+            for (bool acc : {false, true}) {
+                std::array<uint8_t, CB> ref, got;
+                ref.fill(0x33u);
+                got.fill(0x33u);
+                dispatch_stream_dot_gf32_1dst(IsaLevel::Scalar, ref.data(), srcs, &c, 1u, bytes_tail, acc);
+                dispatch_stream_dot_gf32_1dst(isa, got.data(), srcs, &c, 1u, bytes_tail, acc);
+                CHECK(ref == got);
+            }
+        }
         for (uint32_t cnt : cnts) {
             for (bool acc : {false, true}) {
                 std::vector<uint8_t> r_dst(CB, 0xCCu), g_dst(CB, 0xCCu);
@@ -579,11 +590,44 @@ void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& is
 }
 
 int main() {
+#if defined(SERVAL_HAS_NEON_KERNELS)
+    CHECK(isa_supported(IsaLevel::Neon) == serval::detail::arm64_has(serval::detail::NeonV80));
+    if (isa_supported(IsaLevel::Neon)) {
+        const auto* expected = &serval::detail::get_kernels_neon();
+        auto dot = &stream_dot_gf16_1dst_neon;
+# if defined(SERVAL_HAS_NEON_PMULL_KERNELS)
+        if (serval::detail::arm64_has(serval::detail::NeonPmull)) {
+            expected = &serval::detail::get_kernels_neon_pmull();
+        }
+# endif
+# if defined(SERVAL_HAS_NEON_SHA3_KERNELS)
+        if (serval::detail::arm64_has(serval::detail::NeonSha3)) {
+            expected = &serval::detail::get_kernels_neon_sha3();
+            dot = &stream_dot_gf16_1dst_neon_sha3;
+        }
+# endif
+        CHECK(&get_kernels_for_isa(IsaLevel::Neon) == expected);
+        CHECK(resolve_stream_dot_gf16_1dst(IsaLevel::Neon) == dot);
+    }
+#endif
     const auto isas = supported_isas();
     CHECK(!isas.empty());
     test_9_slot_kernel_table(isas);
     test_19_v2_stream_dispatch_leaves(isas);
     test_r2_misaligned_tails_nr8_and_zero_cache(isas);
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_ENABLE_TEST_HOOKS)
+    if (isa_supported(IsaLevel::Neon)) {
+        const std::vector<IsaLevel> neon_only = {IsaLevel::Scalar, IsaLevel::Neon};
+        for (int subtier = 0; subtier <= 2; ++subtier) {
+            set_forced_arm64_subtier(subtier);
+            test_9_slot_kernel_table(neon_only);
+            test_19_v2_stream_dispatch_leaves(neon_only);
+            test_r2_misaligned_tails_nr8_and_zero_cache(neon_only);
+        }
+        set_forced_arm64_subtier(-1);
+        std::printf("[PASS] ARM64 sub-tiers (0=NEON_V80, 1=NEON_PMULL, 2=NEON_SHA3) differentially verified\n");
+    }
+#endif
     std::printf("ALL KERNEL TESTS PASSED!\n");
     return 0;
 }

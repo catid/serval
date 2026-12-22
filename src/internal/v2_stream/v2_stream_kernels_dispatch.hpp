@@ -28,7 +28,7 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 
 #define SERVAL_V2_SLOT_SCALAR(FN) (&FN##_scalar)
 
-#if defined(SERVAL_HAS_NEON_KERNELS)
+#if defined(SERVAL_HAS_NEON_KERNELS) || (defined(SERVAL_SWIFTPM_BUILD) && (defined(__aarch64__) || defined(_M_ARM64)))
 # define SERVAL_V2_SLOT_NEON(FN) (&FN##_neon)
 #else
 # define SERVAL_V2_SLOT_NEON(FN) SERVAL_V2_SLOT_SCALAR(FN)
@@ -72,7 +72,7 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 # define SERVAL_V2_SLOT_AVX512_GFNI(FN) SERVAL_V2_SLOT_AVX2_GFNI(FN)
 #endif
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_SHA3_KERNELS)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_SHA3_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
 # define SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, ISA)                                 \
     do {                                                                          \
         if ((ISA) == serval::IsaLevel::Neon && serval::detail::arm64_has_sha3()) { \
@@ -137,7 +137,7 @@ SERVAL_V2_RESOLVE_FN(stream_uep_dot_gf32_1dst)
         }                                                                     \
         resolve_##FN(ISA)(__VA_ARGS__);                                       \
     } while (false)
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_SHA3_KERNELS)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_SHA3_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
 # define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
     do {                                                                      \
         if (SERVAL_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \
@@ -150,7 +150,7 @@ SERVAL_V2_RESOLVE_FN(stream_uep_dot_gf32_1dst)
         }                                                                     \
         resolve_##FN(ISA)(__VA_ARGS__);                                       \
     } while (false)
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_KERNELS)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
 # define SERVAL_V2_DISPATCH_CALL(FN, ISA, ...)                                \
     do {                                                                      \
         if (SERVAL_LIKELY((ISA) == serval::IsaLevel::Neon)) {                \

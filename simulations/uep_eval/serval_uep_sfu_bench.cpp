@@ -11,6 +11,7 @@
 //   - Combined `/proc/self/exe` + `dladdr` `libserval.so` FIPS 180-4 SHA-256 provenance (`bin_sha256`).
 
 #include "serval/serval.h"
+#include "serval_uep_workspace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <cerrno>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
@@ -207,9 +209,14 @@ void pin_current_thread(int cpu_id) noexcept {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpu_id, &cpuset);
+#if defined(__ANDROID__)
+    // Bionic provides sched_setaffinity. PID zero selects the calling thread.
+    const int rc = sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0 ? 0 : errno;
+#else
     const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
     if (rc != 0) {
-        std::fprintf(stderr, "[FATAL] pthread_setaffinity_np(cpu=%d) failed with rc=%d\n", cpu_id, rc);
+        std::fprintf(stderr, "[FATAL] CPU affinity failed for cpu=%d with rc=%d\n", cpu_id, rc);
         std::exit(1);
     }
 #else
@@ -502,14 +509,12 @@ struct StreamInstance {
         }
         enc_ws_b = plan.encoder_workspace_bytes;
         dec_ws_b = plan.decoder_workspace_bytes;
-        const size_t enc_alloc = ((enc_ws_b + 63u) / 64u) * 64u;
-        const size_t dec_alloc = ((dec_ws_b + 63u) / 64u) * 64u;
-        enc_ws = std::aligned_alloc(64u, enc_alloc);
-        egress_enc_ws = std::aligned_alloc(64u, enc_alloc);
-        dec_ws = std::aligned_alloc(64u, dec_alloc);
-        std::memset(enc_ws, 0, enc_alloc);
-        std::memset(egress_enc_ws, 0, enc_alloc);
-        std::memset(dec_ws, 0, dec_alloc);
+        enc_ws = serval_uep_eval::allocate_workspace(enc_ws_b);
+        egress_enc_ws = serval_uep_eval::allocate_workspace(enc_ws_b);
+        dec_ws = serval_uep_eval::allocate_workspace(dec_ws_b);
+        std::memset(enc_ws, 0, enc_ws_b);
+        std::memset(egress_enc_ws, 0, enc_ws_b);
+        std::memset(dec_ws, 0, dec_ws_b);
 
         if (serval_encoder_create(&eo, forced_isa, enc_ws, enc_ws_b, &enc) != SERVAL_OK ||
             serval_encoder_create(&egress_eo, forced_isa, egress_enc_ws, enc_ws_b, &egress_enc) != SERVAL_OK ||

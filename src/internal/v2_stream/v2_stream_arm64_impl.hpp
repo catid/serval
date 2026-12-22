@@ -50,7 +50,7 @@ struct Arm64NibbleOps {
     static SERVAL_FORCE_INLINE Vec zero() noexcept { return vdupq_n_u8(0u); }
     static SERVAL_FORCE_INLINE Vec vxor(Vec a, Vec b) noexcept { return veorq_u8(a, b); }
     static SERVAL_FORCE_INLINE Vec vxor3(Vec a, Vec b, Vec c) noexcept {
-#if defined(__ARM_FEATURE_SHA3)
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
         return veor3q_u8(a, b, c);
 #else
         return veorq_u8(veorq_u8(a, b), c);
@@ -67,7 +67,7 @@ struct Arm64NibbleOps {
         return veorq_u8(vqtbl1q_u8(l.lo, s.lo), vqtbl1q_u8(l.hi, s.hi));
     }
     static SERVAL_FORCE_INLINE Vec madd_split(Vec acc, const Split& s, const Lut& l) noexcept {
-#if defined(__ARM_FEATURE_SHA3)
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
         return veor3q_u8(acc, vqtbl1q_u8(l.lo, s.lo), vqtbl1q_u8(l.hi, s.hi));
 #else
         return veorq_u8(acc, mul_split(s, l));
@@ -134,17 +134,23 @@ static constexpr Arm64TinyTwTables kArm64TinyTw = make_arm64_tiny_tw_ce();
 
 static SERVAL_FORCE_INLINE uint8x16_t arm64_make_tw32_vec_rt(uint32_t w) noexcept {
     const Tw32Entry e = make_tw32_rt(w);
-    alignas(16) uint8_t buf[16] = {
-        e.k[0], e.k[1], e.k[2], e.k[3], e.k[4], e.k[5], e.k[6], e.k[7],
-        e.k[8], 0u, 0u, 0u, 0u, 0u, 0u, 0u
-    };
-    return vld1q_u8(buf);
+    // Only lanes 0..8 are consumed. Avoid materializing a padded 16-byte
+    // stack buffer for the runtime (non-indexed) T32 coefficients.
+    uint8x16_t v = vdupq_n_u8(e.k[0]);
+    v = vsetq_lane_u8(e.k[1], v, 1);
+    v = vsetq_lane_u8(e.k[2], v, 2);
+    v = vsetq_lane_u8(e.k[3], v, 3);
+    v = vsetq_lane_u8(e.k[4], v, 4);
+    v = vsetq_lane_u8(e.k[5], v, 5);
+    v = vsetq_lane_u8(e.k[6], v, 6);
+    v = vsetq_lane_u8(e.k[7], v, 7);
+    return vsetq_lane_u8(e.k[8], v, 8);
 }
 
 static SERVAL_FORCE_INLINE uint8x16_t arm64_xor3(uint8x16_t a,
                                                   uint8x16_t b,
                                                   uint8x16_t c) noexcept {
-#if defined(__ARM_FEATURE_SHA3)
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
     return veor3q_u8(a, b, c);
 #else
     return veorq_u8(veorq_u8(a, b), c);
@@ -770,8 +776,10 @@ static inline void arm64_stream_uep_dot_gf32_1dst(uint8_t* dst,
     }
 }
 
-struct alignas(16) Arm64Dot16Term {
-    uint8_t k[16];
+// Three coefficient lanes suffice for GF16. Keep each term, including
+// its source pointer, in 16 bytes on AArch64.
+struct Arm64Dot16Term {
+    uint8_t k[8];
     const uint8_t* sp;
 };
 
@@ -794,14 +802,13 @@ static SERVAL_NOINLINE void arm64_stream_dot_gf16_pmull_batch(
             uint8x16_t y1_lo = vdupq_n_u8(0u), y1_hi = vdupq_n_u8(0u);
             for (uint32_t k = 0u; k < n_terms8; ++k) {
                 const uint8_t* const sp = terms8[k].sp + off;
-                const uint8x16_t tw_v = vld1q_u8(terms8[k].k);
-                const poly8x16_t pc = vreinterpretq_p8_u8(vdupq_laneq_u8(tw_v, 0));
+                const poly8x16_t pc = vreinterpretq_p8_u8(vdupq_n_u8(terms8[k].k[0]));
                 arm64_pmull16_acc_c8(y0_lo, y0_hi, vld1q_u8(sp), pc);
                 arm64_pmull16_acc_c8(y1_lo, y1_hi, vld1q_u8(sp + half), pc);
             }
             for (uint32_t k = 0u; k < n_terms16; ++k) {
                 const uint8_t* const sp = terms16[k].sp + off;
-                const uint8x16_t tw_v = vld1q_u8(terms16[k].k);
+                const uint8x16_t tw_v = vcombine_u8(vld1_u8(terms16[k].k), vdup_n_u8(0u));
                 const uint8x16_t v0 = vld1q_u8(sp);
                 const uint8x16_t v1 = vld1q_u8(sp + half);
                 uint8x16_t m_lo, m_hi, t_lo, t_hi;
@@ -898,16 +905,16 @@ static inline void arm64_stream_dot_gf16_1dst(uint8_t* dst,
                 unit_srcs[n_unit++] = srcs[i];
             } else if ((c >> 8u) == 0u) {
                 Arm64Dot16Term& tp = terms8[n_terms8++];
-                std::memset(tp.k, 0, 16u);
                 tp.k[0] = static_cast<uint8_t>(c);
                 tp.sp = srcs[i];
             } else {
-                const Tw32Entry e = make_tw32_rt(static_cast<uint32_t>(c));
                 Arm64Dot16Term& tp = terms16[n_terms16++];
-                std::memset(tp.k, 0, 16u);
-                tp.k[0] = e.k[0];
-                tp.k[1] = e.k[1];
-                tp.k[2] = e.k[2];
+                const uint8_t lo = static_cast<uint8_t>(c);
+                const uint8_t hi = static_cast<uint8_t>(c >> 8u);
+                tp.k[0] = lo;
+                tp.k[1] = kNibble.a20[hi];
+                tp.k[2] = static_cast<uint8_t>(lo ^ hi);
+                std::memset(tp.k + 3, 0, sizeof(tp.k) - 3u);
                 tp.sp = srcs[i];
             }
         }

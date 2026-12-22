@@ -29,6 +29,11 @@ inline constexpr uint64_t kM2DecMagic = 0x5356324D32444543ULL;  // "SV2M2DEC"
 inline constexpr uint16_t kInvalidIdx = 0xFFFFu;
 inline constexpr uint32_t kMaxUWords = 4u;  // Inline stack mask threshold (u_cap <= 256; wider <= 16384 uses workspace)
 inline constexpr uint32_t kMaxVWords = 8u;  // Inline stack mask threshold (v_max <= 512; wider <= 32768 uses workspace)
+inline constexpr uint32_t kPanelMinPivots = 96u;
+
+[[nodiscard]] constexpr size_t panel_factor_count(uint32_t u_cap) noexcept {
+    return u_cap >= kPanelMinPivots ? static_cast<size_t>(u_cap) * 8u : 0u;
+}
 
 enum class VarState : uint8_t {
     Empty = 0u,
@@ -380,12 +385,19 @@ struct alignas(64) M2Decoder {
     uint64_t* free_var_slot_mask = nullptr;
     uint64_t* wide_scratch_base = nullptr;
     const serval::Gf16LogExpTables* gf16_tbl = nullptr;
+#if UINTPTR_MAX == UINT32_MAX
+    // Fill the AAPCS32 alignment gap before inline_masks. This also moves
+    // opts back by eight bytes without moving the hot fields on LP64.
+    uint32_t hash_cap = 0u;
+#endif
     uint64_t inline_masks[2u * kMaxUWords + 2u * kMaxVWords]{};
 
     R4ProfileParams r4{};
     uint32_t u_cap = 0u;
     uint32_t v_max = 0u;
+#if UINTPTR_MAX > UINT32_MAX
     uint32_t hash_cap = 0u;
+#endif
     uint32_t hash_mask = 0u;
     uint32_t cache_count = 0u;
 
@@ -416,8 +428,12 @@ struct alignas(64) M2Decoder {
     M2DecCounters stats{};
 
     // Genuinely Cold Tail (0 touches on steady-state add_source / add_repair / pop_packet):
+#if UINTPTR_MAX > UINT32_MAX
+    // Preserve the LP64 offsets. The decoder already lives at the workspace
+    // base and the supplied size is only needed during creation.
     void* workspace_base = nullptr;
     size_t workspace_bytes = 0u;
+#endif
     uint8_t* def_data = nullptr;
     DeferredTag* def_tags = nullptr;
     uint64_t* panel_dirty_mask = nullptr;   // (u_words + u_cap) u64
@@ -525,9 +541,7 @@ namespace {
     if (!checked_mul_sz(bit_words, sizeof(uint64_t), sz) || !alloc(sz, out.cache_bits_off)) return false;
 
     if (!checked_mul_sz(8u, coded_bytes, sz) || !alloc(sz, out.scratch_pkt_off)) return false;
-    const size_t panel_u32_cnt = (u_cap >= 96u) ? (static_cast<size_t>(u_cap) * 8u) : 0u;
-    const size_t scalar_u32_cnt =
-        static_cast<size_t>(v_max) * 4u + panel_u32_cnt;
+    const size_t scalar_u32_cnt = static_cast<size_t>(v_max) * 4u + panel_factor_count(u_cap);
     if (!checked_mul_sz(scalar_u32_cnt, sizeof(uint32_t), sz) ||
         !alloc(sz, out.scalar_scratch_off)) return false;
     if (u_cap > 64u) {
@@ -1047,11 +1061,12 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool init
         if (dec->panel_dirty_mask != nullptr) {
             std::memset(panel_dirty_mask_ptr(dec), 0, static_cast<size_t>(dec->u_words) * sizeof(uint64_t));
         }
-        if (dec->u_cap >= 96u) {
-            std::memset(panel_facs_ptr(dec), 0, static_cast<size_t>(dec->u_cap) * 8u * sizeof(uint32_t));
+        // Small decoders reserve no factor panel after scalar_scratch.
+        if (const size_t count = panel_factor_count(dec->u_cap); count != 0u) {
+            std::memset(panel_facs_ptr(dec), 0, count * sizeof(uint32_t));
         }
     } else {
-        if (dec->u_cap >= 96u && dec->panel_dirty_mask != nullptr) {
+        if (panel_factor_count(dec->u_cap) != 0u && dec->panel_dirty_mask != nullptr) {
             uint64_t* const pdirty = panel_dirty_mask_ptr(dec);
             uint32_t* const pfacs = panel_facs_ptr(dec);
             for (uint32_t ui = 0u; ui < dec->u_hi_words; ++ui) {
@@ -3324,7 +3339,8 @@ SERVAL_NOINLINE void reduce_work_row_with_panel(M2Decoder* dec,
     // Gate panel deferral to large active pivot counts (>= 96): for small/medium loss bursts
     // (W=128..1024, L=5%..25%, V2_STREAM_R4), immediate batched 1src elimination keeps in_rhs hot
     // in L1D and avoids panel flush overhead on downward reduction & handle_late_source_var!
-    const bool use_panel_defer = (dec->panel_count > 0u) || (dec->active_pivots >= 96u && nnz_free > 1u);
+    const bool use_panel_defer = (dec->panel_count > 0u) ||
+                                 (dec->active_pivots >= kPanelMinPivots && nnz_free > 1u);
     if (SERVAL_UNLIKELY(use_panel_defer && any_elim && dec->panel_count >= 8u)) {
         flush_m2_panel(dec, nullptr);
     }
@@ -5092,8 +5108,10 @@ serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
     dec->r4 = layout.r4;
     dec->kt = kt;
     dec->gf16_tbl = &serval::gf16_log_exp_tables();
+#if UINTPTR_MAX > UINT32_MAX
     dec->workspace_base = workspace;
     dec->workspace_bytes = workspace_bytes;
+#endif
     dec->coded_bytes = layout.coded_bytes;
     dec->ring_cap = layout.ring_cap;
     dec->def_cap = layout.def_cap;
@@ -5161,8 +5179,7 @@ serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
         base + layout.scratch_pkt_off, size_t{8u} * layout.coded_bytes);
     dec->scalar_scratch = start_trivial_array<uint32_t>(
         base + layout.scalar_scratch_off,
-        static_cast<size_t>(layout.v_max) * 4u +
-            ((layout.u_cap >= 96u) ? (static_cast<size_t>(layout.u_cap) * 8u) : 0u));
+        static_cast<size_t>(layout.v_max) * 4u + panel_factor_count(layout.u_cap));
     if (layout.u_cap > 64u) {
         dec->panel_dirty_mask = start_trivial_array<uint64_t>(
             base + layout.panel_dirty_off,
@@ -5205,8 +5222,10 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept {
         return;
     }
     dec->magic = 0u;
+#if UINTPTR_MAX > UINT32_MAX
     dec->workspace_base = nullptr;
     dec->workspace_bytes = 0u;
+#endif
 }
 
 [[nodiscard]] SERVAL_FORCE_INLINE bool m2_fast_empty_state(const M2Decoder* dec) noexcept {

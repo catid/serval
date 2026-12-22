@@ -13,6 +13,11 @@ include(CTest)
 
 option(SERVAL_BUILD_TESTS "Build Serval unit and verification tests" ON)
 option(SERVAL_BUILD_SHARED "Build shared library libserval.so.1" ON)
+set(_sv_default_16k OFF)
+if(ANDROID)
+    set(_sv_default_16k ON)
+endif()
+option(SERVAL_ANDROID_16K_PAGES "Align ELF LOAD segments to 16 KiB for Android 15+" ${_sv_default_16k})
 option(SERVAL_BUILD_BENCHMARKS "Build Serval benchmarks" ON)
 option(SERVAL_BUILD_EXAMPLES "Build Serval usage examples" ON)
 option(SERVAL_BUILD_COMPETITORS "Build isolated competitor benchmark harness" OFF)
@@ -74,6 +79,8 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
     elseif(_sv_osx_arch_count GREATER 1)
         set(_sv_multi_arch ON)
     endif()
+elseif(APPLE AND "${_sv_proc_raw}" STREQUAL "" AND CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|visionOS|watchOS)$")
+    set(_sv_proc_raw "arm64")
 endif()
 string(TOLOWER "${_sv_proc_raw}" _sv_proc)
 set(SERVAL_ARCH_X86_64 OFF)
@@ -83,6 +90,36 @@ if(NOT _sv_multi_arch)
         set(SERVAL_ARCH_X86_64 ON)
     elseif(_sv_proc MATCHES "^(aarch64|arm64|arm64e)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(SERVAL_ARCH_ARM64 ON)
+    endif()
+endif()
+
+if(_sv_multi_arch)
+    message(WARNING
+        "serval: multi-arch CMAKE_OSX_ARCHITECTURES builds contain scalar kernels only; "
+        "build each architecture separately and combine with lipo or an xcframework")
+elseif(NOT MSVC AND NOT SERVAL_ARCH_X86_64 AND NOT SERVAL_ARCH_ARM64 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    if(NOT CMAKE_GENERATOR STREQUAL "Xcode")
+        include(CheckCXXSourceCompiles)
+        set(_sv_saved_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+        check_cxx_source_compiles("
+            #if !defined(__aarch64__) || defined(__AARCH64EB__)
+            #error not little-endian AArch64
+            #endif
+            int serval_probe(void) { return 0; }
+        " _sv_target_is_aarch64)
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_sv_saved_try_type}")
+        if(_sv_target_is_aarch64)
+            set(SERVAL_ARCH_ARM64 ON)
+        endif()
+    endif()
+endif()
+
+if(NOT APPLE AND NOT WIN32 AND NOT MSVC)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SERVAL_ARCH_ARM64)
+        add_link_options("-Wl,-z,max-page-size=65536")
+    elseif(ANDROID OR SERVAL_ANDROID_16K_PAGES)
+        add_link_options("-Wl,-z,max-page-size=16384")
     endif()
 endif()
 
@@ -141,6 +178,7 @@ set(SERVAL_BASELINE_C_TARGET_FLAGS "")
 set(SERVAL_NEON_FLAGS "")
 set(SERVAL_NEON_SHA3_FLAGS "")
 set(_sv_enable_arm64_sha3 FALSE)
+set(_sv_enable_arm64_pmull FALSE)
 set(SERVAL_SSSE3_FLAGS "")
 set(SERVAL_AVX128_FLAGS "")
 set(SERVAL_AVX2_FLAGS "")
@@ -431,6 +469,12 @@ if(SERVAL_ARCH_X86_64)
     endif()
 elseif(SERVAL_ARCH_ARM64)
     list(APPEND SERVAL_ISA_DEFINES SERVAL_HAS_NEON=1)
+    if(NOT APPLE AND NOT MSVC)
+        check_cxx_compiler_flag("-mno-outline-atomics" _sv_no_outline_atomics)
+        if(_sv_no_outline_atomics)
+            list(APPEND SERVAL_COMMON_FLAGS -mno-outline-atomics)
+        endif()
+    endif()
     if(MSVC)
         _serval_collect_flag_vars(_sv_flags_vars)
         get_directory_property(_sv_dir_copts COMPILE_OPTIONS)
@@ -460,9 +504,32 @@ elseif(SERVAL_ARCH_ARM64)
 
     # Unconditional portable ARMv8.0-A baseline on NEON leaf TUs (P0-09: zero target-specific escape hatch!)
     set(SERVAL_NEON_FLAGS ${SERVAL_BASELINE_CXX_FLAGS})
+    include(CheckCXXSourceCompiles)
+    set(_sv_sha3_test_src "
+        #include <arm_neon.h>
+        int main() {
+            uint8x16_t a = vdupq_n_u8(1), b = vdupq_n_u8(2), c = vdupq_n_u8(3);
+            uint8x16_t r = veor3q_u8(a, b, c);
+            return vgetq_lane_u8(r, 0);
+        }
+    ")
+    set(_sv_pmull_attr_test_src "
+        #include <arm_neon.h>
+        #if defined(__clang__)
+        __attribute__((target(\"aes,pmull\")))
+        #else
+        __attribute__((target(\"+crypto\")))
+        #endif
+        poly128_t f(poly64_t a, poly64_t b) { return vmull_p64(a, b); }
+        int main() { return (int)f(1, 2); }
+    ")
+    set(_sv_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(_sv_saved_try_type2 "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
     if(MSVC)
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            check_cxx_compiler_flag("/clang:-march=armv8-a+sha3" _sv_has_arm64_sha3)
+            set(CMAKE_REQUIRED_FLAGS "/clang:-march=armv8-a+sha3 -Wno-error=unused-command-line-argument")
+            check_cxx_source_compiles("${_sv_sha3_test_src}" _sv_has_arm64_sha3)
             if(_sv_has_arm64_sha3)
                 set(_sv_enable_arm64_sha3 TRUE)
                 set(SERVAL_NEON_SHA3_FLAGS
@@ -470,18 +537,32 @@ elseif(SERVAL_ARCH_ARM64)
             endif()
         endif()
     elseif(APPLE)
-        check_cxx_compiler_flag("-mcpu=generic -march=armv8-a+sha3" _sv_has_arm64_sha3)
+        set(CMAKE_REQUIRED_FLAGS "-mcpu=generic -march=armv8-a+sha3")
+        check_cxx_source_compiles("${_sv_sha3_test_src}" _sv_has_arm64_sha3)
         if(_sv_has_arm64_sha3)
             set(_sv_enable_arm64_sha3 TRUE)
             set(SERVAL_NEON_SHA3_FLAGS -mcpu=generic -march=armv8-a+sha3)
         endif()
+        set(CMAKE_REQUIRED_FLAGS "-mcpu=generic -march=armv8-a")
+        check_cxx_source_compiles("${_sv_pmull_attr_test_src}" _sv_has_arm64_pmull)
+        if(_sv_has_arm64_pmull)
+            set(_sv_enable_arm64_pmull TRUE)
+        endif()
     else()
-        check_cxx_compiler_flag("-march=armv8-a+sha3" _sv_has_arm64_sha3)
+        set(CMAKE_REQUIRED_FLAGS "-march=armv8-a+sha3")
+        check_cxx_source_compiles("${_sv_sha3_test_src}" _sv_has_arm64_sha3)
         if(_sv_has_arm64_sha3)
             set(_sv_enable_arm64_sha3 TRUE)
             set(SERVAL_NEON_SHA3_FLAGS -march=armv8-a+sha3)
         endif()
+        set(CMAKE_REQUIRED_FLAGS "-march=armv8-a")
+        check_cxx_source_compiles("${_sv_pmull_attr_test_src}" _sv_has_arm64_pmull)
+        if(_sv_has_arm64_pmull)
+            set(_sv_enable_arm64_pmull TRUE)
+        endif()
     endif()
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_sv_saved_try_type2}")
+    set(CMAKE_REQUIRED_FLAGS "${_sv_saved_req_flags}")
 endif()
 
 function(_serval_check_assembler_option _sv_var _sv_opt)
@@ -602,7 +683,14 @@ if(TARGET serval_shared)
     )
     if(NOT MSVC)
         target_link_options(serval_shared PRIVATE -fno-lto)
-        if(NOT APPLE)
+        if(APPLE)
+            target_link_options(serval_shared PRIVATE
+                "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/serval.exports"
+            )
+            set_property(TARGET serval_shared APPEND PROPERTY
+                LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/serval.exports"
+            )
+        else()
             target_link_options(serval_shared PRIVATE
                 "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/serval.map"
             )
@@ -994,6 +1082,7 @@ if(SERVAL_INSTALL)
         FILES_MATCHING
             PATTERN "*.h"
             PATTERN "*.hpp"
+            PATTERN "module.modulemap"
     )
     install(FILES License.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}
@@ -1047,7 +1136,7 @@ Name: serval
 Description: ${PROJECT_DESCRIPTION}
 Version: ${PROJECT_VERSION}
 Libs: -L\${libdir} -lserval
-Libs.private: -lpthread
+Libs.private: ${CMAKE_THREAD_LIBS_INIT}
 Cflags: -I\${includedir}
 ")
     install(FILES "${_serval_pc}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")

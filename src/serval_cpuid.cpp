@@ -7,7 +7,7 @@
 
 // Strict baseline-ISA guard (x86-scoped, excluding ARM64EC which defines _M_X64; the ARM64
 // baseline is enforced via -march=armv8-a / /arch:armv8.0). Kept in sync with the codec TUs.
-#if !defined(_M_ARM64EC) && \
+#if !defined(SERVAL_SWIFTPM_BUILD) && !defined(_M_ARM64EC) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
 #if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__SSE4_2__) || \
     defined(__SSE4A__) || defined(__3dNOW__) || defined(__3dNOW_A__) || defined(__POPCNT__) || \
@@ -82,8 +82,12 @@ constexpr uint32_t kCapAvx128     = 1u << 3u;
 constexpr uint32_t kCapAvx2       = 1u << 4u;
 constexpr uint32_t kCapAvx2Gfni   = 1u << 5u;
 constexpr uint32_t kCapAvx512     = 1u << 6u;
-constexpr uint32_t kCapAvx512Gfni = 1u << 7u;
-constexpr uint32_t kCapNeonSha3   = 1u << 8u;
+constexpr uint32_t kCapAvx512Gfni  = 1u << 7u;
+constexpr uint32_t kCapNeonSha3    = 1u << 8u;
+constexpr uint32_t kCapNeonPmull   = 1u << 9u;
+constexpr uint32_t kCapNeonAes     = 1u << 10u;
+constexpr uint32_t kCapNeonDotProd = 1u << 11u;
+constexpr uint32_t kCapNeonI8mm    = 1u << 12u;
 
 uint32_t probe_host_caps() noexcept {
     uint32_t caps = kCapScalar;
@@ -188,7 +192,7 @@ uint32_t probe_host_caps() noexcept {
             }
         }
     }
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
 # if defined(__linux__)
     constexpr unsigned long kAsimdBit =
 #  ifdef HWCAP_ASIMD
@@ -196,31 +200,108 @@ uint32_t probe_host_caps() noexcept {
 #  else
         (1UL << 1u);
 #  endif
+    constexpr unsigned long kAesBit =
+#  ifdef HWCAP_AES
+        static_cast<unsigned long>(HWCAP_AES);
+#  else
+        (1UL << 3u);
+#  endif
+    constexpr unsigned long kPmullBit =
+#  ifdef HWCAP_PMULL
+        static_cast<unsigned long>(HWCAP_PMULL);
+#  else
+        (1UL << 4u);
+#  endif
     constexpr unsigned long kSha3Bit =
 #  ifdef HWCAP_SHA3
         static_cast<unsigned long>(HWCAP_SHA3);
 #  else
         (1UL << 17u);
 #  endif
+    constexpr unsigned long kDotProdBit =
+#  ifdef HWCAP_ASIMDDP
+        static_cast<unsigned long>(HWCAP_ASIMDDP);
+#  else
+        (1UL << 20u);
+#  endif
+    constexpr unsigned long kAtHwcap2 =
+#  ifdef AT_HWCAP2
+        static_cast<unsigned long>(AT_HWCAP2);
+#  else
+        26UL;
+#  endif
+    constexpr unsigned long kI8mmBit =
+#  ifdef HWCAP2_I8MM
+        static_cast<unsigned long>(HWCAP2_I8MM);
+#  else
+        (1UL << 13u);
+#  endif
     const unsigned long hwcap = getauxval(AT_HWCAP);
+    const unsigned long hwcap2 = getauxval(kAtHwcap2);
     if ((hwcap & kAsimdBit) != 0UL) {
         caps |= kCapNeon;
+        if ((hwcap & kPmullBit) != 0UL) {
+            caps |= kCapNeonPmull;
+        }
+        if ((hwcap & kAesBit) != 0UL) {
+            caps |= kCapNeonAes;
+        }
+        if ((hwcap & kDotProdBit) != 0UL) {
+            caps |= kCapNeonDotProd;
+        }
         if ((hwcap & kSha3Bit) != 0UL) {
             caps |= kCapNeonSha3;
+        }
+        if ((hwcap2 & kI8mmBit) != 0UL) {
+            caps |= kCapNeonI8mm;
         }
     }
 # elif defined(__APPLE__)
     caps |= kCapNeon;
-    int has_sha3 = 0;
-    size_t sz = sizeof(has_sha3);
-    int rc = sysctlbyname("hw.optional.arm.FEAT_SHA3", &has_sha3, &sz, nullptr, 0);
-    if (rc != 0) {
-        has_sha3 = 0;
-        sz = sizeof(has_sha3);
-        rc = sysctlbyname("hw.optional.armv8_2_sha3", &has_sha3, &sz, nullptr, 0);
+    const auto apple_feat = [](const char* primary, const char* legacy) noexcept -> bool {
+        int val = 0;
+        size_t sz = sizeof(val);
+        if (sysctlbyname(primary, &val, &sz, nullptr, 0) == 0 && sz == sizeof(val)) {
+            return val != 0;
+        }
+        if (legacy != nullptr) {
+            val = 0;
+            sz = sizeof(val);
+            if (sysctlbyname(legacy, &val, &sz, nullptr, 0) == 0 && sz == sizeof(val)) {
+                return val != 0;
+            }
+        }
+        return false;
+    };
+    const auto apple_feat_default_present = [](const char* primary, const char* legacy) noexcept -> bool {
+        int val = 0;
+        size_t sz = sizeof(val);
+        if (sysctlbyname(primary, &val, &sz, nullptr, 0) == 0 && sz == sizeof(val)) {
+            return val != 0;
+        }
+        if (legacy != nullptr) {
+            val = 0;
+            sz = sizeof(val);
+            if (sysctlbyname(legacy, &val, &sz, nullptr, 0) == 0 && sz == sizeof(val)) {
+                return val != 0;
+            }
+        }
+        return true;
+    };
+    if (apple_feat_default_present("hw.optional.arm.FEAT_PMULL", "hw.optional.armv8_pmull")) {
+        caps |= kCapNeonPmull;
     }
-    if (rc == 0 && sz == sizeof(has_sha3) && has_sha3 == 1) {
+    if (apple_feat_default_present("hw.optional.arm.FEAT_AES", nullptr)) {
+        caps |= kCapNeonAes;
+    }
+    if (apple_feat("hw.optional.arm.FEAT_DotProd", "hw.optional.armv8_2_dp")) {
+        caps |= kCapNeonDotProd;
+    }
+    if (apple_feat("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3")) {
         caps |= kCapNeonSha3;
+    }
+    if (apple_feat("hw.optional.arm.FEAT_I8MM", nullptr)) {
+        caps |= kCapNeonI8mm;
     }
 # else
     caps |= kCapNeon;
@@ -253,6 +334,7 @@ constinit std::atomic<int> g_host_max_isa{-1};
 
 #if defined(SERVAL_ENABLE_TEST_HOOKS)
 constinit std::atomic<int> g_forced_isa{-1};
+constinit std::atomic<int> g_forced_arm64_subtier{-1};
 constinit std::atomic<uintptr_t> g_isa_epoch{0u};
 #endif
 
@@ -347,11 +429,51 @@ void clear_forced_isa() noexcept {
 bool has_forced_isa() noexcept {
     return g_forced_isa.load(std::memory_order_acquire) >= 0;
 }
+
+void set_forced_arm64_subtier(int subtier) noexcept {
+    g_forced_arm64_subtier.store(subtier, std::memory_order_release);
+    invalidate_kernel_table_cache();
+}
+
+int forced_arm64_subtier() noexcept {
+    return g_forced_arm64_subtier.load(std::memory_order_acquire);
+}
 #endif
 
 namespace detail {
 
+bool arm64_has(Arm64Feature feature) noexcept {
+    if (feature == NeonSha3) return arm64_has_sha3();
+    if (feature == NeonPmull) return arm64_has_pmull();
+    return (cached_host_caps() & static_cast<uint32_t>(feature)) != 0u;
+}
+
+bool arm64_has_pmull() noexcept {
+#if defined(SERVAL_ENABLE_TEST_HOOKS)
+    const int sub = g_forced_arm64_subtier.load(std::memory_order_acquire);
+    if (sub == 0) return false;
+    if (sub == 1) return (cached_host_caps() & kCapNeonPmull) != 0u;
+#endif
+    return (cached_host_caps() & kCapNeonPmull) != 0u;
+}
+
+bool arm64_has_aes() noexcept {
+    return (cached_host_caps() & kCapNeonAes) != 0u;
+}
+
+bool arm64_has_dotprod() noexcept {
+    return (cached_host_caps() & kCapNeonDotProd) != 0u;
+}
+
+bool arm64_has_i8mm() noexcept {
+    return (cached_host_caps() & kCapNeonI8mm) != 0u;
+}
+
 bool arm64_has_sha3() noexcept {
+#if defined(SERVAL_ENABLE_TEST_HOOKS)
+    const int sub = g_forced_arm64_subtier.load(std::memory_order_acquire);
+    if (sub == 0 || sub == 1) return false;
+#endif
     return (cached_host_caps() & kCapNeonSha3) != 0u;
 }
 

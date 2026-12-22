@@ -21,6 +21,7 @@
 #include "serval/serval.h"
 #include "serval_uep_channel.hpp"
 #include "serval_uep_scheduler.hpp"
+#include "serval_uep_workspace.hpp"
 
 #include <algorithm>
 #if defined(__linux__)
@@ -777,8 +778,8 @@ TrialOutcome run_trial_serval_v2_r4(
     (void)serval_plan(&enc_params, nullptr, &r4_plan);
     const size_t enc_ws_b = r4_plan.encoder_workspace_bytes;
     const size_t dec_ws_b = r4_plan.decoder_workspace_bytes;
-    void* enc_ws = std::aligned_alloc(64u, ((enc_ws_b + 63u) / 64u) * 64u);
-    void* dec_ws = std::aligned_alloc(64u, ((dec_ws_b + 63u) / 64u) * 64u);
+    void* enc_ws = serval_uep_eval::allocate_workspace(enc_ws_b);
+    void* dec_ws = serval_uep_eval::allocate_workspace(dec_ws_b);
 
     serval_encoder_t* enc = nullptr;
     serval_decoder_t* dec = nullptr;
@@ -1782,8 +1783,8 @@ struct V2UepPair {
         }
         const size_t ews_b = plan.encoder_workspace_bytes;
         const size_t dws_b = plan.decoder_workspace_bytes;
-        ews = std::aligned_alloc(64u, ((ews_b + 63u) / 64u) * 64u);
-        dws = std::aligned_alloc(64u, ((dws_b + 63u) / 64u) * 64u);
+        ews = serval_uep_eval::allocate_workspace(ews_b);
+        dws = serval_uep_eval::allocate_workspace(dws_b);
         if (serval_encoder_create(&eparams, SERVAL_AUTO, ews, ews_b, &enc) != SERVAL_OK ||
             serval_decoder_create(&eparams, &dlim, dws, dws_b, &dec) != SERVAL_OK) {
             std::fprintf(stderr, "[FATAL] Priority UEP create failed\n");

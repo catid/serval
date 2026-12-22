@@ -329,7 +329,11 @@ inline bool pin_current_thread_to_cpu(int cpu_id) {
     CpuSetGuard guard(alloc);
     if (!guard.mask) return false;
     CPU_SET_S(static_cast<size_t>(cpu_id), guard.size, guard.mask);
+    #if defined(__ANDROID__)
+    return sched_setaffinity(0, guard.size, guard.mask) == 0;
+#else
     return pthread_setaffinity_np(pthread_self(), guard.size, guard.mask) == 0;
+#endif
 #else
     (void)cpu_id;
     return false;
@@ -358,7 +362,11 @@ inline bool pin_current_thread_to_range(int first_cpu, int count) {
     for (int i = 0; i < count; ++i) {
         CPU_SET_S(static_cast<size_t>(first_cpu) + static_cast<size_t>(i), guard.size, guard.mask);
     }
+    #if defined(__ANDROID__)
+    return sched_setaffinity(0, guard.size, guard.mask) == 0;
+#else
     return pthread_setaffinity_np(pthread_self(), guard.size, guard.mask) == 0;
+#endif
 #else
     (void)first_cpu;
     (void)count;
@@ -384,7 +392,11 @@ inline bool pin_current_thread_to_cpus(const std::vector<int>& cpus, size_t coun
     for (size_t i = 0u; i < use; ++i) {
         CPU_SET_S(static_cast<size_t>(cpus[i]), guard.size, guard.mask);
     }
+    #if defined(__ANDROID__)
+    return sched_setaffinity(0, guard.size, guard.mask) == 0;
+#else
     return pthread_setaffinity_np(pthread_self(), guard.size, guard.mask) == 0;
+#endif
 #else
     (void)cpus;
     (void)count;

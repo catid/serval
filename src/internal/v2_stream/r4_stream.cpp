@@ -10,9 +10,32 @@
 #include <new>
 #include <type_traits>
 
+#if defined(_WIN32)
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <windows.h>
+#elif __has_include(<unistd.h>)
+# include <unistd.h>
+#endif
+
 namespace serval::v2::stream {
 
 namespace {
+
+// Query only at creation, never on the send path.
+[[nodiscard]] inline size_t workspace_page_size() noexcept {
+#if defined(_WIN32)
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#elif defined(_SC_PAGESIZE)
+    const long page_size = sysconf(_SC_PAGESIZE);
+    return page_size > 0 ? static_cast<size_t>(page_size) : 0u;
+#else
+    return 0u;
+#endif
+}
 
 template <typename T>
 [[nodiscard]] inline T* start_trivial_array(uint8_t* ptr, size_t count) noexcept {
@@ -1071,10 +1094,15 @@ serval_status_t r4_encoder_create(const InternalStreamOptions* opts,
     enc->lazy_mode = layout.lazy_mode;
     enc->ref_shake128 = (opts->flags & SERVAL_V2_FLAG_REF_SHAKE128) != 0u;
 
-    // Pre-touch 1 byte per 4 KiB page of the caller workspace once at create() so emit_repair(0)
-    // never suffers cold minor page faults on freshly mapped aligned_alloc/mmap workspaces!
-    for (size_t pg = layout.raw_off; pg < layout.total_bytes; pg += 4096u) {
-        base[pg] = 0u;
+    // The caller may provide a 64-byte aligned buffer starting partway through
+    // a page. Touch the last byte too so we cover the final partial page.
+    if (const size_t stride = workspace_page_size(); stride != 0u) {
+        for (size_t off = layout.raw_off; off < layout.total_bytes;) {
+            base[off] = 0u;
+            if (layout.total_bytes - off <= stride) break;
+            off += stride;
+        }
+        base[layout.total_bytes - 1u] = 0u;
     }
 
     enc->raw_data = start_trivial_array<uint8_t>(
@@ -1102,6 +1130,11 @@ serval_status_t r4_encoder_create(const InternalStreamOptions* opts,
             static_cast<size_t>(layout.lazy_mode ? 2u : 8u) * layout.coded_bytes);
 
         enc->rho_pows[0] = 1u;
+        // Each power depends on the previous GF8 product. Unrolling replicates
+        // the entire multiply without exposing independent work.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
         for (uint32_t k = 1u; k < enc->r4.d && k < 8u; ++k) {
             enc->rho_pows[k] = serval::gf8_mul(enc->rho_pows[k - 1u], enc->r4.rho);
         }

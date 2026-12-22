@@ -3,8 +3,9 @@
 //
 // Strictly baseline-ISA kernel dispatcher (NO SSSE3/AVX/AVX2/GFNI/AVX-512 instructions).
 
-#if defined(__SSSE3__) || defined(__PCLMUL__) || defined(__AVX__) || defined(__AVX2__) || \
-    defined(__GFNI__) || defined(__AVX512F__)
+#if !defined(SERVAL_SWIFTPM_BUILD) && \
+    (defined(__SSSE3__) || defined(__PCLMUL__) || defined(__AVX__) || defined(__AVX2__) || \
+     defined(__GFNI__) || defined(__AVX512F__))
 # error "src/internal/kernels/kernels_dispatch.cpp must be compiled at strict baseline ISA"
 #endif
 
@@ -86,12 +87,17 @@ const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
         case IsaLevel::Scalar:
             return detail::get_kernels_scalar();
         case IsaLevel::Neon:
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_SHA3_KERNELS)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_SHA3_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
             if (detail::arm64_has_sha3()) {
                 return detail::get_kernels_neon_sha3();
             }
 #endif
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_HAS_NEON_KERNELS)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_PMULL_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
+            if (detail::arm64_has_pmull()) {
+                return detail::get_kernels_neon_pmull();
+            }
+#endif
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
             if (isa_supported(IsaLevel::Neon)) {
                 return detail::get_kernels_neon();
             }

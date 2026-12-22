@@ -28,8 +28,10 @@
 
 namespace serval {
 
+#ifndef SERVAL_NEON_SHARED_TABLES_DEFINED
+#define SERVAL_NEON_SHARED_TABLES_DEFINED
 namespace {
-inline namespace SERVAL_NEON_INTERNAL_NS {
+namespace neon_shared_tables {
 inline constexpr uint8_t kLocalAlpha = 0x20u;
 inline constexpr uint16_t kLocalBeta = 0x2000u;
 static_assert(kLocalAlpha == kTowerAlpha);
@@ -76,6 +78,33 @@ constexpr NibbleTable256 make_nibble_table() noexcept {
 }
 
 alignas(64) static constexpr NibbleTable256 kNibbleTbl = make_nibble_table();
+}  // namespace neon_shared_tables
+}  // namespace
+#endif  // SERVAL_NEON_SHARED_TABLES_DEFINED
+
+namespace {
+inline namespace SERVAL_NEON_INTERNAL_NS {
+using neon_shared_tables::kLocalAlpha;
+using neon_shared_tables::kLocalBeta;
+using neon_shared_tables::NibblePair;
+using neon_shared_tables::NibbleTable256;
+using neon_shared_tables::local_gf8_mul_slow;
+using neon_shared_tables::kNibbleTbl;
+
+#if defined(SERVAL_NEON_PMULL64_TIER)
+// Exact table-free GF(2^8) 0x11D polynomial Barrett reduction via ARMv8 Crypto FEAT_PMULL (vmull_p64):
+// x^14 = (x^8 + x^4 + x^3 + x^2 + 1)(x^6 + x^2 + x + 1) + (x^4 + x + 1), deg(rem)=4 < 8.
+SERVAL_FORCE_INLINE uint8_t neon_scalar_tail_gf8_mul(uint8_t a, uint8_t b, const NibblePair&) noexcept {
+    const uint64_t p = static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(a), static_cast<poly64_t>(b)));
+    const uint64_t q = static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(p >> 8u), static_cast<poly64_t>(0x47u))) >> 6u;
+    const uint64_t r = static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(q), static_cast<poly64_t>(0x1Du)));
+    return static_cast<uint8_t>((p ^ r) & 0xFFu);
+}
+#else
+SERVAL_FORCE_INLINE uint8_t neon_scalar_tail_gf8_mul(uint8_t x, uint8_t, const NibblePair& e) noexcept {
+    return static_cast<uint8_t>(e.lo[x & 0x0Fu] ^ e.hi[x >> 4u]);
+}
+#endif
 
 constexpr uint16_t local_gf16_pack(uint8_t a0, uint8_t a1) noexcept {
     return static_cast<uint16_t>(a0 | (static_cast<uint16_t>(a1) << 8u));
@@ -199,7 +228,7 @@ SERVAL_FORCE_INLINE LocalTw32 make_local_tw32(uint32_t w) noexcept {
 // Portable ARMv8.0-A binaries omit +sha3 (0 eor3 emitted, matching HWCAP_ASIMD);
 // target-specific +sha3 builds automatically fuse 3-way XORs into veor3q_u8.
 SERVAL_FORCE_INLINE uint8x16_t neon_xor3(uint8x16_t a, uint8x16_t b, uint8x16_t c) noexcept {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3) && (!defined(_MSC_VER) || defined(__clang__))
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3) && (!defined(_MSC_VER) || defined(__clang__))
     return veor3q_u8(a, b, c);
 #else
     return veorq_u8(a, veorq_u8(b, c));
@@ -431,19 +460,22 @@ void neon_scale_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) 
     const NeonTbl tbl = neon_load_tbl(tbl_base, c);
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     size_t i = 0u;
-    for (; nbytes - i >= 32u; i += 32u) {
+    for (; nbytes - i >= 64u; i += 64u) {
         const uint8x16_t x0 = vld1q_u8(src + i);
         const uint8x16_t x1 = vld1q_u8(src + i + 16u);
+        const uint8x16_t x2 = vld1q_u8(src + i + 32u);
+        const uint8x16_t x3 = vld1q_u8(src + i + 48u);
         vst1q_u8(dst + i, neon_gf_mul_vec(x0, tbl, mask_0f));
         vst1q_u8(dst + i + 16u, neon_gf_mul_vec(x1, tbl, mask_0f));
+        vst1q_u8(dst + i + 32u, neon_gf_mul_vec(x2, tbl, mask_0f));
+        vst1q_u8(dst + i + 48u, neon_gf_mul_vec(x3, tbl, mask_0f));
     }
     for (; nbytes - i >= 16u; i += 16u) {
         vst1q_u8(dst + i, neon_gf_mul_vec(vld1q_u8(src + i), tbl, mask_0f));
     }
     const NibblePair& e = tbl_base[c];
     for (; i < nbytes; ++i) {
-        const uint8_t x = src[i];
-        dst[i] = static_cast<uint8_t>(e.lo[x & 0x0Fu] ^ e.hi[x >> 4u]);
+        dst[i] = neon_scalar_tail_gf8_mul(src[i], c, e);
     }
 }
 
@@ -851,7 +883,7 @@ SERVAL_NOINLINE void neon_matmul_gf8_panel(uint8_t* const* d,
 }
 
 template <int Rows>
-inline void neon_matmul_gf8_run_panel(uint8_t* d[Rows],
+inline void neon_matmul_gf8_run_panel(uint8_t* const* d,
                                       const uint8_t* const* sp_b,
                                       const uint8_t* mat,
                                       size_t mat_stride,
@@ -917,48 +949,31 @@ void neon_matmul_gf8(uint8_t* const* dsts,
         }
         return;
     }
-    constexpr size_t kSlab = 2048u;
+    constexpr size_t kSlab = SERVAL_NEON_GF8_SLAB;
     for (size_t sb = byte_begin; sb < byte_end;) {
         const size_t len = min_sz(kSlab, byte_end - sb);
         for (uint32_t cb = 0u; cb < num_src;) {
             const uint32_t ccnt = min_u32(kMatmulSrcBatch, num_src - cb);
             const bool acc = accumulate || (cb > 0u);
-            const uint8_t* sp_b[kMatmulSrcBatch];
-            #if defined(__clang__)
-#pragma clang loop vectorize(disable)
-#endif
-            for (uint32_t j = 0u; j < ccnt; ++j) { const uint8_t* p = srcs[cb + j]; NEON_PIN_PTR(p); sp_b[j] = p; }
+            const uint8_t* const* sp_b = srcs + cb;
             uint32_t r0 = 0u;
             for (; num_dst - r0 >= 8u; r0 += 8u) {
-                uint8_t* d[8] = {dsts[r0],      dsts[r0 + 1u], dsts[r0 + 2u], dsts[r0 + 3u],
-                                 dsts[r0 + 4u], dsts[r0 + 5u], dsts[r0 + 6u], dsts[r0 + 7u]};
-                neon_matmul_gf8_run_panel<8>(d, sp_b,
+                neon_matmul_gf8_run_panel<8>(dsts + r0, sp_b,
                                              mat_row_major + static_cast<size_t>(r0) * num_src + cb,
                                              num_src, ccnt, sb, len, acc);
             }
             for (; num_dst - r0 >= 4u; r0 += 4u) {
-                uint8_t* d[4];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                for (uint32_t k = 0u; k < 4u; ++k) { uint8_t* p = dsts[r0 + k]; NEON_PIN_PTR(p); d[k] = p; }
-                neon_matmul_gf8_run_panel<4>(d, sp_b,
+                neon_matmul_gf8_run_panel<4>(dsts + r0, sp_b,
                                              mat_row_major + static_cast<size_t>(r0) * num_src + cb,
                                              num_src, ccnt, sb, len, acc);
             }
             for (; num_dst - r0 >= 2u; r0 += 2u) {
-                uint8_t* d[2];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                for (uint32_t k = 0u; k < 2u; ++k) { uint8_t* p = dsts[r0 + k]; NEON_PIN_PTR(p); d[k] = p; }
-                neon_matmul_gf8_run_panel<2>(d, sp_b,
+                neon_matmul_gf8_run_panel<2>(dsts + r0, sp_b,
                                              mat_row_major + static_cast<size_t>(r0) * num_src + cb,
                                              num_src, ccnt, sb, len, acc);
             }
             if (r0 < num_dst) {
-                uint8_t* d[1] = {dsts[r0]};
-                neon_matmul_gf8_run_panel<1>(d, sp_b,
+                neon_matmul_gf8_run_panel<1>(dsts + r0, sp_b,
                                              mat_row_major + static_cast<size_t>(r0) * num_src + cb,
                                              num_src, ccnt, sb, len, acc);
             }
@@ -1016,7 +1031,7 @@ SERVAL_NOINLINE void neon_matmul_gf16_panel(uint8_t* const* d0,
             const poly8x16_t pa01 = vreinterpretq_p8_u8(veorq_u8(a0, a1));
             NEON_UNROLL_ROWS
             for (int r = 0; r < Rows; ++r) {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3) && (!defined(_MSC_VER) || defined(__clang__))
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3) && (!defined(_MSC_VER) || defined(__clang__))
                 {
                     const poly8x16_t vk0 = neon_dup_p8(mc.k0[r]);
                     const uint8x16_t q0_lo =
@@ -1136,7 +1151,6 @@ inline void neon_matmul_gf16_run_panel(uint8_t* d0[Rows],
     uint32_t num_active = 0u;
     for (uint32_t j = 0u; j < ccnt; ++j) {
         Mat16Col<Rows>& mc = cols[num_active];
-        mc.col = static_cast<uint8_t>(j);
         uint16_t any = 0u;
         for (int r = 0; r < Rows; ++r) {
             const uint16_t c = mat[static_cast<size_t>(r) * mat_stride + j];
@@ -1149,6 +1163,7 @@ inline void neon_matmul_gf16_run_panel(uint8_t* d0[Rows],
             any = static_cast<uint16_t>(any | c);
         }
         if (any != 0u) {
+            mc.col = static_cast<uint8_t>(j);
             ++num_active;
         }
     }
@@ -1183,7 +1198,7 @@ void neon_matmul_gf16(PlaneRows dsts,
         }
         return;
     }
-    constexpr size_t kSlab = 1024u;
+    constexpr size_t kSlab = SERVAL_NEON_GF16_SLAB;
     for (size_t sb = byte_begin; sb < byte_end;) {
         const size_t len = min_sz(kSlab, byte_end - sb);
         for (uint32_t cb = 0u; cb < num_src;) {

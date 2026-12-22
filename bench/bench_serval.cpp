@@ -2812,7 +2812,7 @@ static int run_sweep_r4(const CliConfig& cfg) {
     size_t ring_bytes = 0u;
     size_t pkt_src_bytes = 0u;
     if (!checked_mul_sz(static_cast<size_t>(rollovers_req), static_cast<size_t>(L_period), &total_emits_sz) ||
-        total_emits_sz > 0xFFFFFFFFULL ||
+        total_emits_sz > UINT32_MAX ||
         !checked_mul_sz(static_cast<size_t>(cfg.w), pkt_bytes, &ring_bytes) ||
         !checked_mul_sz(pkt_bytes, size_t{64u}, &pkt_src_bytes)) {
         std::fprintf(stderr, "[ERROR] r4 size overflow\n");

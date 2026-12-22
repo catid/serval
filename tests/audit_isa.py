@@ -320,9 +320,11 @@ def audit_arm64_neon_object(
         insn_count += 1
         rest = im.group(2).lower()
         operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
+        fn_allows_pmull64 = is_simd_leaf and (not allow_sha3) and ("neon_pmull" in cur_fn)
         bad_pmull = (
             mnem in ("pmull", "pmull2")
             and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
+            and not (fn_allows_pmull64 and bool(ARM64_CRYPTO_PMULL_RE.search(operands)))
         )
         bad_fp16 = (mnem.startswith("f") or mnem in ("scvtf", "ucvtf")) and (
             (mnem not in ARM64_FP16_BASE_CVT and bool(ARM64_FP16_VEC_RE.search(operands)))
@@ -2357,11 +2359,13 @@ def audit_arm64_linked_elf(
         insn_count += 1
         base_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
         allow_sha3_here = (cur_sym in allowed_sha3_syms) or (base_sym in allowed_sha3_syms)
+        allow_pmull64_here = ("neon_pmull" in cur_sym) and not allow_sha3_here
         rest = im.group(2).lower()
         operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
         bad_pmull = (
             mnem in ("pmull", "pmull2")
             and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
+            and not (allow_pmull64_here and bool(ARM64_CRYPTO_PMULL_RE.search(operands)))
         )
         bad_fp16 = (mnem.startswith("f") or mnem in ("scvtf", "ucvtf")) and (
             (mnem not in ARM64_FP16_BASE_CVT and bool(ARM64_FP16_VEC_RE.search(operands)))
