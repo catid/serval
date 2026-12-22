@@ -103,4 +103,4 @@ Full bibliographic citations live in **[Ch. 5 §7](docs/math/08-calibration-refe
 
 ## License
 
-BSD-3-Clause — see **[License.md](License.md)**.
+BSD-3-Clause — see **[License.md](License.md)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
