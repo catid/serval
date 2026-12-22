@@ -91,7 +91,7 @@ For pure C99 zero-allocation caller workspaces (`serval_plan`, `serval_encoder_c
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, caller workspaces, priority tiers, CMake (`serval::serval`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, and **[Python](bindings/python/README.md)**.
 - **[BENCHMARKS.md](BENCHMARKS.md)** & **[simulations/README.md](simulations/README.md)** — Full `9980X` multi-ISA tables, competitor shootouts, `1080p60` priority video, `16`-core SFU relays, and UDP loopback simulations.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** — 5-minute math overview, split chapter derivations ([`docs/math/`](docs/math/01-paradigms-and-tower.md)), wire/kernel layouts, and `31` machine-checked Lean 4 theorems.
-- **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25472227](https://doi.org/10.5281/zenodo.25472227), [Markdown](docs/papers/02_streaming_uep_fec.md), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — `37`-page causal sliding-window, rolling-moment, multi-tier UEP, and tiny-packet streaming FEC technical whitepaper and open defensive publication (`INV-S1..S5`).
+- **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25472227](https://doi.org/10.5281/zenodo.25472227), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — `37`-page causal sliding-window, rolling-moment, multi-tier UEP, and tiny-packet streaming FEC technical whitepaper and open defensive publication (`INV-S1..S5`).
 
 ## Credits, Prior Art & References
 
