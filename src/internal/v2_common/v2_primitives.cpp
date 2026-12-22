@@ -498,7 +498,7 @@ serval_status_t resolve_v2_kernels(uint32_t isa, const serval::KernelTable*& out
         out_kt = &serval::get_kernels();
         return SERVAL_STATUS_OK;
     }
-    if (isa > SERVAL_ISA_AVX512_GFNI) {
+    if (isa > SERVAL_V2_ISA_MAX) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     const auto level = static_cast<serval::IsaLevel>(isa);
@@ -663,7 +663,7 @@ serval_status_t validate_stream_options(const InternalStreamOptions* opts,
     if (expected_role == SERVAL_V2_ROLE_DECODER && opts->role == SERVAL_V2_ROLE_ENCODER) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (opts->isa != SERVAL_V2_ISA_AUTO && opts->isa > SERVAL_ISA_AVX512_GFNI) {
+    if (opts->isa != SERVAL_V2_ISA_AUTO && opts->isa > SERVAL_V2_ISA_MAX) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (opts->fixed_size > 1u) {

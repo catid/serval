@@ -66,7 +66,7 @@
 #if (defined(SERVAL_HAS_SSSE3_KERNELS) || defined(SERVAL_HAS_AVX128_KERNELS) || \
      defined(SERVAL_HAS_AVX2_KERNELS) || defined(SERVAL_HAS_AVX2_GFNI_KERNELS) || \
      defined(SERVAL_HAS_AVX512_KERNELS) || defined(SERVAL_HAS_AVX512_GFNI_KERNELS) || \
-     defined(SERVAL_HAS_NEON_KERNELS)) && \
+     defined(SERVAL_HAS_NEON_KERNELS) || defined(SERVAL_HAS_WASM_SIMD128_KERNELS)) && \
     defined(__has_include)
 # if __has_include("kernels/kernels.hpp")
 #  include "kernels/kernels.hpp"
@@ -78,7 +78,9 @@
 # define SERVAL_TOWER_TABLES_HAS_KERNELS 0
 #endif
 
-#if defined(_WIN32)
+#if defined(__wasm__)
+// Single-threaded freestanding WASM reactor: no POSIX sleep/yield imports.
+#elif defined(_WIN32)
 # ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 # endif
@@ -113,7 +115,9 @@ namespace {
 
 // Nonthrowing wait primitives for single-writer lazy cache publication.
 inline void cache_wait_cpu_relax() noexcept {
-#if defined(_WIN32)
+#if defined(__wasm__)
+// Single-threaded freestanding WASM reactor: no POSIX sleep/yield imports.
+#elif defined(_WIN32)
     YieldProcessor();
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     __builtin_ia32_pause();
@@ -123,7 +127,9 @@ inline void cache_wait_cpu_relax() noexcept {
 }
 
 inline void cache_wait_os_yield() noexcept {
-#if defined(_WIN32)
+#if defined(__wasm__)
+// Single-threaded freestanding WASM reactor: no POSIX sleep/yield imports.
+#elif defined(_WIN32)
     (void)SwitchToThread();
 #elif defined(SERVAL_CACHE_WAIT_HAS_SCHED_YIELD)
     (void)sched_yield();
@@ -136,7 +142,9 @@ inline void cache_wait_os_yield() noexcept {
 }
 
 inline void cache_wait_os_sleep() noexcept {
-#if defined(_WIN32)
+#if defined(__wasm__)
+// Single-threaded freestanding WASM reactor: no POSIX sleep/yield imports.
+#elif defined(_WIN32)
     Sleep(1u);
 #elif defined(SERVAL_CACHE_WAIT_HAS_NANOSLEEP)
     const struct timespec ts{0, 100000L};  // 100 us; EINTR simply re-checks the state

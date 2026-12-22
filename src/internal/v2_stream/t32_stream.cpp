@@ -163,7 +163,7 @@ struct RingModRecipTable {
     uint64_t recip[193]{};
 };
 
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) || UINTPTR_MAX == UINT32_MAX
 consteval RingModRecipTable make_ring_mod_recip_table() noexcept {
     RingModRecipTable t{};
     for (uint32_t d = 2u; d <= 192u; ++d) {
@@ -187,6 +187,14 @@ static constexpr RingModRecipTable kRingModRecip = make_ring_mod_recip_table();
     if (SERVAL_LIKELY(seq < (uint64_t{1u} << 56u) && cap >= 2u && cap <= 192u)) {
         const uint64_t lowbits = kRingModRecip.recip[cap] * seq;
         return static_cast<uint32_t>((static_cast<unsigned __int128>(lowbits) * cap) >> 64u);
+    }
+#elif UINTPTR_MAX == UINT32_MAX
+    if (SERVAL_LIKELY(seq < (uint64_t{1u} << 56u) && cap >= 2u && cap <= 192u)) {
+        const uint64_t lowbits = kRingModRecip.recip[cap] * seq;
+        const uint64_t c64 = static_cast<uint64_t>(cap);
+        const uint64_t mid = (lowbits & 0xFFFFFFFFULL) * c64;
+        const uint64_t hi  = (lowbits >> 32u) * c64 + (mid >> 32u);
+        return static_cast<uint32_t>(hi >> 32u);
     }
 #endif
     return slow_mod_ring_cap(seq, cap);

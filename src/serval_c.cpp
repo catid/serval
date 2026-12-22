@@ -181,8 +181,11 @@ struct ResolvedConfig {
         internal_isa = SERVAL_V2_ISA_AUTO;
         resolved_pub_isa = static_cast<serval_isa_t>(host_lvl) + 1u;
     } else {
-        if (req_isa > SERVAL_AVX512_GFNI) {
+        if (req_isa > SERVAL_WASM_SIMD128) {
             return SERVAL_INVALID;
+        }
+        if (req_isa > SERVAL_V2_ISA_MAX + 1u) {
+            return SERVAL_UNSUPPORTED;
         }
         const auto lvl = static_cast<serval::IsaLevel>(req_isa - 1u);
         if (!serval::isa_supported(lvl)) {
@@ -619,7 +622,7 @@ SERVAL_API int32_t SERVAL_CALL serval_isa_supported(serval_isa_t isa) {
     if (isa == SERVAL_AUTO) {
         return 1;
     }
-    if (isa > SERVAL_AVX512_GFNI) {
+    if (isa > SERVAL_V2_ISA_MAX + 1u) {
         return 0;
     }
     return serval::isa_supported(static_cast<serval::IsaLevel>(isa - 1u)) ? 1 : 0;

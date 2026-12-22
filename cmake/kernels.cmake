@@ -27,6 +27,10 @@ if(SERVAL_ARCH_ARM64)
     endif()
 endif()
 
+if(SERVAL_ARCH_WASM32 AND SERVAL_WASM_SIMD128)
+    _serval_define_kernel_cap(SERVAL_HAS_WASM_SIMD128_KERNELS=1)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kernels.cpp")
     serval_add_test(test_kernels tests/test_kernels.cpp)
 endif()

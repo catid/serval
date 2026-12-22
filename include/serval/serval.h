@@ -117,7 +117,8 @@ enum {
     SERVAL_AVX2        = 5,
     SERVAL_AVX2_GFNI   = 6,
     SERVAL_AVX512      = 7,
-    SERVAL_AVX512_GFNI = 8
+    SERVAL_AVX512_GFNI = 8,
+    SERVAL_WASM_SIMD128 = 9
 };
 
 /* Explicit-zero override for limits fields where 0 means mode-specific default. */
@@ -298,7 +299,7 @@ SERVAL_API const char *SERVAL_CALL serval_version(void);
 /* Return human-readable constant name for any serval_status_t value. */
 SERVAL_API const char *SERVAL_CALL serval_status_string(serval_status_t status);
 
-/* Return the auto-detected best SIMD ISA tier supported by the current host CPU (1..8). */
+/* Return the best ISA tier supported by this host or WebAssembly module. */
 SERVAL_API serval_isa_t SERVAL_CALL serval_active_isa(void);
 
 /* Return 1 if `isa` (including SERVAL_AUTO) is supported on the current host CPU, else 0. */

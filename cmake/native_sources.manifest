@@ -30,3 +30,6 @@ NEON|src/internal/kernels/kernels_neon.cpp
 NEON|src/internal/v2_stream/v2_stream_neon.cpp
 NEON_SHA3|src/internal/kernels/kernels_neon_sha3.cpp
 NEON_SHA3|src/internal/v2_stream/v2_stream_neon_sha3.cpp
+
+WASM_SIMD128|src/internal/kernels/wasm/kernels_wasm_simd128.cpp
+WASM_SIMD128|src/internal/v2_stream/v2_stream_wasm_simd128.cpp

@@ -185,8 +185,260 @@ IGNORED_LINKER_DYNSYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_s
 
 VALID_TIERS = frozenset({
     "BASELINE", "SSSE3", "AVX128", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI",
-    "NEON", "NEON_SHA3",
+    "NEON", "NEON_SHA3", "WASM_SIMD128",
 })
+
+WASM_SIMD_MNEM_RE = re.compile(
+    r"^(?:v128\.|i8x16\.|u8x16\.|i16x8\.|u16x8\.|i32x4\.|u32x4\.|i64x2\.|u64x2\.|f32x4\.|f64x2\.)"
+)
+WASM_FLOAT_MNEM_RE = re.compile(
+    r"^(?:f32\.|f64\.|f32x4\.|f64x2\.|i32\.trunc_.*f(?:32|64)|i64\.trunc_.*f(?:32|64)|"
+    r"i32\.reinterpret_f32|i64\.reinterpret_f64|f32\.reinterpret_i32|f64\.reinterpret_i64)"
+)
+WASM_DISASM_INSN_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([A-Za-z0-9_.]+)"
+)
+
+
+def find_llvm_tool(base: str) -> str:
+    for cand in (f"{base}-20", f"{base}-19", f"{base}-18", base):
+        if shutil.which(cand) is not None:
+            return cand
+    raise RuntimeError(f"Required LLVM WASM inspection tool {base!r} not found on PATH")
+
+
+def _read_uleb128(buf: bytes, pos: int) -> Tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise RuntimeError("Truncated LEB128 in WebAssembly binary")
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def parse_wasm_imports_and_exports(wasm_path: Path) -> Tuple[List[Tuple[str, str, int]], Dict[str, int]]:
+    data = wasm_path.read_bytes()
+    if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise RuntimeError(f"Invalid WebAssembly binary magic/version in {wasm_path}")
+    pos = 8
+    imports: List[Tuple[str, str, int]] = []
+    exports: Dict[str, int] = {}
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_end > len(data):
+            raise RuntimeError(f"Truncated section {sec_id} in {wasm_path}")
+        p = pos
+        if sec_id == 2:  # IMPORT
+            cnt, p = _read_uleb128(data, p)
+            for _ in range(cnt):
+                mlen, p = _read_uleb128(data, p)
+                mod_name = data[p:p + mlen].decode("utf-8", errors="replace")
+                p += mlen
+                flen, p = _read_uleb128(data, p)
+                field_name = data[p:p + flen].decode("utf-8", errors="replace")
+                p += flen
+                kind = data[p]
+                p += 1
+                if kind == 0:
+                    _, p = _read_uleb128(data, p)
+                elif kind == 1:
+                    p += 1
+                    flags, p = _read_uleb128(data, p)
+                    _, p = _read_uleb128(data, p)
+                    if flags & 1:
+                        _, p = _read_uleb128(data, p)
+                elif kind == 2:
+                    flags, p = _read_uleb128(data, p)
+                    _, p = _read_uleb128(data, p)
+                    if flags & 1:
+                        _, p = _read_uleb128(data, p)
+                elif kind == 3:
+                    p += 2
+                imports.append((mod_name, field_name, kind))
+        elif sec_id == 7:  # EXPORT
+            cnt, p = _read_uleb128(data, p)
+            for _ in range(cnt):
+                nlen, p = _read_uleb128(data, p)
+                name = data[p:p + nlen].decode("utf-8", errors="replace")
+                p += nlen
+                kind = data[p]
+                p += 1
+                _, p = _read_uleb128(data, p)
+                exports[name] = kind
+        pos = sec_end
+    return imports, exports
+
+
+def parse_wasm_linking_init_funcs(data: bytes) -> int:
+    pos = 8
+    init_count = 0
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 0:
+            p = pos
+            nlen, p = _read_uleb128(data, p)
+            name = data[p:p + nlen].decode("utf-8", errors="replace")
+            p += nlen
+            if name == "linking" and p < sec_end:
+                _ver, p = _read_uleb128(data, p)
+                while p < sec_end:
+                    sub_id = data[p]
+                    p += 1
+                    sub_len, p = _read_uleb128(data, p)
+                    sub_end = p + sub_len
+                    if sub_id == 6:  # WASM_INIT_FUNCS
+                        cnt, _ = _read_uleb128(data, p)
+                        init_count += cnt
+                    p = sub_end
+        pos = sec_end
+    return init_count
+
+
+def _is_wasm_relaxed_simd(raw_hex: str, mnem: str) -> bool:
+    if "relaxed" in mnem:
+        return True
+    bs = [int(x, 16) for x in raw_hex.split()]
+    if bs and bs[0] == 0xFD and len(bs) > 1:
+        subop, _ = _read_uleb128(bytes(bs[1:]), 0)
+        if 0x100 <= subop <= 0x11F:
+            return True
+    return False
+
+
+def audit_wasm_object(obj_path: Path, tier: str, errors: List[str], verbose: bool, allow_relaxed: bool = False) -> int:
+    raw_bytes = obj_path.read_bytes()
+    raw_head = raw_bytes[:8]
+    if raw_head != b"\x00asm\x01\x00\x00\x00":
+        errors.append(f"WASM {tier} object is not a non-LTO WebAssembly object (LTO bitcode?): {obj_path}")
+        return 0
+    n_init = parse_wasm_linking_init_funcs(raw_bytes)
+    if n_init > 0:
+        errors.append(f"Forbidden WASM_INIT_FUNCS ({n_init}) in WASM {tier} object {obj_path.name}")
+    objdump = find_llvm_tool("llvm-objdump")
+    ht_out = run_cmd([objdump, "-h", "-t", str(obj_path)])
+    for ln in ht_out.splitlines():
+        if ".init_array" in ln or "__wasm_call_ctors" in ln:
+            errors.append(f"Forbidden static constructor in WASM {tier} object {obj_path.name}: {ln.strip()}")
+        if tier != "BASELINE":
+            m_sym = re.match(r"^[0-9a-fA-F]+\s+([lwg! ])([w ])\s+([A-Za-z ]*F)\s+CODE\s+[0-9a-fA-F]+\s+(\S+)", ln)
+            if m_sym and ("w" in (m_sym.group(1) + m_sym.group(2))):
+                errors.append(f"Weak/COMDAT FUNC {m_sym.group(4)!r} in WASM {tier} object {obj_path.name}")
+    dis_out = run_cmd([objdump, "-d", str(obj_path)])
+    insn_count = 0
+    simd_count = 0
+    swizzle_count = 0
+    float_violations = 0
+    simd_leaks = 0
+    cur_fn = "<unknown>"
+    for ln in dis_out.splitlines():
+        m_fn = SYM_HDR_RE.match(ln.strip())
+        if m_fn:
+            cur_fn = m_fn.group(1)
+            continue
+        m_in = WASM_DISASM_INSN_RE.match(ln)
+        if not m_in:
+            continue
+        raw_hex, mnem = m_in.group(1), m_in.group(2)
+        first_byte = int(raw_hex.split()[0], 16)
+        insn_count += 1
+        if first_byte != 0x1B and WASM_FLOAT_MNEM_RE.match(mnem):
+            float_violations += 1
+            if float_violations <= 5:
+                errors.append(f"Unexpected float instruction {mnem!r} in integer-only WASM {tier} object {obj_path.name} ({cur_fn})")
+        is_simd = (first_byte == 0xFD) or bool(WASM_SIMD_MNEM_RE.match(mnem))
+        if is_simd:
+            simd_count += 1
+            if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+                swizzle_count += 1
+            if (not allow_relaxed) and _is_wasm_relaxed_simd(raw_hex, mnem):
+                errors.append(f"Unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in default WASM {tier} object {obj_path.name} ({cur_fn})")
+            if tier == "BASELINE":
+                simd_leaks += 1
+                if simd_leaks <= 5:
+                    errors.append(f"WASM BASELINE SIMD128 leak {mnem!r} in {obj_path.name} ({cur_fn})")
+    if insn_count == 0:
+        errors.append(f"WASM {tier} object decoded 0 instructions: {obj_path}")
+    if tier == "WASM_SIMD128" and (simd_count == 0 or swizzle_count == 0):
+        errors.append(
+            f"WASM_SIMD128 leaf {obj_path.name} missing SIMD128/swizzle instructions (simd={simd_count}, swizzle={swizzle_count})"
+        )
+    if verbose:
+        print(f"  [WASM-{tier:12s}] {obj_path.name:36s} insns={insn_count:6d} simd={simd_count:5d} swizzle={swizzle_count:4d}")
+    return insn_count
+
+
+def audit_wasm_linked_module(
+    wasm_path: Path,
+    expected_c_exports: Sequence[str],
+    expect_simd: bool,
+    errors: List[str],
+    verbose: bool,
+) -> int:
+    if not wasm_path.is_file():
+        errors.append(f"WASM module does not exist: {wasm_path}")
+        return 0
+    imports, exports = parse_wasm_imports_and_exports(wasm_path)
+    if imports:
+        errors.append(f"{wasm_path.name}: expected 0 host imports, found {len(imports)}: {imports[:5]}")
+    fn_exports = sorted(k for k, kind in exports.items() if kind == 0)
+    allowed_aux = {"malloc", "free", "_initialize"}
+    serval_fn_exports = sorted(k for k in fn_exports if k not in allowed_aux)
+    exp_sorted = sorted(expected_c_exports)
+    if serval_fn_exports != exp_sorted:
+        missing = sorted(set(exp_sorted) - set(serval_fn_exports))
+        extra = sorted(set(serval_fn_exports) - set(exp_sorted))
+        errors.append(
+            f"{wasm_path.name}: C99 ABI export mismatch (got {len(serval_fn_exports)}, expected {len(exp_sorted)}; "
+            f"missing={missing[:5]}, extra={extra[:5]})"
+        )
+    for req_mem_fn in ("malloc", "free"):
+        if exports.get(req_mem_fn) != 0:
+            errors.append(f"{wasm_path.name}: missing required exported allocator function {req_mem_fn!r}")
+    if exports.get("memory") != 2:
+        errors.append(f"{wasm_path.name}: missing exported linear memory 'memory'")
+    objdump = find_llvm_tool("llvm-objdump")
+    dis_out = run_cmd([objdump, "-d", str(wasm_path)])
+    insn_count = 0
+    simd_count = 0
+    swizzle_count = 0
+    float_count = 0
+    for ln in dis_out.splitlines():
+        m_in = WASM_DISASM_INSN_RE.match(ln)
+        if not m_in:
+            continue
+        raw_hex, mnem = m_in.group(1), m_in.group(2)
+        first_byte = int(raw_hex.split()[0], 16)
+        insn_count += 1
+        if first_byte != 0x1B and WASM_FLOAT_MNEM_RE.match(mnem):
+            float_count += 1
+            if float_count <= 5:
+                errors.append(f"{wasm_path.name}: unexpected float instruction {mnem!r}")
+        if (first_byte == 0xFD) or WASM_SIMD_MNEM_RE.match(mnem):
+            simd_count += 1
+            if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+                swizzle_count += 1
+            if _is_wasm_relaxed_simd(raw_hex, mnem):
+                errors.append(f"{wasm_path.name}: unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in baseline SIMD128 module")
+    if insn_count == 0:
+        errors.append(f"{wasm_path.name}: decoded 0 instructions")
+    if expect_simd and (simd_count == 0 or swizzle_count == 0):
+        errors.append(f"{wasm_path.name}: expected SIMD128+swizzle instructions, got simd={simd_count}, swizzle={swizzle_count}")
+    if (not expect_simd) and simd_count != 0:
+        errors.append(f"{wasm_path.name}: scalar WASM module leaked {simd_count} SIMD128 instructions!")
+    if verbose:
+        print(f"  [WASM-MODULE ] {wasm_path.name:36s} size={wasm_path.stat().st_size}B imports={len(imports)} c_exports={len(serval_fn_exports)} insns={insn_count} simd={simd_count} swizzle={swizzle_count}")
+    return insn_count
 ARM64_SHA3_MNEMONICS = frozenset({"eor3", "bcax", "rax1", "xar"})
 
 
@@ -1757,9 +2009,9 @@ def discover_objects(build_dir: Path, config: Optional[str]) -> List[Path]:
             cfg_dir = td / config
             if cfg_dir.is_dir():
                 found_config_dir = True
-                objs.extend(sorted(cfg_dir.rglob("*.o")))
+                objs.extend(sorted([*cfg_dir.rglob("*.o"), *cfg_dir.rglob("*.obj")]))
         else:
-            objs.extend(sorted(td.rglob("*.o")))
+            objs.extend(sorted([*td.rglob("*.o"), *td.rglob("*.obj")]))
     if config and not found_config_dir:
         raise RuntimeError(
             f"Requested --config '{config}' not found under {build_dir}/CMakeFiles/*.dir/{config}"
@@ -1984,7 +2236,11 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int
         if not art.is_file():
             continue
         checked += 1
-        out = run_cmd(["nm", "-C", str(art)])
+        is_wasm_art = (art.read_bytes()[:4] == b"\x00asm") or (
+            art.suffix == ".a" and b"\x00asm" in art.read_bytes()[:512]
+        )
+        nm_bin = find_llvm_tool("llvm-nm") if is_wasm_art else "nm"
+        out = run_cmd([nm_bin, "-C", str(art)])
         if art.suffix == ".so" or ".so." in art.name:
             out += "\n" + run_cmd(["nm", "-D", "-C", str(art)])
         hits = [ln.strip() for ln in out.splitlines() if HOOK_SYMBOL_RE.search(ln)]
@@ -2405,7 +2661,13 @@ def run_audit(args: argparse.Namespace) -> int:
     active_manifest = parse_tu_manifest(source_dir)
     expected_baseline = sorted(k for k, v in active_manifest.items() if v == "BASELINE")
     expected_x86_simd = sorted(
-        k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_SHA3")
+        k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_SHA3", "WASM_SIMD128")
+    )
+    wasm_simd_enabled = detect_cmake_bool_from_cache(build_dir, "SERVAL_ENABLE_WASM_SIMD128") is not False
+    expected_wasm_simd = (
+        sorted(k for k, v in active_manifest.items() if v == "WASM_SIMD128")
+        if wasm_simd_enabled
+        else []
     )
     if detect_cmake_bool_from_cache(build_dir, "SERVAL_NEON_TARGET_SPECIFIC") is True:
         print(
@@ -2452,7 +2714,8 @@ def run_audit(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    is_arm64_build = "AArch64" in run_cmd(["readelf", "-h", str(objs[0])])
+    is_wasm_build = objs[0].read_bytes()[:4] == b"\x00asm"
+    is_arm64_build = (not is_wasm_build) and ("AArch64" in run_cmd(["readelf", "-h", str(objs[0])]))
 
     errors: List[str] = []
     seen_baseline_sources: Set[str] = set()
@@ -2479,10 +2742,11 @@ def run_audit(args: argparse.Namespace) -> int:
 
     cr_archive = find_artifact(build_dir, "libserval.a", args.config)
     cr_archive_members: Optional[Set[str]] = None
-    if cr_archive is not None and shutil.which("ar") is not None:
+    ar_tool = find_llvm_tool("llvm-ar") if is_wasm_build else ("ar" if shutil.which("ar") else None)
+    if cr_archive is not None and ar_tool is not None:
         cr_archive_members = {
             os.path.basename(ln.strip())
-            for ln in run_cmd(["ar", "t", str(cr_archive)]).splitlines()
+            for ln in run_cmd([ar_tool, "t", str(cr_archive)]).splitlines()
             if ln.strip()
         }
 
@@ -2509,7 +2773,15 @@ def run_audit(args: argparse.Namespace) -> int:
         if tier is None:
             errors.append(f"Unclassified library object file (update CMake manifest): {obj} (rel={src_rel})")
             continue
-        if is_arm64_build:
+        if is_wasm_build:
+            if tier not in ("BASELINE", "WASM_SIMD128"):
+                errors.append(f"Unexpected non-WASM SIMD object ({tier}) in wasm32 build: {obj}")
+                continue
+            if tier == "WASM_SIMD128" and not wasm_simd_enabled:
+                errors.append(f"Unexpected WASM_SIMD128 object when SERVAL_ENABLE_WASM_SIMD128=OFF: {obj}")
+                continue
+            insns = audit_wasm_object(obj, tier, errors, args.verbose)
+        elif is_arm64_build:
             if tier not in ("BASELINE", "NEON", "NEON_SHA3"):
                 errors.append(f"Unexpected x86-64 SIMD object ({tier}) in AArch64 build: {obj}")
                 continue
@@ -2529,7 +2801,7 @@ def run_audit(args: argparse.Namespace) -> int:
             )
             audit_simd_hot_loop_spills(obj, "arm64", errors, is_simd_leaf=(tier != "BASELINE"))
         else:
-            if tier in ("NEON", "NEON_SHA3"):
+            if tier in ("NEON", "NEON_SHA3", "WASM_SIMD128"):
                 errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
                 continue
             insns, _ = audit_object(obj, tier, errors, args.verbose)
@@ -2565,11 +2837,12 @@ def run_audit(args: argparse.Namespace) -> int:
     if cr_archive is None:
         errors.append(f"Required complete static library libserval.a not found under {build_dir}")
     elif cr_archive_members is not None:
-        expected_all_tus = list(expected_baseline) + list(
-            expected_arm64_simd if is_arm64_build else expected_x86_simd
+        expected_arch_simd = (
+            expected_wasm_simd if is_wasm_build else (expected_arm64_simd if is_arm64_build else expected_x86_simd)
         )
+        expected_all_tus = list(expected_baseline) + list(expected_arch_simd)
         missing_in_ar = sorted(
-            tu for tu in expected_all_tus if f"{os.path.basename(tu)}.o" not in cr_archive_members
+            tu for tu in expected_all_tus if (f"{os.path.basename(tu)}.o" not in cr_archive_members and f"{os.path.basename(tu)}.obj" not in cr_archive_members)
         )
         if missing_in_ar:
             errors.append(
@@ -2579,7 +2852,9 @@ def run_audit(args: argparse.Namespace) -> int:
     missing_baseline = sorted(set(expected_baseline) - seen_baseline_sources)
     if missing_baseline:
         errors.append(f"Missing expected baseline TUs in {build_dir}: {missing_baseline}")
-    expected_simd_for_arch = expected_arm64_simd if is_arm64_build else expected_x86_simd
+    expected_simd_for_arch = (
+        expected_wasm_simd if is_wasm_build else (expected_arm64_simd if is_arm64_build else expected_x86_simd)
+    )
     missing_simd = sorted(set(expected_simd_for_arch) - seen_simd_sources)
     if missing_simd:
         errors.append(f"Missing expected SIMD leaf TUs in {build_dir}: {missing_simd}")
@@ -2687,11 +2962,28 @@ def run_audit(args: argparse.Namespace) -> int:
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if check_hooks_off else "hooks_off=skipped(tests_enabled)"
     abi_msg = f"libserval.so={shared_export_count}/{len(expected_so_exports)} exports" if so_path is not None else "libserval.so=not_built"
     linked_msg = f", linked_elfs={linked_elfs_checked}" if linked_elfs_checked > 0 else ""
-    arch_lbl = "AArch64" if is_arm64_build else "x86-64"
+    for wasm_mod, exp_simd in [
+        *((m, True) for m in getattr(args, "wasm_simd_module", [])),
+        *((m, False) for m in getattr(args, "wasm_scalar_module", [])),
+    ]:
+        total_insns += audit_wasm_linked_module(
+            Path(wasm_mod).resolve(), expected_so_exports, exp_simd, errors, args.verbose
+        )
+        if errors:
+            print(f"FAIL: Serval WASM module audit found {len(errors)} violation(s):", file=sys.stderr)
+            for err in errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+
+    arch_lbl = "wasm32" if is_wasm_build else ("AArch64" if is_arm64_build else "x86-64")
     base_detail = (
-        "0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
-        if is_arm64_build
-        else "0 tzcnt/f3-0f-bc, 0 VEX/EVEX/BMI/SIMD"
+        "0 SIMD128 leaks, 0 float ops"
+        if is_wasm_build
+        else (
+            "0 EOR3/SHA3/AES/Crypto-PMULL64/CRC/RCpc/FP16/SVE/LSE"
+            if is_arm64_build
+            else "0 tzcnt/f3-0f-bc, 0 VEX/EVEX/BMI/SIMD"
+        )
     )
     print(
         f"PASS: Serval {arch_lbl} ELF ISA audit clean ({build_dir}) — "
@@ -2761,6 +3053,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=Path,
         default=[],
         help="Optional AArch64 NEON_SHA3 ELF object (.o) to audit for ARMv8.0-A + FEAT_SHA3 purity.",
+    )
+    parser.add_argument(
+        "--wasm-simd-module",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional linked Serval SIMD128 .wasm reactor module to audit (0 imports, 21 exports, SIMD128+swizzle, 0 floats).",
+    )
+    parser.add_argument(
+        "--wasm-scalar-module",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional linked Serval Scalar .wasm reactor module to audit (0 imports, 21 exports, 0 SIMD128, 0 floats).",
     )
     parser.add_argument("--self-test", action="store_true", help="Run internal negative/positive audit self-tests.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")

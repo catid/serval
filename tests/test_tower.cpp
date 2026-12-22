@@ -22,7 +22,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#if !defined(__wasm__) || defined(__wasm_atomics__)
 #include <thread>
+#endif
 #include <vector>
 
 #if defined(SERVAL_ENABLE_TEST_HOOKS) && SERVAL_ENABLE_TEST_HOOKS
@@ -64,32 +66,42 @@ struct SplitMix64 {
 void test_gf16_tables_concurrent_first_init() {
     using namespace serval;
     constexpr uint32_t kWorkers = 8u;
+    auto check_tables = [](uint32_t w) {
+        const Gf16LogExpTables& tbl = gf16_log_exp_tables();
+        REQUIRE(tbl.generator >= 256u);
+        REQUIRE(tbl.exp_table[0] == 1u);
+        REQUIRE(tbl.log_table[0] == 0u);
+        REQUIRE(tbl.exp_table[131070] == tbl.exp_table[0]);
+        REQUIRE(tbl.exp_table[131071] == tbl.exp_table[1]);
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const uint16_t a = static_cast<uint16_t>((w * 7919u + i * 257u + 1u) & 0xFFFFu);
+            const uint16_t b = static_cast<uint16_t>((w * 4099u + i * 131u + 3u) & 0xFFFFu);
+            // Validate published log/exp entries directly against constexpr scalar gf16_mul.
+            const uint16_t via_tbl = (a == 0u || b == 0u)
+                ? uint16_t{0u}
+                : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a]) + tbl.log_table[b]];
+            REQUIRE(via_tbl == gf16_mul(a, b));
+            REQUIRE(tbl.exp_table[tbl.log_table[a | 1u]] == static_cast<uint16_t>(a | 1u));
+        }
+    };
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+    // A single-thread WASI reactor cannot create workers. Exercise all the
+    // same inputs against first initialization and the published cache.
+    constexpr const char* execution = "serial";
+    for (uint32_t w = 0u; w < kWorkers; ++w) check_tables(w);
+#else
+    constexpr const char* execution = "concurrent";
     std::atomic<uint32_t> ready{0u};
     std::atomic<bool> go{false};
     std::vector<std::thread> threads;
     threads.reserve(kWorkers);
     for (uint32_t w = 0u; w < kWorkers; ++w) {
-        threads.emplace_back([w, &ready, &go]() {
+        threads.emplace_back([w, &ready, &go, check_tables]() {
             ready.fetch_add(1u, std::memory_order_acq_rel);
             while (!go.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
-            const Gf16LogExpTables& tbl = gf16_log_exp_tables();
-            REQUIRE(tbl.generator >= 256u);
-            REQUIRE(tbl.exp_table[0] == 1u);
-            REQUIRE(tbl.log_table[0] == 0u);
-            REQUIRE(tbl.exp_table[131070] == tbl.exp_table[0]);
-            REQUIRE(tbl.exp_table[131071] == tbl.exp_table[1]);
-            for (uint32_t i = 0u; i < 256u; ++i) {
-                const uint16_t a = static_cast<uint16_t>((w * 7919u + i * 257u + 1u) & 0xFFFFu);
-                const uint16_t b = static_cast<uint16_t>((w * 4099u + i * 131u + 3u) & 0xFFFFu);
-                // Validate published log/exp entries directly against constexpr scalar gf16_mul.
-                const uint16_t via_tbl = (a == 0u || b == 0u)
-                    ? uint16_t{0u}
-                    : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a]) + tbl.log_table[b]];
-                REQUIRE(via_tbl == gf16_mul(a, b));
-                REQUIRE(tbl.exp_table[tbl.log_table[a | 1u]] == static_cast<uint16_t>(a | 1u));
-            }
+            check_tables(w);
         });
     }
     while (ready.load(std::memory_order_acquire) < kWorkers) {
@@ -99,6 +111,7 @@ void test_gf16_tables_concurrent_first_init() {
     for (auto& th : threads) {
         th.join();
     }
+#endif
 
     // Build exact serial reference via direct gf16_mul(cur, gen) and verify all
     // 65,536 log_table + 131,072 exp_table entries bit-for-bit (Astra #1300 Safeguard 1).
@@ -152,6 +165,9 @@ void test_gf16_tables_concurrent_first_init() {
         IsaLevel::Avx2Gfni,
         IsaLevel::Avx512,
         IsaLevel::Avx512Gfni,
+#if defined(__wasm__)
+        IsaLevel::WasmSimd128,
+#endif
     };
     auto probe = std::make_unique<Gf16LogExpTables>();
     auto poison_tables = [](Gf16LogExpTables& t) {
@@ -179,13 +195,13 @@ void test_gf16_tables_concurrent_first_init() {
     serval::detail::test_build_gf16_log_exp_tables(*probe, /*force_fallback=*/true);
     verify_tables_exact(*probe);
 
-    std::printf("[PASS] Concurrent first publication of gf16_log_exp_tables() (%u threads; "
+    std::printf("[PASS] gf16_log_exp_tables() first publication (%s, %u workers; "
                 "all 65536 log + 131072 exp verified bit-exact across %u ISAs + local fallback)\n",
-                kWorkers, checked_isas);
+                execution, kWorkers, checked_isas);
 #else
-    std::printf("[PASS] Concurrent first publication of gf16_log_exp_tables() (%u threads; "
+    std::printf("[PASS] gf16_log_exp_tables() first publication (%s, %u workers; "
                 "all 65536 log + 131072 exp verified bit-exact)\n",
-                kWorkers);
+                execution, kWorkers);
 #endif
 }
 

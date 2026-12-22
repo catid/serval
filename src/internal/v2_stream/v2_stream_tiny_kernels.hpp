@@ -6,7 +6,7 @@
 // Specialized v2_stream compute leaves across all ISA tiers:
 //   - AVX-512+GFNI (`_avx512_gfni`), AVX2+GFNI (`_avx2_gfni`)
 //   - Non-GFNI hoisted split-nibble LUT leaves: AVX-512 (`_avx512`), AVX2 (`_avx2`),
-//     SSSE3 (`_ssse3`), baseline ARMv8.0-A NEON (`_neon`)
+//     SSSE3 (`_ssse3`), baseline ARMv8.0-A NEON (`_neon`), WebAssembly (`_wasm_simd128`)
 //   - Baseline-ISA SWAR + Gray-LUT scalar leaf (`_scalar`, always compiled)
 //
 // Internal Preconditions (enforced by callers in v2_stream/*.cpp):
@@ -140,6 +140,15 @@ SERVAL_V2_DECLARE_UEP_SR_LEAVES(neon_sha3)
 #if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
 SERVAL_V2_DECLARE_STREAM_LEAVES(neon)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(neon)
+#endif
+
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+SERVAL_V2_DECLARE_STREAM_LEAVES(wasm_simd128)
+SERVAL_V2_DECLARE_UEP_SR_LEAVES(wasm_simd128)
+void stream_deinterleave2_wasm_simd128(uint8_t* p0, uint8_t* p1,
+                                       const uint8_t* src, size_t n_pairs) noexcept;
+void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
+                                     const uint8_t* p1, size_t n_blocks16) noexcept;
 #endif
 
 // Baseline scalar SWAR + Gray-LUT leaf is always compiled on every architecture.

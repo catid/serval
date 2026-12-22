@@ -189,7 +189,7 @@ void run_differential_regime(int regime, serval_isa_t simd_isa, uint32_t trials)
 
 int main() {
     std::vector<serval_isa_t> isas;
-    for (serval_isa_t isa = SERVAL_SCALAR; isa <= SERVAL_AVX512_GFNI; ++isa) {
+    for (serval_isa_t isa = SERVAL_SCALAR; isa <= SERVAL_WASM_SIMD128; ++isa) {
         if (serval_isa_supported(isa) == 1) {
             isas.push_back(isa);
         }

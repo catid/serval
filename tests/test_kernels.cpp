@@ -76,6 +76,9 @@ std::vector<IsaLevel> supported_isas() {
         IsaLevel::Avx2Gfni,
         IsaLevel::Avx512,
         IsaLevel::Avx512Gfni,
+#if defined(__wasm__)
+        IsaLevel::WasmSimd128,
+#endif
     };
     for (IsaLevel isa : all) {
         if (isa_supported(isa)) {
@@ -612,6 +615,15 @@ int main() {
 #endif
     const auto isas = supported_isas();
     CHECK(!isas.empty());
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+    CHECK(isas.size() == 2u);
+    CHECK(get_kernels().isa == IsaLevel::WasmSimd128);
+    CHECK(serval_active_isa() == SERVAL_WASM_SIMD128);
+#elif defined(__wasm__)
+    CHECK(isas.size() == 1u);
+    CHECK(get_kernels().isa == IsaLevel::Scalar);
+    CHECK(serval_active_isa() == SERVAL_SCALAR);
+#endif
     test_9_slot_kernel_table(isas);
     test_19_v2_stream_dispatch_leaves(isas);
     test_r2_misaligned_tails_nr8_and_zero_cache(isas);

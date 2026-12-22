@@ -50,7 +50,12 @@ inline constexpr serval_status_t SERVAL_STATUS_UNSUPPORTED           = SERVAL_UN
 inline constexpr serval_status_t SERVAL_STATUS_EXHAUSTED             = SERVAL_EXHAUSTED;
 
 inline constexpr uint32_t SERVAL_V2_ISA_AUTO      = UINT32_MAX;
-inline constexpr uint32_t SERVAL_ISA_AVX512_GFNI  = 7u;
+#if defined(__wasm__)
+inline constexpr uint32_t SERVAL_V2_ISA_MAX = SERVAL_WASM_SIMD128 - 1u;
+static_assert(SERVAL_V2_ISA_MAX == static_cast<uint32_t>(serval::IsaLevel::WasmSimd128));
+#else
+inline constexpr uint32_t SERVAL_V2_ISA_MAX = SERVAL_AVX512_GFNI - 1u;
+#endif
 
 using serval_wire_profile_t = uint32_t;
 inline constexpr serval_wire_profile_t SERVAL_WIRE_V2_STREAM_R4  = 2u;

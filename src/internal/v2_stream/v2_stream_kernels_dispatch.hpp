@@ -4,7 +4,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Unified runtime ISA dispatch wrappers for all 17 v2_stream compute leaves.
-// All helpers are `static inline` with `static constexpr` 8-entry jump tables so
+// All helpers are `static inline` with compile-time function addresses so
 // every caller TU emits zero COMDAT/weak symbols and zero `.init_array` entries.
 
 #include "internal/serval_types.hpp"
@@ -83,6 +83,13 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
 # define SERVAL_V2_RESOLVE_SHA3_FASTPATH(FN, ISA) ((void)0)
 #endif
 
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+// Only two choices in a SIMD module. Keep the explicit scalar override.
+#define SERVAL_V2_RESOLVE_FN(FN)                                                    \
+    static inline decltype(&FN##_scalar) resolve_##FN(serval::IsaLevel isa) noexcept { \
+        return isa == serval::IsaLevel::WasmSimd128 ? &FN##_wasm_simd128 : &FN##_scalar; \
+    }
+#else
 #define SERVAL_V2_RESOLVE_FN(FN)                                                    \
     static inline decltype(&FN##_scalar) resolve_##FN(serval::IsaLevel isa) noexcept { \
         using Fn = decltype(&FN##_scalar);                                          \
@@ -100,6 +107,7 @@ static_assert(static_cast<uint32_t>(serval::IsaLevel::Avx512Gfni) == 7u);
         const uint32_t idx = static_cast<uint32_t>(isa);                            \
         return kTable[(idx < 8u) ? idx : 0u];                                       \
     }
+#endif
 
 SERVAL_V2_RESOLVE_FN(tiny_dot_gf32_64b)
 SERVAL_V2_RESOLVE_FN(tiny_dot_gf32_64b_indexed)

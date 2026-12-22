@@ -29,6 +29,9 @@ enum class IsaLevel : uint8_t {
     Avx2Gfni = 5,
     Avx512 = 6,
     Avx512Gfni = 7,
+#if defined(__wasm__)
+    WasmSimd128 = 8,
+#endif
 };
 
 [[nodiscard]] constexpr const char* isa_level_name(IsaLevel isa) noexcept {
@@ -41,6 +44,9 @@ enum class IsaLevel : uint8_t {
         case IsaLevel::Avx2Gfni:   return "Avx2Gfni";
         case IsaLevel::Avx512:     return "Avx512";
         case IsaLevel::Avx512Gfni: return "Avx512Gfni";
+#if defined(__wasm__)
+        case IsaLevel::WasmSimd128: return "WasmSimd128";
+#endif
     }
     return "Unknown";
 }

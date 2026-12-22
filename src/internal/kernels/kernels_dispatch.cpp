@@ -42,6 +42,10 @@ static_assert(std::atomic<uintptr_t>::is_always_lock_free,
 
 const KernelTable& get_kernels_for_isa(IsaLevel isa) noexcept {
     switch (isa) {
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+        case IsaLevel::WasmSimd128:
+            return detail::get_kernels_wasm_simd128();
+#endif
         case IsaLevel::Avx512Gfni:
 #if defined(SERVAL_HAS_X86_SIMD) && defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
             if (isa_supported(IsaLevel::Avx512Gfni)) {

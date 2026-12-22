@@ -88,6 +88,9 @@ constexpr uint32_t kCapNeonPmull   = 1u << 9u;
 constexpr uint32_t kCapNeonAes     = 1u << 10u;
 constexpr uint32_t kCapNeonDotProd = 1u << 11u;
 constexpr uint32_t kCapNeonI8mm    = 1u << 12u;
+#if defined(__wasm__)
+constexpr uint32_t kCapWasmSimd128 = 1u << 14u;
+#endif
 
 uint32_t probe_host_caps() noexcept {
     uint32_t caps = kCapScalar;
@@ -192,6 +195,10 @@ uint32_t probe_host_caps() noexcept {
             }
         }
     }
+#elif defined(__wasm__) && defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+    // The engine validates SIMD support when instantiating the module. This
+    // baseline TU intentionally never has __wasm_simd128__ defined.
+    caps |= kCapWasmSimd128;
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
 # if defined(__linux__)
     constexpr unsigned long kAsimdBit =
@@ -329,7 +336,7 @@ namespace {
 
 constinit std::atomic<uint32_t> g_host_caps{0u};
 
-// -1 = unresolved; 0..7 = highest supported IsaLevel enum value.
+// -1 = unresolved, otherwise the highest supported IsaLevel enum value.
 constinit std::atomic<int> g_host_max_isa{-1};
 
 #if defined(SERVAL_ENABLE_TEST_HOOKS)
@@ -379,6 +386,10 @@ IsaLevel supported_isa() noexcept {
         max_isa = IsaLevel::Ssse3;
     } else if ((caps & kCapNeon) != 0u) {
         max_isa = IsaLevel::Neon;
+#if defined(__wasm__)
+    } else if ((caps & kCapWasmSimd128) != 0u) {
+        max_isa = IsaLevel::WasmSimd128;
+#endif
     }
     g_host_max_isa.store(static_cast<int>(max_isa), std::memory_order_release);
     return max_isa;
@@ -395,6 +406,9 @@ bool isa_supported(IsaLevel level) noexcept {
         case IsaLevel::Avx2Gfni:   return (caps & kCapAvx2Gfni) != 0u;
         case IsaLevel::Avx512:     return (caps & kCapAvx512) != 0u;
         case IsaLevel::Avx512Gfni: return (caps & kCapAvx512Gfni) != 0u;
+#if defined(__wasm__)
+        case IsaLevel::WasmSimd128: return (caps & kCapWasmSimd128) != 0u;
+#endif
     }
     return false;
 }

@@ -212,6 +212,7 @@ static_assert(verify_kernel_table_manifest(),
 [[nodiscard]] bool arm64_has_sha3() noexcept;
 
 [[nodiscard]] const KernelTable& get_kernels_scalar() noexcept;
+[[nodiscard]] const KernelTable& get_kernels_wasm_simd128() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_neon() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_neon_pmull() noexcept;
 [[nodiscard]] const KernelTable& get_kernels_neon_sha3() noexcept;

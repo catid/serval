@@ -516,6 +516,15 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
             pair.val[1] = vld1q_u8(p1 + k);
             vst2q_u8(out_data + i, pair);
         }
+#elif defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+        {
+            const size_t n_blocks16 = actual_len >> 5u;
+            if (n_blocks16 > 0u) {
+                stream_interleave2_wasm_simd128(out_data, p0 + 1u, p1 + 1u, n_blocks16);
+                i = n_blocks16 << 5u;
+                k = 1u + (n_blocks16 << 4u);
+            }
+        }
 #endif
         for (; i + 2u <= actual_len; i += 2u, ++k) {
             out_data[i] = p0[k];
@@ -621,6 +630,11 @@ SERVAL_NOINLINE void pack_tiered_logical_to_slot(UepFieldKind fk,
             uint8_t* const dp0 = p0 + 2u;
             uint8_t* const dp1 = p1 + 2u;
             if (n_pairs > 0u) {
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+                if (isa == serval::IsaLevel::WasmSimd128) {
+                    stream_deinterleave2_wasm_simd128(dp0, dp1, src, n_pairs);
+                } else
+#endif
 #if defined(SERVAL_HAS_AVX512_KERNELS)
                 if (isa == serval::IsaLevel::Avx512Gfni || isa == serval::IsaLevel::Avx512) {
                     stream_deinterleave2_avx512(dp0, dp1, src, n_pairs);

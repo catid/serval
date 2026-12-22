@@ -424,7 +424,28 @@ struct alignas(64) M2Decoder {
     uint16_t u_hi_words = 1u;
     uint16_t v_hi_words = 1u;
 
+#if UINTPTR_MAX == UINT32_MAX
+    // With 8-byte uint64_t alignment the full options would push the ILP32
+    // header past 704 bytes. Retain only fields used after decoder creation.
+    struct DecoderOptions {
+        uint64_t session_epoch;
+        uint32_t flags, packet_bytes, max_source_bytes, fixed_size, reorder_capacity;
+        uint8_t code_seed[32];
+
+        DecoderOptions& operator=(const InternalStreamOptions& src) noexcept {
+            session_epoch = src.session_epoch;
+            flags = src.flags;
+            packet_bytes = src.packet_bytes;
+            max_source_bytes = src.max_source_bytes;
+            fixed_size = src.fixed_size;
+            reorder_capacity = src.reorder_capacity;
+            std::memcpy(code_seed, src.code_seed, sizeof(code_seed));
+            return *this;
+        }
+    } opts{};
+#else
     InternalStreamOptions opts{};
+#endif
     M2DecCounters stats{};
 
     // Genuinely Cold Tail (0 touches on steady-state add_source / add_repair / pop_packet):
