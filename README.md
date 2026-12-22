@@ -1,34 +1,34 @@
 # <img src="docs/logo.svg" alt="Serval logo" width="64" height="64" align="absmiddle">&nbsp; Serval — Real-Time Packet Recovery for Live Streams
 
-**Serval is a C99/C++20 sliding-window streaming erasure-coding library (with Rust, Go, and Python bindings) that rebuilds lost live packets in flight — without block-buffering delay or retransmission round-trip wait.** Native hot paths do zero heap allocations inside fixed, caller-owned workspaces and dispatch bit-identically across `8` CPU backends (`AVX-512+GFNI` down to `ARM64 NEON` and portable `Scalar`).
+When packets drop during a voice call, live video broadcast, or multiplayer match, waiting on a retransmission round trip causes a visible stutter — while classical block erasure codes add their own buffering delay by waiting to collect a full batch of packets before sending parity.
+
+**Serval** is a sliding-window streaming erasure-coding library that protects and rebuilds live packets in flight with **zero block-buffering delay**. It is written in zero-allocation C99/C++20 (`SIMD`-accelerated across `8` CPU backends on x86-64 and ARM64) with Rust, Go, and Python bindings.
 
 ![Serval streaming FEC animation: priority and standard packets flow through a sliding window with inline rolling repairs recovering burst losses in-flight](docs/charts/serval_stream_demo.gif)
 
-## Why Streaming FEC?
+## How the Core Trick Works
 
-Traditional block codes wait to gather a full batch of packets before sending parity, adding latency that hurts voice calls, live video, and multiplayer games. Naive sliding-window codes avoid block delay, but re-scan thousands of buffered packets every time they emit a repair.
+Naive sliding-window codes avoid block delay, but re-scan hundreds or thousands of buffered packets every time they emit a repair. Serval eliminates that rescan behind one unified API (`<serval/serval.h>` / `<serval/serval.hpp>`), automatically choosing the right engine from your window size, packet size, and priority settings (**Priority → Tiny → General**):
 
-Serval removes both bottlenecks behind one unified API (`#include <serval/serval.h>` / `#include <serval/serval.hpp>`). You pick your window size, maximum packet size, and optional priority tier, and Serval automatically selects the best engine in strict precedence (**Priority** $`\to`$ **Tiny** $`\to`$ **General**):
+- **General streaming (Rolling polynomial + Cauchy overflow):** Maintains compact moving-origin polynomial summaries over `GF(2⁸)` stacked to `GF(2³²)` across sliding windows up to `16,384` packets (`0..65,536 B` payloads). Routine repair emission takes under a microsecond, while deeper loss bursts or `SERVAL_TAIL` flushes seamlessly switch to `GF(2³²)` Cauchy equations.
+- **3-tier priority video (`SERVAL_MODE_PRIORITY`):** Lets live media senders tag variable-length packets (`0..16,383 B`) as `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` with zero padding. Under heavy congestion, the decoder solves `SERVAL_HIGH` keyframes before lower-tier traffic so video keeps playing instead of freezing on a broken reference frame.
+- **Tiny real-time packets (`SERVAL_MODE_TINY`):** Auto-selected for small VoIP, control, and game streams (`1..64 B` payloads, `W <= 128`). Packs variable-length recovery into self-describing `67`-byte frames inside a **`30.6 KiB`** total encoder + decoder workspace at `W = 64`.
 
-- **General streaming (Rolling `R4` + Cauchy overflow):** Maintains compact moving-origin polynomial summaries over $`\mathbb{F}_{2^8}`$ stacked to $`\mathbb{F}_{2^{32}}`$ across sliding windows up to `16,384` packets (`0..65,536 B` payloads). Emitting routine repairs stays sub-microsecond, while deeper bursts or `SERVAL_TAIL` flushes seamlessly switch to $`\mathbb{F}_{2^{32}}`$ Cauchy equations and closed-form Schechter batch decoding.
-- **3-tier priority video (`SERVAL_MODE_PRIORITY`):** Lets live media senders tag packets `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` without zero-padding variable-length frames (`0..16,383 B`). The receiver uses an incremental H-first Schur solver to recover `SERVAL_HIGH` keyframes before lower-tier traffic, dramatically cutting video freezes under tight bandwidth caps.
-- **Tiny real-time packets (`SERVAL_MODE_TINY`):** Auto-selected for small control, VoIP, and game streams (`1..64 B` payloads, `W <= 128`). Packs variable-length recovery into self-describing `67`-byte frames inside a `30.56 KiB` encoder + decoder workspace at `W = 64`.
+## Performance at a Glance
 
-## Headline Performance
+Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`; single core unless noted):
 
-Measured on an idle `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`, `1` physical core unless noted; full `7`-backend tables, competitor curves, and methodology in **[BENCHMARKS.md](BENCHMARKS.md)**):
-
-| Workload | Measured Performance | Highlights & Workspace |
-|:---|:---|:---|
-| **Rolling `R4` Repair Emit** (`1,408 B`, `1T`) | **`351–360 ns`** (`W = 128`) · **`631–651 ns`** (`W = 1,024`) · **`1.05–1.08 us`** (`W = 4,096`) | **`4.99–6.87 GB/s`** offered throughput at `W = 1,024`; **`4.89x–12.1x` faster** emit `p50` than [`Siamese`](https://github.com/catid/siamese); scales to `W = 16,384` |
-| **Incremental `M2-DEC` Decode** (`1,408 B`) | **`10.10 GB/s`** (`W = 128, 5%`) · **`6.56 GB/s`** (`W = 1,024, 5%`) `1T` · **`48.63 GB/s`** (`8T, 10%`) | `30 ns` in-order source ingest; `1.27 MiB` (`W = 128`) / `2.78 MiB` (`W = 1,024`) workspace; **`2.28 GB/s` `1T` / `19.53 GB/s` `8T`** under `99%` source loss |
-| **3-Tier Priority Media & SFU** (`W = 128`, `16T`) | **`209.3 GB/s`** median (`203.4` mean) encode · **`41.1 GB/s`** median (`39.4` mean) SFU relay | `16` warm streams (`261.4 GB/s` wire, `1.52 us` `p50`); **`36.4 GB/s` encode & `18.0 GB/s` relay** across `512` cold concurrent streams (`165.5 + 401.2 KiB`/stream) |
-| **`1080p60` Live Video Sim** (`<= 1.25x` wire cap) | **`8.55 s/min`** ref-chain freeze (`9.91 s/min` display-tick, `87.75%` playable `L0`) | Priority FEC + paid RTCP NACK across `24` held-out H.264/HEVC/AV1 traces (`100 ms` / `60 ms` RTT), beating expanding-window RS (`9.34 s/min`) and equal protection (`13.52 s/min`) |
-| **Tiny `67`-Byte Framing** (`W = 64, 0..64 B`, `1T`) | **`100–110 ns`** emit `p50` · **`160–221 ns`** per-repair ingest `p50` | Recovers `1`–`3` packet bursts inside **`30.56 KiB`** total caller workspace (`5.44 KiB` enc + `25.13 KiB` dec) |
+| Workload | Measured Speed | What It Means in Practice |
+| :--- | :--- | :--- |
+| **Rolling Repair Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) | **`4.9×–12.1×` faster** repair emission than [`Siamese`](https://github.com/catid/siamese); scales to `W = 16,384` |
+| **Incremental Decode** (`1,408 B`) | **`10.10 GB/s`** (`1T`, `W = 128`) · **`48.63 GB/s`** (`8T`) | `30 ns` in-order source ingest; sustains **`19.53 GB/s` (`8T`)** even under `99%` loss |
+| **3-Tier Priority Media & SFU** (`16T`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay | Sustains `512` concurrent cold media streams at ~`567 KiB` workspace per stream |
+| **`1080p60` Live Video Traces** (`<= 1.25×` wire) | **`8.55 s/min`** freeze vs. `13.52 s/min` equal FEC | **`37%` fewer freeze seconds** across `24` H.264/HEVC/AV1 traces with paid RTCP NACK |
+| **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | Recovers `1`–`3` packet bursts inside **`30.56 KiB`** total caller workspace |
 
 ![Serval Causal Sliding-Window Streaming Multi-ISA Portability & External Competitors](docs/charts/mode2_isa_and_competitors.png)
 
-Looking for full multi-ISA breakdowns, `16`-core SFU scaling charts, `67`-byte tiny-packet latency graphs, or candid guidance on when to pick [`Cheetah`](https://github.com/catid/cheetah), [`Wirehair`](https://github.com/catid/wirehair), or [`Siamese`](https://github.com/catid/siamese) instead? See **[BENCHMARKS.md](BENCHMARKS.md)**.
+Full multi-ISA breakdowns, `16`-core SFU scaling charts, tiny-packet latency graphs, and candid guidance on when to pick [`Cheetah`](https://github.com/catid/cheetah) or [`Wirehair`](https://github.com/catid/wirehair) instead live in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ## Quick Start
 
@@ -82,16 +82,12 @@ int main() {
 
 For pure C99 zero-allocation caller workspaces (`serval_plan`, `serval_encoder_create`, `serval_decoder_create`), priority scopes, `SERVAL_TAIL` blackout bursts, and Rust/Go/Python setup, see **[docs/USAGE.md](docs/USAGE.md)** and **[examples/stream_c_example.c](examples/stream_c_example.c)**.
 
-> **Two quick production tips:**
-> - **Preallocate one 64-byte-aligned workspace per handle** to stay completely heap-free on the hot path, and set `framing = SERVAL_FIXED_SIZE` on 4-byte-aligned General streams to skip length-framing copies.
-> - **Pass `SERVAL_TAIL` during frozen-window bursts** and run Serval inside an authenticated transport such as QUIC, DTLS, SRTP, or WireGuard (`CRC-16` checks framing integrity, not cryptographic authentication).
-
 ## Documentation, Proofs & Whitepaper
 
 - **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, caller workspaces, priority tiers, CMake (`serval::serval`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, and **[Python](bindings/python/README.md)**.
 - **[BENCHMARKS.md](BENCHMARKS.md)** & **[simulations/README.md](simulations/README.md)** — Full `9980X` multi-ISA tables, competitor shootouts, `1080p60` priority video, `16`-core SFU relays, and UDP loopback simulations.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** — 5-minute math overview, split chapter derivations ([`docs/math/`](docs/math/01-paradigms-and-tower.md)), wire/kernel layouts, and `31` machine-checked Lean 4 theorems.
-- **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25472227](https://doi.org/10.5281/zenodo.25472227), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — `37`-page causal sliding-window, rolling-moment, multi-tier UEP, and tiny-packet streaming FEC technical whitepaper and open defensive publication (`INV-S1..S5`).
+- **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([TDCommons #14146](https://www.tdcommons.org/dpubs_series/14146), [Zenodo DOI 10.5281/zenodo.25472227](https://doi.org/10.5281/zenodo.25472227), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — Causal sliding-window, rolling-moment, multi-tier priority UEP, and tiny-packet streaming FEC technical whitepaper.
 
 ## Credits, Prior Art & References
 
@@ -100,7 +96,7 @@ Serval builds on the finite-field tower transforms of [`catid/cheetah`](https://
 - **Lin, Chung, Han, Al-Naffouri, Chen, Tang, et al.** (`2014–2026`) — Novel polynomial basis LCH-FFT and fast binary-field transforms over Cantor towers.
 - **Artin & Schreier** (`1927`), **Cantor** (`1989`), **Bostan, Lecerf & Schost** (`2003`), **Didier** (`2009`), and **Gao & Mateer** (`2010`) — Artin–Schreier quadratic towers, additive binary-field transforms, and subproduct-tree evaluation algorithms.
 - **Reed & Solomon** (`1960`), **Blömer, Kalfane, Karp, Karpinski, Luby & Zuckerman** (`1995`, XOR-based Cauchy Reed–Solomon erasure codes), and **Roca & Teibi** ([IETF RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681) Sliding-Window Random Linear Code FEC / [`irtf-nwcrg/swif-codec`](https://github.com/irtf-nwcrg/swif-codec), `2020`).
-- **Jeff Reid** — Correspondence on self-reciprocal Reed–Solomon generator polynomials and paired-vector SIMD recurrence scheduling (historical `SR4`/`SR6` in `STREAM_UEP`).
+- **Jeff Reid** — Correspondence on self-reciprocal Reed–Solomon generator polynomials and paired-vector SIMD recurrence scheduling.
 - **Christopher A. Taylor (`catid`, `<mrcatid@gmail.com>`)** — [Cheetah](https://github.com/catid/cheetah), [Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), and [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar) (earlier multi-profile Serval generation preserved on branch `archive/serval-v1`).
 
 Full bibliographic citations live in **[Ch. 5 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**), alongside **[math.md](math.md)**.
