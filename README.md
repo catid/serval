@@ -16,19 +16,19 @@ Naive sliding-window codes avoid block delay, but re-scan hundreds or thousands 
 
 ## Performance at a Glance
 
-Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`; single core unless noted). Below, **stream goodput** measures the total protected media stream processed per second, while **output throughput** measures newly emitted repair bytes or reconstructed lost bytes per second:
+Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`; single core unless noted). **Stream goodput** counts the full protected media stream per second; **output throughput** counts newly emitted repair bytes or reconstructed lost bytes per second:
 
-| Workload | Stream Goodput & Latency | Actual Output Throughput & Practical Impact |
+| Workload | Stream Goodput & Latency | Output Throughput & Impact |
 | :--- | :--- | :--- |
-| **Rolling Repair Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) · **`4.99–6.87 GB/s`** stream (`W = 1,024`) | **`4.01 GB/s`** (`W = 128`) · **`2.23 GB/s`** (`W = 1,024`) standalone repair output (`0.60–1.29 GB/s` amortized; **`4.9×–12.1×` faster** emit than [`Siamese`](https://github.com/catid/siamese) at `W = 1,024..4,096`) |
-| **Incremental Decode** (`1,408 B`, `W = 128`) | **`10.10 GB/s`** stream (`1T`, `5%` loss) · **`48.63 GB/s`** stream (`8T`, `10%` loss) | **`0.49 GB/s`** (`1T`, `5%`) · **`4.69 GB/s`** (`8T`, `10%`) rebuilt lost bytes; under `99%` loss **`2.19 GB/s` `1T` (`2.28` stream) / `18.73 GB/s` `8T` (`19.53` stream)** rebuilt output |
-| **3-Tier Priority Media & SFU** (`16T`) | **`209.3 GB/s`** stream encode · **`41.1 GB/s`** stream SFU relay | **`261.4 GB/s`** encode wire output (`~52.2 GB/s` repair + framing) · **`6.23 GB/s`** SFU rebuilt lost bytes + **`51.4 GB/s`** relayed wire (`512` cold streams at ~`567 KiB`/stream) |
+| **Rolling Repair Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) · **`4.99–6.87 GB/s`** stream | **`4.01 GB/s`** (`W = 128`) · **`2.23 GB/s`** (`W = 1,024`) repair emit · **`4.9×–12.1×` faster** than [`Siamese`](https://github.com/catid/siamese) |
+| **Incremental Decode** (`1,408 B`, `W = 128`) | **`10.10 GB/s`** (`1T`, `5%`) · **`48.63 GB/s`** (`8T`, `10%`) | **`0.49 GB/s`** (`1T`, `5%`) · **`4.69 GB/s`** (`8T`, `10%`) rebuilt · **`18.73 GB/s`** (`8T`, `99%` loss) |
+| **3-Tier Priority Media & SFU** (`16T`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay | **`261.4 GB/s`** encode wire · **`6.23 GB/s`** SFU rebuilt + **`51.4 GB/s`** relayed wire · `512` cold streams |
 | **`1080p60` Live Video Traces** (`<= 1.25×` wire) | **`8.55 s/min`** freeze vs. `13.52 s/min` equal FEC | **`37%` fewer freeze seconds** across `24` H.264/HEVC/AV1 traces with paid RTCP NACK |
-| **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | **`0.61–0.67 GB/s`** standalone `67 B` frame output; recovers `1`–`3` packet bursts inside **`30.56 KiB`** caller workspace |
+| **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | **`0.61–0.67 GB/s`** `67 B` emit · `1`–`3` packet bursts in **`30.56 KiB`** workspace |
 
 ![Serval Causal Sliding-Window Streaming Multi-ISA Portability & External Competitors](docs/charts/mode2_isa_and_competitors.png)
 
-Full stream-goodput vs. output-throughput breakdowns, symmetric channel-loss methodology, `16`-core SFU scaling charts, and candid guidance on when to pick [`Cheetah`](https://github.com/catid/cheetah) or [`Wirehair`](https://github.com/catid/wirehair) instead live in **[BENCHMARKS.md](BENCHMARKS.md)**.
+Full stream-goodput vs. output-throughput breakdowns, symmetric channel-loss results, `16`-core SFU scaling charts, and candid guidance on when to pick [`Cheetah`](https://github.com/catid/cheetah) or [`Wirehair`](https://github.com/catid/wirehair) instead live in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ## Quick Start
 

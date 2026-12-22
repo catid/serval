@@ -27,7 +27,7 @@ Every measured throughput, latency, freeze, and workspace figure in this report 
 ## 1. Test Environment, Fair-Benchmarking Methodology & Reproducibility
 
 ### 1.1 Host Hardware & Software Provenance
-- **CPU Benchmark Host (`results/serval_v2_benchmarks.csv`, `r4_stage1_sfu_multistream.csv`, `r4_stage3_multi_isa_sr_ab.csv`):** Idle **AMD Ryzen Threadripper 9980X** (`64` physical Zen 5 cores / `128` hardware threads; `AVX-512F/BW/VL + GFNI + VPCLMULQDQ`), Ubuntu 24.04 (`Linux 6.8.0-151-generic x86_64`), `GCC 13.3.0` (`-O3 -DNDEBUG -fno-exceptions -fno-rtti -fno-lto`). All three datasets were measured on unified Serval commit `c370d7ea0aaa` (embedded in the `git_sha` column of `r4_stage1_sfu_multistream.csv` and `r4_stage3_multi_isa_sr_ab.csv`; `results/serval_v2_benchmarks.csv` omits a `git_sha` column).
+- **CPU Benchmark Host (`results/serval_v2_benchmarks.csv`, `results/serval_symmetric_loss.csv`, `r4_stage1_sfu_multistream.csv`, `r4_stage3_multi_isa_sr_ab.csv`):** Idle **AMD Ryzen Threadripper 9980X** (`64` physical Zen 5 cores / `128` hardware threads; `AVX-512F/BW/VL + GFNI + VPCLMULQDQ`), Ubuntu 24.04 (`Linux 6.8.0-151-generic x86_64`), `GCC 13.3.0` (`-O3 -DNDEBUG -fno-exceptions -fno-rtti -fno-lto`). The core `v2`, SFU, and multi-ISA datasets were measured on unified Serval commit `c370d7ea0aaa` (embedded in the `git_sha` column of `r4_stage1_sfu_multistream.csv` and `r4_stage3_multi_isa_sr_ab.csv`; `results/serval_v2_benchmarks.csv` omits a `git_sha` column), and `results/serval_symmetric_loss.csv` was captured on the same idle `9980X` host pinned to CCD 0 (`CPU 2` for `1T`, `CPUs 0–7` for `8T`) over the identical library kernels (`0f2c22641741`).
 - **Historical Video Trace Simulation (`simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv`, `git_sha = 483d87d95b01`):** Deterministic, hardware-independent `1080p60` packet-schedule and playout simulations recorded on an AMD Ryzen Threadripper PRO 9985WX using real packet byte lengths and frame dependency graphs extracted from the committed `81`-trace `x264`/`x265`/`SVT-AV1` suite (`24` held-out `TL3_0B` traces = `8` held-out clips $`\times`$ `3` encoders in §5.1) with deterministic generated packet payloads (`16 B` historical priority header in `483d87d95b01`; current unified runtime uses `20 B`, `kUepWireHeaderBytes = 20`).
 
 ### 1.2 External Competitor Provenance & Architectural Ceilings
@@ -42,7 +42,7 @@ External competitor revisions recorded in [`results/competitors/environment.txt`
 | [`irtf-nwcrg/swif-codec`](https://github.com/irtf-nwcrg/swif-codec) | `5d86635` | Portable C (`Scalar`) | IETF RFC 8681 sliding-window RLC over `GF(2^8)` reference implementation |
 
 ### 1.3 Fair-Benchmarking Rules
-1. **Payload Verification Accounting:** Every decode and SFU-relay cell initializes deterministic PRNG payloads and `memcmp`-verifies reconstructed bytes against ground truth (`verified == 1` across all `115` rows of `serval_v2_benchmarks.csv`; `verified_pkts > 0` on every `Decode` and `SFU_Relay` row of `r4_stage1_sfu_multistream.csv` and `r4_stage3_multi_isa_sr_ab.csv`, while pure `Encode` rows measure sender throughput with `verified_pkts == 0`; in `r4_stage2_full_shootout_summary.csv`, Serval arms verify recovered packets via `libserval_verified_pkts` while baseline EW-RS recovery is verified via `sim_verified_pkts`).
+1. **Payload Verification Accounting:** Every decode and SFU-relay cell initializes deterministic PRNG payloads and `memcmp`-verifies reconstructed bytes against ground truth (`verified == 1` across all `115` rows of `serval_v2_benchmarks.csv` and all `8` rows of `serval_symmetric_loss.csv`; `verified_pkts > 0` on every `Decode` and `SFU_Relay` row of `r4_stage1_sfu_multistream.csv` and `r4_stage3_multi_isa_sr_ab.csv`, while pure `Encode` rows measure sender throughput with `verified_pkts == 0`; in `r4_stage2_full_shootout_summary.csv`, Serval arms verify recovered packets via `libserval_verified_pkts` while baseline EW-RS recovery is verified via `sim_verified_pkts`).
 2. **Stream Goodput vs. Actual Output Throughput Denominators (`GB/s = 10^9 B/s`):**
    Systematic streaming FEC benchmarks report two distinct quantities — **stream goodput** (the total protected source stream traversing the encoder or decoder per second, matching the denominator used by `Siamese`, `CauchyCaterpillar`, and `SWiF-Codec`) and **output throughput** (newly synthesized repair bytes on encode or newly solved lost bytes on decode per second). Both are surfaced side-by-side throughout this report and via [`bench/scripts/report_output_throughput.py`](bench/scripts/report_output_throughput.py):
    - `R4` Encode (`serval_v2_benchmarks.csv`, `suite = r4`): **Offered stream goodput** = `1,408 B / combined_ns` (`enc_gbs`, aggregate across threads); **amortized repair output** = `(1,408 B / cadence) / combined_ns = enc_gbs / cadence`; **standalone repair-emit output** = `1,408 B / emit_p50_ns` (pure per-repair emission rate when `emit_repair` is called).
@@ -71,9 +71,9 @@ taskset -c 2 ./build/bench_serval --suite r4  --isa avx512_gfni --w 1024 --s 140
 taskset -c 2 ./build/bench_serval --suite m2  --isa avx512_gfni --w 128  --s 1408 --loss 5 --reorder 0
 taskset -c 2 ./build/bench_serval --suite t32 --isa avx512_gfni --w 64   --s 64   --burst 3
 
-# Opt-in symmetric channel-loss sweep (sources + repairs both dropped at 5% and 10%, 1T & 8T):
+# Opt-in symmetric channel-loss sweep (sources + repairs both dropped at 5% and 10%, 1T & 8T on CCD 0):
 taskset -c 2   ./build/bench_serval --suite sym --isa avx512_gfni --threads 1 --csv-out    results/serval_symmetric_loss.csv
-taskset -c 2-9 ./build/bench_serval --suite sym --isa avx512_gfni --threads 8 --csv-append results/serval_symmetric_loss.csv
+taskset -c 0-7 ./build/bench_serval --suite sym --isa avx512_gfni --threads 8 --csv-append results/serval_symmetric_loss.csv
 
 # 1..16-core multi-stream SFU scaling CSV & 1T and 8T multi-ISA priority sweep CSV:
 ./build/serval_uep_sfu_bench --out-csv build/r4_stage1_sfu_multistream.csv
@@ -212,28 +212,30 @@ Source: [`results/serval_v2_benchmarks.csv`](results/serval_v2_benchmarks.csv) (
 
 In §3.1–§3.3, only source packets are dropped so decode numbers remain directly comparable to external competitor harnesses (`results/competitors/mode2_streaming.csv`). On a real network link, **both** systematic source packets and repair packets traverse the same lossy channel. `bench_serval --suite sym` (also invokable via `--symmetric-loss` or `--repair-loss-pct N`) models a **100% blind open-loop sender** emitting periodic `SERVAL_NORMAL` rolling repairs (`10%` inline repair + `8` end-of-pass `SERVAL_TAIL` frames at `5%` loss; `20%` inline repair + `12` `SERVAL_TAIL` frames at `10%` loss) where independent SplitMix64 draws drop **both** source packets (across the entire `4W` pass with zero tail exemption) and emitted repair frames at the same rate, requiring **`100%` byte-exact recovery** (`sources_recovered == sources_dropped`, `verified == 1`).
 
-- **CSV Artifact & Column Definitions (`results/serval_symmetric_loss.csv`):**
+Source: [`results/serval_symmetric_loss.csv`](results/serval_symmetric_loss.csv) (`AVX-512+GFNI`, `S = 1,408 B`, `L1_L2_warm`, pinned to `9980X` CCD 0 `CPU 2` for `1T` and `CPUs 0–7` for `8T`; `100%` recovery, `verified == 1`, and `0` rank collisions across all `8` rows):
+
+- **Column Definitions (`results/serval_symmetric_loss.csv`):**
   - `enc_stream_gbs` / `emitted_repair_gbs`: Sender protected source goodput (`sources_total * S / enc_ns`) and actual emitted repair-byte output throughput (`emitted_repair_bytes / enc_ns`).
   - `stream_goodput_gbs` / `rebuilt_output_gbs`: Decoder protected source goodput (`sources_total * S / dec_ns`) and actual reconstructed lost-byte output throughput (`erased_recovered_bytes / dec_ns`).
   - `dependent_repairs` vs. `rank_collisions`: `dependent_repairs` counts total `SERVAL_DEPENDENT` returns (surplus open-loop headroom repairs arriving when `[win_lo .. seq]` already has zero unresolved erasures, so `repairs_received = sources_recovered + dependent_repairs`), whereas `rank_collisions` counts `SERVAL_DEPENDENT` returns while at least one in-window erasure remains open (`0` across all `8` deterministic cells).
-- **Pinned `9980X` Capture Commands (~`3 s` wall time):**
+- **Reproducibility Commands (`9980X` CCD 0, ~`3 s` wall time):**
 
 ```bash
 taskset -c 2   ./build/bench_serval --suite sym --isa avx512_gfni --threads 1 --csv-out    results/serval_symmetric_loss.csv
-taskset -c 2-9 ./build/bench_serval --suite sym --isa avx512_gfni --threads 8 --csv-append results/serval_symmetric_loss.csv
+taskset -c 0-7 ./build/bench_serval --suite sym --isa avx512_gfni --threads 8 --csv-append results/serval_symmetric_loss.csv
 python3 -B bench/scripts/report_output_throughput.py --sym-csv results/serval_symmetric_loss.csv
 ```
 
-| Window `W` | Symmetric Loss (`Src / Rep`) | Open-Loop Repair Rate | Threads | Deterministic `Sources Dropped / Recovered` | Deterministic `Repairs Drop / Recv / Dep` | Rank Collisions | `emitted_repair_gbs` (`9980X`) | `stream_goodput_gbs` (`9980X`) | `rebuilt_output_gbs` (`9980X`) |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `128` | `5% / 5%` | `10%` (`+8` tail) | `1T` | `370 / 370` (`100%`) | `47 / 838 / 468` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `128` | `10% / 10%` | `20%` (`+12` tail) | `1T` | `769 / 769` (`100%`) | `175 / 1,535 / 766` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `1,024` | `5% / 5%` | `10%` (`+8` tail) | `1T` | `2,962 / 2,962` (`100%`) | `344 / 5,911 / 2,949` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `1,024` | `10% / 10%` | `20%` (`+12` tail) | `1T` | `6,045 / 6,045` (`100%`) | `1,241 / 11,224 / 5,179` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `128` | `5% / 5%` | `10%` (`+8` tail) | `8T` | `3,031 / 3,031` (`100%`) | `335 / 6,745 / 3,714` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `128` | `10% / 10%` | `20%` (`+12` tail) | `8T` | `6,133 / 6,133` (`100%`) | `1,322 / 12,358 / 6,225` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `1,024` | `5% / 5%` | `10%` (`+8` tail) | `8T` | `24,473 / 24,473` (`100%`) | `2,527 / 47,513 / 23,040` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
-| `1,024` | `10% / 10%` | `20%` (`+12` tail) | `8T` | `49,139 / 49,139` (`100%`) | `9,948 / 89,772 / 40,633` | `0` | *pending 9980X run* | *pending 9980X run* | *pending 9980X run* |
+| Window `W` | Symmetric Loss (`Src / Rep`) | Open-Loop Repair Rate | Threads | Enc Stream (`GB/s`) | Emitted Repair Out (`GB/s`) | Dec Stream Goodput (`GB/s`) | Rebuilt Lost-Byte Out (`GB/s`) | Sources Dropped / Recovered | Repairs Drop / Recv / Dep | Rank Collisions |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `128` | `5% / 5%` | `10%` (`+8` tail) | `1T` | `4.23` | **`0.49`** | **`5.95`** | **`0.29`** | `370 / 370` (`100%`) | `47 / 838 / 468` | `0` |
+| `128` | `10% / 10%` | `20%` (`+12` tail) | `1T` | `3.82` | **`0.85`** | **`4.46`** | **`0.45`** | `769 / 769` (`100%`) | `175 / 1,535 / 766` | `0` |
+| `1,024` | `5% / 5%` | `10%` (`+8` tail) | `1T` | `5.28` | **`0.54`** | **`4.59`** | **`0.22`** | `2,962 / 2,962` (`100%`) | `344 / 5,911 / 2,949` | `0` |
+| `1,024` | `10% / 10%` | `20%` (`+12` tail) | `1T` | `4.33` | **`0.88`** | **`3.38`** | **`0.33`** | `6,045 / 6,045` (`100%`) | `1,241 / 11,224 / 5,179` | `0` |
+| `128` | `5% / 5%` | `10%` (`+8` tail) | `8T` | `38.66` | **`4.46`** | **`51.15`** | **`2.52`** | `3,031 / 3,031` (`100%`) | `335 / 6,745 / 3,714` | `0` |
+| `128` | `10% / 10%` | `20%` (`+12` tail) | `8T` | `33.11` | **`7.37`** | **`37.34`** | **`3.73`** | `6,133 / 6,133` (`100%`) | `1,322 / 12,358 / 6,225` | `0` |
+| `1,024` | `5% / 5%` | `10%` (`+8` tail) | `8T` | `20.70` | **`2.11`** | **`19.02`** | **`0.95`** | `24,473 / 24,473` (`100%`) | `2,527 / 47,513 / 23,040` | `0` |
+| `1,024` | `10% / 10%` | `20%` (`+12` tail) | `8T` | `17.83` | **`3.62`** | **`15.16`** | **`1.52`** | `49,139 / 49,139` (`100%`) | `9,948 / 89,772 / 40,633` | `0` |
 
 ---
 
