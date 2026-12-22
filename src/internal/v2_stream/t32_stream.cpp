@@ -2,6 +2,7 @@
 // BSD-3-Clause License — see License.md.
 
 #include "internal/serval_compiler.hpp"
+#include "internal/core/tower.hpp"
 #include "internal/v2_stream/t32_stream.hpp"
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
@@ -145,20 +146,8 @@ inline void batch_matmul_gf32_64b_indexed(const serval::KernelTable& kt,
     return false;
 }
 
-[[nodiscard]] inline uint32_t ctz64_baseline(uint64_t x) noexcept {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
-    return (x == 0u) ? 64u : static_cast<uint32_t>(__builtin_ctzll(x));
-#else
-    // Caller guarantees x != 0. Binary search compiles to baseline shifts/masks (zero TZCNT).
-    uint32_t n = 0u;
-    if ((x & 0x00000000FFFFFFFFULL) == 0u) { n += 32u; x >>= 32u; }
-    if ((x & 0x000000000000FFFFULL) == 0u) { n += 16u; x >>= 16u; }
-    if ((x & 0x00000000000000FFULL) == 0u) { n += 8u;  x >>= 8u;  }
-    if ((x & 0x000000000000000FULL) == 0u) { n += 4u;  x >>= 4u;  }
-    if ((x & 0x0000000000000003ULL) == 0u) { n += 2u;  x >>= 2u;  }
-    if ((x & 0x0000000000000001ULL) == 0u) { n += 1u; }
-    return n;
-#endif
+[[nodiscard]] SERVAL_FORCE_INLINE uint32_t ctz64_baseline(uint64_t x) noexcept {
+    return serval::baseline_ctz64(x);
 }
 
 [[nodiscard]] inline uint32_t bit128_first_set(const Bit128& b) noexcept {
@@ -338,8 +327,10 @@ struct alignas(64) T32Encoder {
     uint64_t next_repair_ord = 0u;
     uint32_t endpoint_emits = 0u;
     Bit128   endpoint_labels{};
+    Bit128   flag_bits{};
 };
 static_assert(offsetof(T32Encoder, magic) == 0u);
+static_assert(sizeof(T32Encoder) == 256u);
 
 struct alignas(64) T32Decoder {
     uint64_t magic = 0u;
@@ -720,6 +711,7 @@ inline void reset_t32_enc_state(T32Encoder* enc, uint64_t session_epoch) noexcep
     enc->next_repair_ord = 0u;
     enc->endpoint_emits = 0u;
     enc->endpoint_labels = Bit128{};
+    enc->flag_bits = Bit128{};
 }
 
 inline void reset_t32_dec_state(T32Decoder* dec, uint64_t session_epoch) noexcept {
@@ -2441,27 +2433,30 @@ void t32_encoder_destroy(T32Encoder* enc) noexcept {
 serval_status_t t32_encoder_add_source(T32Encoder* enc,
                                        uint64_t seq,
                                        const uint8_t* data,
-                                       size_t data_bytes) noexcept {
-    if (enc == nullptr || enc->magic != kT32EncMagicTag ||
-        seq == std::numeric_limits<uint64_t>::max()) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (enc->opts.fixed_size != 0u) {
-        if (data_bytes != static_cast<size_t>(enc->opts.max_source_bytes)) {
+                                       size_t data_bytes,
+                                       bool prevalidated) noexcept {
+    if (!prevalidated) {
+        if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kT32EncMagicTag ||
+                            seq == std::numeric_limits<uint64_t>::max())) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (enc->opts.fixed_size != 0u) {
+            if (SERVAL_UNLIKELY(data_bytes != static_cast<size_t>(enc->opts.max_source_bytes))) {
+                return SERVAL_STATUS_INVALID_SIZE;
+            }
+        } else if (SERVAL_UNLIKELY(data_bytes > static_cast<size_t>(enc->opts.max_source_bytes))) {
             return SERVAL_STATUS_INVALID_SIZE;
         }
-    } else if (data_bytes > static_cast<size_t>(enc->opts.max_source_bytes)) {
-        return SERVAL_STATUS_INVALID_SIZE;
-    }
-    if (data_bytes > 0u) {
-        if (data == nullptr) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
-        }
-        ByteSpan sp_ws{}, sp_in{};
-        if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
-            !make_span(data, data_bytes, sp_in) ||
-            spans_overlap(sp_ws, sp_in)) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
+        if (data_bytes > 0u) {
+            if (SERVAL_UNLIKELY(data == nullptr)) {
+                return SERVAL_STATUS_INVALID_ARGUMENT;
+            }
+            ByteSpan sp_ws{}, sp_in{};
+            if (SERVAL_UNLIKELY(!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+                                !make_span(data, data_bytes, sp_in) ||
+                                spans_overlap(sp_ws, sp_in))) {
+                return SERVAL_STATUS_INVALID_ARGUMENT;
+            }
         }
     }
 
@@ -2484,6 +2479,7 @@ serval_status_t t32_encoder_add_source(T32Encoder* enc,
     enc->ring_tags[phys].seq = seq;
     enc->ring_tags[phys].valid = 1u;
     enc->ring_tags[phys].flag = flag;
+    bit128_set_val(enc->flag_bits, phys, flag);
 
     ++enc->t_count;
     enc->next_seq = enc->base_seq + enc->t_count;
@@ -2494,28 +2490,12 @@ serval_status_t t32_encoder_add_source(T32Encoder* enc,
 
 namespace {
 
-SERVAL_FORCE_INLINE serval_status_t t32_encoder_emit_repair_impl(T32Encoder* enc,
-                                                                 uint64_t repair_ord,
-                                                                 uint8_t* out_wire,
-                                                                 size_t out_cap,
-                                                                 size_t* out_written,
-                                                                 bool skip_overlap_check) noexcept {
-    if (!skip_overlap_check) {
-        if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kT32EncMagicTag ||
-                            out_wire == nullptr || out_written == nullptr ||
-                            repair_ord == std::numeric_limits<uint64_t>::max())) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
-        }
-        ByteSpan sp_ws{}, sp_out{}, sp_wr{};
-        if (!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
-            !make_span(out_wire, out_cap, sp_out) ||
-            !make_span(out_written, sizeof(*out_written), sp_wr) ||
-            spans_overlap(sp_out, sp_wr) ||
-            spans_overlap(sp_out, sp_ws) ||
-            spans_overlap(sp_wr, sp_ws)) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (SERVAL_UNLIKELY(repair_ord == std::numeric_limits<uint64_t>::max())) {
+serval_status_t t32_encoder_emit_repair_core(T32Encoder* enc,
+                                             uint64_t repair_ord,
+                                             uint8_t* out_wire,
+                                             size_t out_cap,
+                                             size_t* out_written) noexcept {
+    if (SERVAL_UNLIKELY(repair_ord == std::numeric_limits<uint64_t>::max())) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
     if (SERVAL_UNLIKELY(enc->t_count == 0u)) {
@@ -2542,15 +2522,27 @@ SERVAL_FORCE_INLINE serval_status_t t32_encoder_emit_repair_impl(T32Encoder* enc
     const uint8_t* srcs[128];
     uint8_t z_idx[128];
     if (SERVAL_LIKELY(cnt == enc->p_phys)) {
-        const uint8_t* body_ptr = enc->ring_bodies;
-        const T32EncRingTag* const tags = enc->ring_tags;
-        for (uint32_t p = 0u; p < cnt; ++p) {
-            const uint32_t z = (lbl ^ p) & 127u;
-            srcs[p] = body_ptr;
-            body_ptr += kT32BodyBytes;
-            z_idx[p] = static_cast<uint8_t>(z);
-            const uint8_t fmask = static_cast<uint8_t>(-static_cast<int8_t>(tags[p].flag));
-            marker = static_cast<uint8_t>(marker ^ (kTinyTables.marker_inv_gf8[z] & fmask));
+        uint64_t m0 = enc->flag_bits.lo;
+        while (m0 != 0u) {
+            const uint32_t p = ctz64_baseline(m0);
+            m0 &= (m0 - 1u);
+            marker = static_cast<uint8_t>(marker ^ kTinyTables.marker_inv_gf8[(lbl ^ p) & 127u]);
+        }
+        if (SERVAL_UNLIKELY(cnt > 64u)) {
+            uint64_t m1 = enc->flag_bits.hi;
+            while (m1 != 0u) {
+                const uint32_t p = 64u + ctz64_baseline(m1);
+                m1 &= (m1 - 1u);
+                marker = static_cast<uint8_t>(marker ^ kTinyTables.marker_inv_gf8[(lbl ^ p) & 127u]);
+            }
+        }
+        const uint32_t w_mask = enc->p_phys - 1u;
+        uint32_t phys = static_cast<uint32_t>(win_lo & static_cast<uint64_t>(w_mask));
+        const uint8_t* const bodies = enc->ring_bodies;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            srcs[i] = bodies + static_cast<size_t>(phys) * kT32BodyBytes;
+            z_idx[i] = static_cast<uint8_t>((lbl ^ phys) & 127u);
+            phys = (phys + 1u) & w_mask;
         }
     } else {
         uint32_t phys = static_cast<uint32_t>(win_lo & static_cast<uint64_t>(enc->p_phys - 1u));
@@ -2583,20 +2575,38 @@ serval_status_t t32_encoder_emit_repair(T32Encoder* enc,
                                         uint8_t* out_wire,
                                         size_t out_cap,
                                         size_t* out_written) noexcept {
-    return t32_encoder_emit_repair_impl(enc, repair_ord, out_wire, out_cap, out_written, false);
+    if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kT32EncMagicTag ||
+                        out_wire == nullptr || out_written == nullptr ||
+                        repair_ord == std::numeric_limits<uint64_t>::max())) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    ByteSpan sp_ws{}, sp_out{}, sp_wr{};
+    if (SERVAL_UNLIKELY(!make_span(enc->workspace_base, enc->workspace_bytes, sp_ws) ||
+                        !make_span(out_wire, out_cap, sp_out) ||
+                        !make_span(out_written, sizeof(*out_written), sp_wr) ||
+                        spans_overlap(sp_out, sp_wr) ||
+                        spans_overlap(sp_out, sp_ws) ||
+                        spans_overlap(sp_wr, sp_ws))) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    return t32_encoder_emit_repair_core(enc, repair_ord, out_wire, out_cap, out_written);
 }
 
 serval_status_t t32_encoder_emit_next_repair(T32Encoder* enc,
                                              uint8_t* out_wire,
                                              size_t out_cap,
                                              size_t* out_written,
-                                             bool skip_overlap_check) noexcept {
-    if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kT32EncMagicTag ||
-                        out_wire == nullptr || out_written == nullptr)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
+                                             bool prevalidated) noexcept {
+    if (SERVAL_UNLIKELY(!prevalidated)) {
+        if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kT32EncMagicTag ||
+                            out_wire == nullptr || out_written == nullptr)) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        const uint64_t ord = (enc->t_count == 0u) ? 0u : enc->next_repair_ord;
+        return t32_encoder_emit_repair(enc, ord, out_wire, out_cap, out_written);
     }
     const uint64_t ord = (enc->t_count == 0u) ? 0u : enc->next_repair_ord;
-    return t32_encoder_emit_repair_impl(enc, ord, out_wire, out_cap, out_written, skip_overlap_check);
+    return t32_encoder_emit_repair_core(enc, ord, out_wire, out_cap, out_written);
 }
 
 uint64_t t32_encoder_source_count(const T32Encoder* enc) noexcept {
@@ -3338,6 +3348,13 @@ serval_status_t t32_decoder_peek_recovered(const T32Decoder* dec,
     out_pkt->bytes = static_cast<uint32_t>(e.pkt_len);
     out_pkt->priority = SERVAL_HIGH;
     return SERVAL_STATUS_OK;
+}
+
+uint64_t t32_decoder_high_end(const T32Decoder* dec) noexcept {
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kT32DecMagicTag || !dec->has_any_event)) {
+        return 0u;
+    }
+    return dec->high_end;
 }
 
 T32DecStats t32_decoder_stats(const T32Decoder* dec) noexcept {

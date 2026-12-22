@@ -53,6 +53,7 @@ struct M2Decoder;
 void m2_decoder_destroy(M2Decoder* dec) noexcept;
 
 [[nodiscard]] bool m2_decoder_is_fast_empty(const M2Decoder* dec) noexcept;
+[[nodiscard]] uint64_t m2_decoder_high_end(const M2Decoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_add_source(M2Decoder* dec,
                                                     uint64_t seq,

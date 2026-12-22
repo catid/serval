@@ -66,7 +66,8 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept;
                                                      uint64_t repair_ord,
                                                      uint8_t* out_wire,
                                                      size_t out_cap,
-                                                     size_t* out_written) noexcept;
+                                                     size_t* out_written,
+                                                     bool prevalidated = false) noexcept;
 
 [[nodiscard]] serval_status_t r4_encoder_add_source_framed(
     R4Encoder* enc,

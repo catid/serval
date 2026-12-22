@@ -1383,16 +1383,18 @@ serval_status_t r4_encoder_emit_repair(R4Encoder* enc,
                                        uint64_t repair_ord,
                                        uint8_t* out_wire,
                                        size_t out_cap,
-                                       size_t* out_written) noexcept {
-    if (enc == nullptr || enc->magic != kR4EncMagic || !enc->has_rolling ||
-        out_wire == nullptr || out_written == nullptr ||
-        repair_ord == std::numeric_limits<uint64_t>::max()) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-
-    if (out_cap < static_cast<size_t>(enc->opts.packet_bytes)) {
-        *out_written = static_cast<size_t>(enc->opts.packet_bytes);
-        return SERVAL_STATUS_INVALID_SIZE;
+                                       size_t* out_written,
+                                       bool prevalidated) noexcept {
+    if (!prevalidated) {
+        if (SERVAL_UNLIKELY(enc == nullptr || enc->magic != kR4EncMagic || !enc->has_rolling ||
+                            out_wire == nullptr || out_written == nullptr ||
+                            repair_ord == std::numeric_limits<uint64_t>::max())) {
+            return SERVAL_STATUS_INVALID_ARGUMENT;
+        }
+        if (SERVAL_UNLIKELY(out_cap < static_cast<size_t>(enc->opts.packet_bytes))) {
+            *out_written = static_cast<size_t>(enc->opts.packet_bytes);
+            return SERVAL_STATUS_INVALID_SIZE;
+        }
     }
     if (enc->t_count == 0u) {
         if (enc->has_emitted && repair_ord < enc->next_repair_ord) {

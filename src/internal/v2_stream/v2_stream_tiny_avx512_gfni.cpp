@@ -1933,8 +1933,8 @@ static SERVAL_FORCE_INLINE void stream_r4_add_src_fused_avx512_gfni_impl(
     uint8_t* const m3 = mom_base + 3u * coded_bytes;
 
     const uint8_t z1 = z_s;
-    const uint8_t z2 = kGf8Pow.p2[z1];
-    const uint8_t z3 = kGf8Pow.p3[z1];
+    const uint8_t z2 = avx512_gfni_gf8_mul_rt(z1, z1);
+    const uint8_t z3 = avx512_gfni_gf8_mul_rt(z2, z1);
     const __m512i vz1 = bcast_mat512(static_cast<uint8_t>(z1));
     const __m512i vz2 = bcast_mat512(static_cast<uint8_t>(z2));
     const __m512i vz3 = bcast_mat512(static_cast<uint8_t>(z3));
