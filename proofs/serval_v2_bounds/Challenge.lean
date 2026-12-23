@@ -10,78 +10,51 @@ public import Mathlib.Data.Matrix.Basic
 public import Mathlib.Data.ZMod.Basic
 public import Mathlib.FieldTheory.Minpoly.Field
 public import Mathlib.LinearAlgebra.Matrix.Determinant.Basic
+public import Mathlib.LinearAlgebra.Matrix.Rank
 
 public section
 
 /-!
 # Serval Streaming Erasure-Coding Bounds and Algebraic Nonsingularity Theorems
 
-This file is the human-auditable statement surface (`Challenge.lean`) for four
-foundational algebraic and combinatorial theorem families spanning the unified
-`Serval` sliding-window streaming erasure-coding architecture and its historical
-`PC6`/`PC5` and `T64` design models:
+Human-auditable statement surface (`Challenge.lean`, `29` theorems across five
+pillars) for the `Serval` causal sliding-window streaming erasure-coding
+architecture:
 
-1. **Constant-Read Low-RAM Rateless MDS Impossibility:**
-   For both linear encoders with linear repair functionals over an arbitrary field
-   `F` and arbitrary (possibly nonlinear) encoders and repair maps over a finite
-   alphabet `α` with `1 < Fintype.card α`, any non-adaptive packet-cell erasure
-   code storing `M` cells (`1 ≤ K`, `K - 1 ≤ M`) where each of `R` repair packets
-   reads at most `d` predetermined stored cells and any `K + t` received repair
-   packets uniquely determine the `K` source symbols satisfies
-   `R * (K - 1).choose d ≤ (K + t - 1) * M.choose d` (yielding the finite floor
-   ceiling `R ≤ ((K + t - 1) * M.choose d) / (K - 1).choose d` for linear codes
-   whenever `d ≤ K - 1`), ruling out rateless exact-MDS (`t = 0`) linear codes
-   under constant read degree (with exact integer upper bounds `R ≤ 2003`, `6556`,
-   `26626`, `123871` on the four historical `PC6`/`PC5` stored-cell anchor regimes).
-2. **Degree-`D` Matrix-Pencil Non-Vanishing & Historical `PC6`/`PC5` Repair-Pencil Models (`A + θ B`):**
-   Evaluating an `m × m` matrix pencil `A + X B` over a field `F` at an algebraic
-   element `θ ∈ L` of minimal-polynomial degree `D > m` preserves determinant
-   non-vanishing (`det(A + θ B) = 0 ↔ det(A + X B) = 0`), preserves maximal-minor
-   full column rank on rectangular `r × f` pencils (`f < D`), makes every
-   Krylov-reduced system `θ I_f + T` unconditionally nonsingular, and yields the
-   binary `48 × 48` degree-64 (`GF(2) → GF(2^64)`) historical `PC6`/`PC5` pencil
-   criterion (historical block-pencil design models, absent from the active
-   unified streaming C++ runtime). Lifting any genuine Stage-1 binary
-   sparse-nullspace basis `G_free ∈ GF(2)^{n × f}` (`IsPcBinaryNullspaceBasis`,
-   `f ≤ 48`) to `L^n` proves exact equivalence between triviality of the joint
-   homogeneous `(H_pre, pkt, A + θ B)` kernel over `L` and full `GF(2)[X]` column
-   rank of the `48 × f` repair pencil `(A G_free) + X (B G_free)` (implying
-   conditional pairwise block and source uniqueness `D₁ = D₂ ∧ src₁ = src₂`),
-   proves under `IsPcBinaryNullspaceBasis` that every sufficient `GF(2)`
-   block-upper-triangular recursive singular-`B'` + Krylov-core reduction
-   certificate (`IsPcSingularBKrylovSchedule`, `num_rec ≤ f`) implies that
-   rank condition and conditional pairwise recovery, and constructs explicit
-   deterministic 3-bucket 2D Latin-67 (`PC6`, `K = 1024`), 2D Latin-87 (`PC5`,
-   `K = 4096`), and 3D Triple-80 (`PC5`, `K = 16384`) historical design models
-   (with pairwise distinct `K + 48` systematic and repair packet rows) proving
-   total unique systematic encoding (`∀ src, ∃! D`) and—for each prescribed
-   `+0`-overhead prefix-replacement schedule (`0 ≤ r ≤ 48`, erasing systematic
-   packet IDs `0 .. r - 1` and receiving repair packet IDs `K .. K + r - 1`)—nonzero
-   repair pencil determinant `det((A G_free) + X (B G_free)) ≠ 0` in `GF(2)[X]`
-   (with both `A G_free` and `B G_free` individually singular at `r = 48`) and
-   unique `+0`-overhead recovery.
-3. **Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity
-   (Shipped `T32` & Historical `T64`):**
-   Clearing visible denominators in a masked shifted-Cauchy matrix
-   `G_{i,j} = (T + x_i + y_j)⁻¹` (`M_{i,j} = true`) over an extension `L/K` with
-   `[K(T) : K] = D ≥ 2` yields an explicit numerator polynomial `P_M ∈ K[X]` such
-   that `det G ≠ 0 ↔ aeval T P_M ≠ 0`, implying nonsingularity both when
-   `P_M ≠ 0` has degree `< D` and at critical degree `= D` under trace mismatch
-   `P_M.coeff (D - 1) ≠ P_M.coeff D * (minpoly K T).coeff (D - 1)`. Specializing
-   to characteristic 2 with separately injective row and column label families
-   `x` and `y` inside an additive subgroup `W < K` avoiding `(minpoly K T).coeff (D - 1)`
-   proves nonsingularity across all `30` causal sliding-window staircase masks
-   of shipped streaming mode `T32` (`e ∈ {1, 2, 3}`, `D = 4`, under separately
-   injective `x, y`) and all `3` critical degree-8 four-hole masks of the
-   historical `T64` (`e = 4`, `D = 8`) design model.
-4. **Hybrid Rolling + Sticky-Tail Cauchy Overflow Singularity & Conditional Window Recovery:**
-   Proves the characteristic-2 Möbius pole condition `(a + b) x = a y₀ + b y₁`
-   and explicit `0x11D / 0x20 / 0x2000` `GF(2^32)` two-erasure mixed rolling+Cauchy
-   singularity counterexample despite top-bit separation, the degree-`≤ e - 1`
-   cleared nullvector annihilation bound, sticky-latch transition invariants with
-   nonzero square top-bit Cauchy determinants, and conditional full-window
-   uniqueness (`u₁ = u₂` from agreement on surviving source symbols outside `E`
-   and matching full-support sticky-tail Cauchy repair observations).
+1. **Constant-Read Low-RAM Rateless MDS Impossibility (`RatelessMdsBound`, `8` theorems):**
+   Double-counting ceiling `R * C(K - 1, d) ≤ (K + t - 1) * C(M, d)` for linear
+   and finite-alphabet nonlinear constant-read packet-cell codes, linear floor
+   division, four `+0`-overhead numerical anchor ceilings, and a non-identity
+   `GF(2)` shear-encoder tightness witness.
+2. **Degree-`D` Matrix-Pencil Non-Vanishing (`MatrixPencil`, `6` theorems):**
+   Square `minpoly` and irreducible-polynomial determinant preservation
+   `det(A + θ B) = 0 ↔ det(A + X B) = 0` (`m < D`), rectangular `r × f`
+   full-column-rank minor equivalence (`f < D`), Krylov companion nonsingularity
+   `det(θ I_f + T) ≠ 0`, binary `f ≤ 48` degree-`64` specialization, and a
+   `GF(2^64)` primitive-element witness.
+3. **Masked Shifted-Cauchy Trace-Mismatch Nonsingularity (`ShiftedCauchy`, `8` theorems):**
+   Cleared-denominator polynomial `P_M ∈ K[X]`, sub-degree (`deg P_M < D`) and
+   critical-degree (`deg P_M = D`) trace-mismatch criteria, nonsingularity across
+   all `30` causal staircase masks of shipped `T32` (`1 ≤ e ≤ 3`, `D = 4`) and
+   all `3` critical degree-`8` four-hole masks of historical `T64` (`e = 4`,
+   `D = 8`), and `GF(2^8)` normal-basis witnesses.
+4. **Specified `R4`/`R6` Rolling Rank Ceilings & Cauchy Overflow (`R4RollingBounds`, `4` theorems):**
+   Exact formalization of Serval's `r4_coeff` rule (`c_{r,s} = g^((f_r * s) % 65535)
+   + ∑_{i < m} a_{r,i} y_s^i`, `f_r = f_bank(r / L) + (r % L) * (65535 / L)`),
+   proving seed-independent rank `≤ m + 1` on single-bank stride-`L` erasures,
+   `det = 0` on an explicit admissible causal `(m + 2)`-packet schedule for every
+   moment matrix, global rolling rank `≤ 2040 + m < 2048` at `W = 2048, L = 85,
+   B_period = 24`, and full-rank `m + 2` restoration via sticky-tail top-bit
+   Cauchy overflow (with an explicit `GF(2^16) ↪ GF(2^32)` `W = 2048` witness).
+5. **Sharp Width-`128` Byte Priority Code & Promoted `GF(2^32)` Tail Row (`PriorityWidth128`, `3` theorems):**
+   Purely symbolic characteristic-`2` hyperplane proof that `(1, z_j, z_j^2)` /
+   `(1, z_j, 0)` (`z_j = (τ + y_j)⁻¹`, `τ ∉ H`) has every `k × k` minor (`k ≤ 3`)
+   nonsingular iff Hall-admissible (instantiated at `|F| = 256, |H| = 128`), a
+   fixed-point-free involution proof on `Fin (2^(m - 1) + 1)` that **no** 3-row
+   `(2 ALL + 1 SCOPED)` linear code over a field of size `2^m` (`m ≥ 2`) exceeds
+   width `2^(m - 1)` (making width `128` over `GF(256)` sharp), and strict `+1`
+   rank increment of one promoted `GF(2^32)` scoped tail row on any `GF(2^8)`
+   nullvector supported on `≤ 4` scoped unknowns.
 -/
 
 open scoped BigOperators Matrix Polynomial
@@ -211,7 +184,7 @@ theorem rateless_constant_read_mds_tight_witness :
       4 * Nat.choose (2 - 1) 1 = (2 + 1 - 1) * Nat.choose 2 1 := by
   sorry
 
-/-! ## 2. Degree-`D` Matrix-Pencil Non-Vanishing & `PC6`/`PC5` Repair-Pencil Recovery (`A + θ B`) -/
+/-! ## 2. Degree-`D` Matrix-Pencil Non-Vanishing & Binary Degree-`64` Specialization (`A + θ B`) -/
 
 /-- **Degree-`D` Matrix-Pencil Non-Vanishing Theorem (`minpoly` form):**
 For `m × m` matrices `A, B` over a field `F` and an element `θ` in an extension
@@ -296,347 +269,6 @@ theorem nonvacuous_pc6_binary_pencil_48_deg64 :
         (θ • (1 : Matrix (Fin 48) (Fin 48) L) + T.map (algebraMap (ZMod 2) L)).det ≠ 0 := by
   sorry
 
-/-- Sparse binary inner-product evaluation emitting a `PC6`/`PC5` systematic or
-repair packet symbol `∑ c, row_c · D_c` over an extension `L` of `GF(2)`. -/
-@[expose] def pcPacketEval
-    {L : Type*} [CommRing L] [Algebra (ZMod 2) L]
-    {n : ℕ} (row : Fin n → ZMod 2) (D : Fin n → L) : L :=
-  ∑ c : Fin n, algebraMap (ZMod 2) L (row c) * D c
-
-/-- Hamming support weight (number of nonzero entries) of a binary row `Fin n → ZMod 2`. -/
-@[expose] def pcRowSupportCard {n : ℕ} (row : Fin n → ZMod 2) : ℕ :=
-  (Finset.univ.filter fun c : Fin n => row c ≠ 0).card
-
-/-- Validity predicate for an `n = K + s + h` intermediate codeword `D` of a
-`(K, s, h)` binary-pencil precode fountain block code (`PC6`/`PC5`) representing
-source block `src : Fin K → L`:
-1. all `s` sparse binary precode parity checks `H_pre · D = 0` hold;
-2. all `h` heavy binary-pencil parity checks `(A + θ B) · D = 0` hold at `θ ∈ L`;
-3. the first `K` packet rows `0 .. K - 1` evaluate to `src 0 .. src (K - 1)`. -/
-@[expose] def IsPcValidIntermediate
-    {L : Type*} [CommRing L] [Algebra (ZMod 2) L]
-    {K s h : ℕ}
-    (H_pre : Matrix (Fin s) (Fin (K + s + h)) (ZMod 2))
-    (A B : Matrix (Fin h) (Fin (K + s + h)) (ZMod 2))
-    (pktRow : ℕ → Fin (K + s + h) → ZMod 2)
-    (θ : L) (src : Fin K → L) (D : Fin (K + s + h) → L) : Prop :=
-  (H_pre.map (algebraMap (ZMod 2) L)).mulVec D = 0 ∧
-  (A.map (algebraMap (ZMod 2) L) + θ • B.map (algebraMap (ZMod 2) L)).mulVec D = 0 ∧
-  ∀ i : Fin K, pcPacketEval (pktRow i.1) D = src i
-
-/-- Binary sparse-stage kernel membership (`Stage 1` of `PC6`/`PC5` decoding):
-`w ∈ GF(2)^n` satisfies all `s` binary precode checks `H_pre · w = 0` and all
-`M_rx` received binary packet equations `(pktRow (pktId j)) · w = 0`. -/
-@[expose] def IsPcSparseKernelVec
-    {n s M_rx : ℕ}
-    (H_pre : Matrix (Fin s) (Fin n) (ZMod 2))
-    (pktRow : ℕ → Fin n → ZMod 2)
-    (pktId : Fin M_rx → ℕ)
-    (w : Fin n → ZMod 2) : Prop :=
-  H_pre.mulVec w = 0 ∧
-  ∀ j : Fin M_rx, (∑ c : Fin n, pktRow (pktId j) c * w c) = 0
-
-/-- `G_free ∈ GF(2)^{n × f}` is a binary basis matrix for the Stage-1 sparse
-right nullspace (as produced by inactivation peeling + M4RI RREF leaving `f`
-free columns): its columns lie in `IsPcSparseKernelVec`, span `IsPcSparseKernelVec`
-over `GF(2)`, and are `GF(2)`-linearly independent. -/
-@[expose] def IsPcBinaryNullspaceBasis
-    {n s M_rx f : ℕ}
-    (H_pre : Matrix (Fin s) (Fin n) (ZMod 2))
-    (pktRow : ℕ → Fin n → ZMod 2)
-    (pktId : Fin M_rx → ℕ)
-    (G_free : Matrix (Fin n) (Fin f) (ZMod 2)) : Prop :=
-  (∀ u : Fin f → ZMod 2, IsPcSparseKernelVec H_pre pktRow pktId (G_free.mulVec u)) ∧
-  (∀ w : Fin n → ZMod 2, IsPcSparseKernelVec H_pre pktRow pktId w →
-    ∃ u : Fin f → ZMod 2, G_free.mulVec u = w) ∧
-  (∀ u : Fin f → ZMod 2, G_free.mulVec u = 0 → u = 0)
-
-/-- Sufficient `GF(2)` block-upper-triangular recursive singular-`B'` + Krylov-core
-reduction certificate (matching the output shape of the historical `PC6`/`PC5`
-`compile_pencil_schedule` block-pencil design model): `L_sel ∈ GF(2)^{f × h}` and invertible `R_col ∈ GL_f(GF(2))` reduce
-`(A', B')` to `(A_red, B_red) = (L_sel A' R_col, L_sel B' R_col)` with
-`num_rec ≤ f` degree-0 `A`-pivots in the active `B`-kernel above an invertible
-`(f - num_rec) × (f - num_rec)` `B_core` block (allowing arbitrary
-upper-triangular `GF(2)` entries above the `num_rec` pivots). -/
-@[expose] def IsPcSingularBKrylovSchedule
-    {h f : ℕ} (A' B' : Matrix (Fin h) (Fin f) (ZMod 2))
-    (num_rec : ℕ)
-    (L_sel : Matrix (Fin f) (Fin h) (ZMod 2))
-    (R_col : Matrix (Fin f) (Fin f) (ZMod 2)) : Prop :=
-  let A_red := L_sel * A' * R_col
-  let B_red := L_sel * B' * R_col
-  num_rec ≤ f ∧
-  R_col.det ≠ 0 ∧
-  (∀ k : Fin f, k.1 < num_rec →
-    A_red k k = 1 ∧
-    (∀ i : Fin f, k.1 < i.1 → A_red i k = 0) ∧
-    (∀ i : Fin f, k.1 ≤ i.1 → B_red i k = 0)) ∧
-  (B_red.submatrix (Subtype.val : {i : Fin f // num_rec ≤ i.1} → Fin f) Subtype.val).det ≠ 0
-
-/-- 3-bucket 2D Latin heavy-tag matrix (`PC6` at `K = 1024, m = 67` and `PC5` at
-`K = 4096, m = 87`, `tag_dim = 2`): column `c` with 2D Latin coordinates
-`(r₀ c, r₁ c) ∈ Fin m × Fin m` (coordinate injectivity enforced separately by
-callers) and third coordinate `r₂ c = (r₀ c + r₁ c) mod m` receives the 3-bucket
-XOR `R₀ (r₀ c) + R₁ (r₁ c) + R₂ (r₂ c)`. -/
-@[expose] def pcLatinHeavyMatrix
-    {h n m : ℕ} [NeZero m]
-    (R₀ R₁ R₂ : Matrix (Fin h) (Fin m) (ZMod 2))
-    (r₀ r₁ : Fin n → Fin m) : Matrix (Fin h) (Fin n) (ZMod 2) :=
-  Matrix.of fun r c =>
-    R₀ r (r₀ c) + R₁ r (r₁ c) +
-      R₂ r ⟨((r₀ c).1 + (r₁ c).1) % m, Nat.mod_lt _ (NeZero.pos m)⟩
-
-/-- 3-bucket 3D Triple heavy-tag matrix (`PC5` at `K = 16384, m = 80`,
-`tag_dim = 3`): column `c` with 3D coordinates `(r₀ c, r₁ c, r₂ c) ∈ Fin m × Fin m × Fin m`
-(coordinate injectivity enforced separately by callers) receives the 3-bucket XOR
-`R₀ (r₀ c) + R₁ (r₁ c) + R₂ (r₂ c)`. -/
-@[expose] def pcTripleHeavyMatrix
-    {h n m : ℕ}
-    (R₀ R₁ R₂ : Matrix (Fin h) (Fin m) (ZMod 2))
-    (r₀ r₁ r₂ : Fin n → Fin m) : Matrix (Fin h) (Fin n) (ZMod 2) :=
-  Matrix.of fun r c =>
-    R₀ r (r₀ c) + R₁ r (r₁ c) + R₂ r (r₂ c)
-
-/-- **Two-Stage `(K, s, 48)` `PC6`/`PC5` Unique Block-Recovery Criterion:**
-Whenever Stage-1 binary sparse elimination (`H_pre` and `M_rx` received packets)
-leaves a `GF(2)` nullspace basis `G_free ∈ GF(2)^{(K + s + 48) × f}` of dimension
-`f ≤ 48`, scalar-extension lifting over any extension field `L/GF(2)` containing
-a root `θ` of an irreducible degree-64 polynomial `p ∈ GF(2)[X]` yields:
-1. triviality of the joint homogeneous `(H_pre, pkt, A + θ B)` kernel over `L` if
-   and only if the `48 × f` binary repair pencil `(A G_free) + X (B G_free)` has
-   a nonzero `f × f` polynomial minor in `GF(2)[X]`; and
-2. under that polynomial rank condition, conditional pairwise uniqueness
-   (`D₁ = D₂ ∧ src₁ = src₂`) of any valid intermediate codewords and `K`-symbol
-   source blocks agreeing on the `M_rx` received packets. -/
-theorem pc_two_stage_unique_recovery_iff
-    {L : Type*} [Field L] [Algebra (ZMod 2) L]
-    {K s M_rx f : ℕ} (hf : f ≤ 48)
-    (H_pre : Matrix (Fin s) (Fin (K + s + 48)) (ZMod 2))
-    (A B : Matrix (Fin 48) (Fin (K + s + 48)) (ZMod 2))
-    (pktRow : ℕ → Fin (K + s + 48) → ZMod 2)
-    (pktId : Fin M_rx → ℕ)
-    (G_free : Matrix (Fin (K + s + 48)) (Fin f) (ZMod 2))
-    (hbasis : IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free)
-    {p : (ZMod 2)[X]} (hp : Irreducible p) (hp_deg : p.natDegree = 64)
-    (θ : L) (hθ : Polynomial.aeval θ p = 0) :
-    ((∀ D : Fin (K + s + 48) → L,
-        (H_pre.map (algebraMap (ZMod 2) L)).mulVec D = 0 →
-        (∀ j : Fin M_rx, pcPacketEval (pktRow (pktId j)) D = 0) →
-        (A.map (algebraMap (ZMod 2) L) + θ • B.map (algebraMap (ZMod 2) L)).mulVec D = 0 →
-        D = 0) ↔
-      ∃ g : Fin f → Fin 48,
-        ((((A * G_free).map Polynomial.C +
-          (Polynomial.X : (ZMod 2)[X]) • (B * G_free).map Polynomial.C).submatrix g id).det) ≠ 0) ∧
-    ((∃ g : Fin f → Fin 48,
-        ((((A * G_free).map Polynomial.C +
-          (Polynomial.X : (ZMod 2)[X]) • (B * G_free).map Polynomial.C).submatrix g id).det) ≠ 0) →
-      ∀ (src₁ src₂ : Fin K → L) (D₁ D₂ : Fin (K + s + 48) → L),
-        IsPcValidIntermediate H_pre A B pktRow θ src₁ D₁ →
-        IsPcValidIntermediate H_pre A B pktRow θ src₂ D₂ →
-        (∀ j : Fin M_rx,
-          pcPacketEval (pktRow (pktId j)) D₁ = pcPacketEval (pktRow (pktId j)) D₂) →
-        D₁ = D₂ ∧ src₁ = src₂) := by
-  sorry
-
-/-- **Recursive Singular-`B'` + Krylov-Core Schedule Rank & Recovery Guarantee:**
-Given a genuine Stage-1 `GF(2)` sparse-nullspace basis `G_free ∈ GF(2)^{(K + s + 48) × f}`
-(`hbasis : IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free`, `f ≤ 48`), if
-`L_sel ∈ GF(2)^{f × 48}` and `R_col ∈ GL_f(GF(2))` form a sufficient `GF(2)`
-block-upper-triangular reduction certificate
-`hsched : IsPcSingularBKrylovSchedule (A * G_free) (B * G_free) num_rec L_sel R_col`
-(with `num_rec ≤ f` singular-`B'` degree-0 `A`-pivots above an invertible
-`(f - num_rec) × (f - num_rec)` `B_core` block, matching the historical `PC6`/`PC5`
-block-pencil schedule shape), then `(A G_free) + X (B G_free)` has a nonzero `f × f`
-minor in `GF(2)[X]` and any valid intermediate codewords and `K`-symbol source blocks
-agreeing on the `M_rx` received packets satisfy `D₁ = D₂ ∧ src₁ = src₂` over any
-extension field `L/GF(2)` containing a root `θ` of an irreducible degree-64 `p ∈ GF(2)[X]`. -/
-theorem pc_singular_b_krylov_schedule_rank_and_recovery
-    {L : Type*} [Field L] [Algebra (ZMod 2) L]
-    {K s M_rx f : ℕ} (hf : f ≤ 48)
-    (H_pre : Matrix (Fin s) (Fin (K + s + 48)) (ZMod 2))
-    (A B : Matrix (Fin 48) (Fin (K + s + 48)) (ZMod 2))
-    (pktRow : ℕ → Fin (K + s + 48) → ZMod 2)
-    (pktId : Fin M_rx → ℕ)
-    (G_free : Matrix (Fin (K + s + 48)) (Fin f) (ZMod 2))
-    (hbasis : IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free)
-    (num_rec : ℕ)
-    (L_sel : Matrix (Fin f) (Fin 48) (ZMod 2))
-    (R_col : Matrix (Fin f) (Fin f) (ZMod 2))
-    (hsched : IsPcSingularBKrylovSchedule (A * G_free) (B * G_free) num_rec L_sel R_col)
-    {p : (ZMod 2)[X]} (hp : Irreducible p) (hp_deg : p.natDegree = 64)
-    (θ : L) (hθ : Polynomial.aeval θ p = 0) :
-    (∃ g : Fin f → Fin 48,
-      ((((A * G_free).map Polynomial.C +
-        (Polynomial.X : (ZMod 2)[X]) • (B * G_free).map Polynomial.C).submatrix g id).det) ≠ 0) ∧
-    (∀ (src₁ src₂ : Fin K → L) (D₁ D₂ : Fin (K + s + 48) → L),
-      IsPcValidIntermediate H_pre A B pktRow θ src₁ D₁ →
-      IsPcValidIntermediate H_pre A B pktRow θ src₂ D₂ →
-      (∀ j : Fin M_rx,
-        pcPacketEval (pktRow (pktId j)) D₁ = pcPacketEval (pktRow (pktId j)) D₂) →
-      D₁ = D₂ ∧ src₁ = src₂) := by
-  sorry
-
-/-- **Explicit Structured 3-Bucket Latin-67 `PC6` (`K = 1024, s = 72, h = 48`)
-Repair-Pencil Rank, Unique Encoding & Prescribed Prefix-Replacement `+0`-Overhead
-Recovery Theorem:**
-Constructs a deterministic 3-bucket 2D Latin-67 `PC6` code (`n = 1144`, `m = 67`,
-all six `48 × 67` bucket tables nonzero, injective 2D Latin tag coordinates,
-precode row weight `3` and column weight `≤ 2`, pairwise distinct binary packet
-rows across all `1024 + 48` systematic and repair packet IDs, and packet support
-degree `∈ {5, 6}` attaining both `5` and `6`) and proves analytically—without
-pseudorandom ensemble assumptions—that:
-1. for each prescribed `+0`-overhead prefix-replacement schedule (`0 ≤ r ≤ 48`,
-   erasing systematic packet IDs `0 .. r - 1` and receiving repair packet IDs
-   `1024 .. 1024 + r - 1`), Stage-1 binary sparse elimination leaves a `48`-column
-   nullspace basis `G_free` whose `48 × 48` binary repair pencil
-   `(A G_free) + X (B G_free)` has nonzero polynomial determinant in `GF(2)[X]`
-   (with both coefficient matrices `A G_free` and `B G_free` individually
-   singular at `r = 48`); and
-2. over any extension field `L/GF(2)` containing a root `θ` of an irreducible
-   degree-64 polynomial `p ∈ GF(2)[X]`, total unique systematic encoding
-   (`∀ src, ∃! D`) and unique `+0`-overhead recovery (`D₁ = D₂ ∧ src₁ = src₂`)
-   hold for each of the `49` prescribed prefix-replacement schedules (`0 ≤ r ≤ 48`). -/
-theorem pc6_k1024_latin67_repair_pencil_rank_and_recovery :
-    ∃ (H_pre : Matrix (Fin 72) (Fin (1024 + 72 + 48)) (ZMod 2))
-      (R_A₀ R_A₁ R_A₂ R_B₀ R_B₁ R_B₂ : Matrix (Fin 48) (Fin 67) (ZMod 2))
-      (r₀ r₁ : Fin (1024 + 72 + 48) → Fin 67)
-      (pktRow : ℕ → Fin (1024 + 72 + 48) → ZMod 2),
-      let A := pcLatinHeavyMatrix R_A₀ R_A₁ R_A₂ r₀ r₁
-      let B := pcLatinHeavyMatrix R_B₀ R_B₁ R_B₂ r₀ r₁
-      Function.Injective (fun c => (r₀ c, r₁ c)) ∧
-      (R_A₀ ≠ 0 ∧ R_A₁ ≠ 0 ∧ R_A₂ ≠ 0 ∧ R_B₀ ≠ 0 ∧ R_B₁ ≠ 0 ∧ R_B₂ ≠ 0) ∧
-      (∀ p : Fin 72, pcRowSupportCard (H_pre p) = 3) ∧
-      (∀ c : Fin (1024 + 72 + 48), pcRowSupportCard (fun p : Fin 72 => H_pre p c) ≤ 2) ∧
-      Function.Injective (fun id : Fin (1024 + 48) => pktRow id.1) ∧
-      (∀ id < 1024 + 48, 5 ≤ pcRowSupportCard (pktRow id) ∧ pcRowSupportCard (pktRow id) ≤ 6) ∧
-      (∃ id < 1024, pcRowSupportCard (pktRow id) = 6) ∧
-      (∃ id < 1024, pcRowSupportCard (pktRow id) = 5) ∧
-      (∀ r ≤ 48,
-        let pktId : Fin 1024 → ℕ := fun i => if i.1 < r then 1024 + i.1 else i.1
-        Function.Injective pktId ∧
-        ∃ G_free : Matrix (Fin (1024 + 72 + 48)) (Fin 48) (ZMod 2),
-          IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free ∧
-          ((A * G_free).map Polynomial.C +
-            (Polynomial.X : (ZMod 2)[X]) • (B * G_free).map Polynomial.C).det ≠ 0 ∧
-          (r = 48 →
-            (∃ u : Fin 48 → ZMod 2, u ≠ 0 ∧ (A * G_free).mulVec u = 0) ∧
-            (∃ v : Fin 48 → ZMod 2, v ≠ 0 ∧ (B * G_free).mulVec v = 0))) ∧
-      (∀ {L : Type*} [Field L] [Algebra (ZMod 2) L]
-        {p : (ZMod 2)[X]} (_ : Irreducible p) (_ : p.natDegree = 64)
-        (θ : L) (_ : Polynomial.aeval θ p = 0),
-        (∀ src : Fin 1024 → L, ∃! D : Fin (1024 + 72 + 48) → L,
-          IsPcValidIntermediate H_pre A B pktRow θ src D) ∧
-        (∀ r ≤ 48,
-          let pktId : Fin 1024 → ℕ := fun i => if i.1 < r then 1024 + i.1 else i.1
-          ∀ (src₁ src₂ : Fin 1024 → L) (D₁ D₂ : Fin (1024 + 72 + 48) → L),
-            IsPcValidIntermediate H_pre A B pktRow θ src₁ D₁ →
-            IsPcValidIntermediate H_pre A B pktRow θ src₂ D₂ →
-            (∀ j : Fin 1024,
-              pcPacketEval (pktRow (pktId j)) D₁ = pcPacketEval (pktRow (pktId j)) D₂) →
-            D₁ = D₂ ∧ src₁ = src₂)) := by
-  sorry
-
-/-- **Explicit Structured 3-Bucket Latin-87 `PC5` (`K = 4096, s = 355, h = 48`)
-Repair-Pencil Rank, Unique Encoding & Prescribed Prefix-Replacement `+0`-Overhead
-Recovery Theorem:**
-Constructs a deterministic 3-bucket 2D Latin-87 `PC5` code (`n = 4499`, `m = 87`,
-all six `48 × 87` bucket tables nonzero, injective 2D Latin tag coordinates,
-precode row weight `3` and column weight `≤ 2`, pairwise distinct binary packet
-rows across all `4096 + 48` systematic and repair packet IDs, and uniform packet
-support degree `5`) and proves analytically that total unique systematic encoding
-(`∀ src, ∃! D`) holds and, for each prescribed `+0`-overhead prefix-replacement
-schedule (`0 ≤ r ≤ 48`, erasing systematic packet IDs `0 .. r - 1` and receiving
-repair packet IDs `4096 .. 4096 + r - 1`), `det((A G_free) + X (B G_free)) ≠ 0`
-in `GF(2)[X]` (with both `A G_free` and `B G_free` individually singular at
-`r = 48`) and unique `+0`-overhead recovery (`D₁ = D₂ ∧ src₁ = src₂`) hold. -/
-theorem pc5_k4096_latin87_repair_pencil_rank_and_recovery :
-    ∃ (H_pre : Matrix (Fin 355) (Fin (4096 + 355 + 48)) (ZMod 2))
-      (R_A₀ R_A₁ R_A₂ R_B₀ R_B₁ R_B₂ : Matrix (Fin 48) (Fin 87) (ZMod 2))
-      (r₀ r₁ : Fin (4096 + 355 + 48) → Fin 87)
-      (pktRow : ℕ → Fin (4096 + 355 + 48) → ZMod 2),
-      let A := pcLatinHeavyMatrix R_A₀ R_A₁ R_A₂ r₀ r₁
-      let B := pcLatinHeavyMatrix R_B₀ R_B₁ R_B₂ r₀ r₁
-      Function.Injective (fun c => (r₀ c, r₁ c)) ∧
-      (R_A₀ ≠ 0 ∧ R_A₁ ≠ 0 ∧ R_A₂ ≠ 0 ∧ R_B₀ ≠ 0 ∧ R_B₁ ≠ 0 ∧ R_B₂ ≠ 0) ∧
-      (∀ p : Fin 355, pcRowSupportCard (H_pre p) = 3) ∧
-      (∀ c : Fin (4096 + 355 + 48), pcRowSupportCard (fun p : Fin 355 => H_pre p c) ≤ 2) ∧
-      Function.Injective (fun id : Fin (4096 + 48) => pktRow id.1) ∧
-      (∀ id < 4096 + 48, pcRowSupportCard (pktRow id) = 5) ∧
-      (∀ r ≤ 48,
-        let pktId : Fin 4096 → ℕ := fun i => if i.1 < r then 4096 + i.1 else i.1
-        Function.Injective pktId ∧
-        ∃ G_free : Matrix (Fin (4096 + 355 + 48)) (Fin 48) (ZMod 2),
-          IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free ∧
-          ((A * G_free).map Polynomial.C +
-            (Polynomial.X : (ZMod 2)[X]) • (B * G_free).map Polynomial.C).det ≠ 0 ∧
-          (r = 48 →
-            (∃ u : Fin 48 → ZMod 2, u ≠ 0 ∧ (A * G_free).mulVec u = 0) ∧
-            (∃ v : Fin 48 → ZMod 2, v ≠ 0 ∧ (B * G_free).mulVec v = 0))) ∧
-      (∀ {L : Type*} [Field L] [Algebra (ZMod 2) L]
-        {p : (ZMod 2)[X]} (_ : Irreducible p) (_ : p.natDegree = 64)
-        (θ : L) (_ : Polynomial.aeval θ p = 0),
-        (∀ src : Fin 4096 → L, ∃! D : Fin (4096 + 355 + 48) → L,
-          IsPcValidIntermediate H_pre A B pktRow θ src D) ∧
-        (∀ r ≤ 48,
-          let pktId : Fin 4096 → ℕ := fun i => if i.1 < r then 4096 + i.1 else i.1
-          ∀ (src₁ src₂ : Fin 4096 → L) (D₁ D₂ : Fin (4096 + 355 + 48) → L),
-            IsPcValidIntermediate H_pre A B pktRow θ src₁ D₁ →
-            IsPcValidIntermediate H_pre A B pktRow θ src₂ D₂ →
-            (∀ j : Fin 4096,
-              pcPacketEval (pktRow (pktId j)) D₁ = pcPacketEval (pktRow (pktId j)) D₂) →
-            D₁ = D₂ ∧ src₁ = src₂)) := by
-  sorry
-
-/-- **Explicit Structured 3-Bucket Triple-80 `PC5` (`K = 16384, s = 1622, h = 48`)
-Repair-Pencil Rank, Unique Encoding & Prescribed Prefix-Replacement `+0`-Overhead
-Recovery Theorem:**
-Constructs a deterministic 3-bucket 3D Triple-80 `PC5` code (`n = 18054`, `m = 80`,
-all six `48 × 80` bucket tables nonzero, injective 3D Triple tag coordinates,
-precode row weight `3` and column weight `≤ 2`, pairwise distinct binary packet
-rows across all `16384 + 48` systematic and repair packet IDs, and uniform packet
-support degree `5`) and proves analytically that total unique systematic encoding
-(`∀ src, ∃! D`) holds and, for each prescribed `+0`-overhead prefix-replacement
-schedule (`0 ≤ r ≤ 48`, erasing systematic packet IDs `0 .. r - 1` and receiving
-repair packet IDs `16384 .. 16384 + r - 1`), `det((A G_free) + X (B G_free)) ≠ 0`
-in `GF(2)[X]` (with both `A G_free` and `B G_free` individually singular at
-`r = 48`) and unique `+0`-overhead recovery (`D₁ = D₂ ∧ src₁ = src₂`) hold. -/
-theorem pc5_k16384_triple80_repair_pencil_rank_and_recovery :
-    ∃ (H_pre : Matrix (Fin 1622) (Fin (16384 + 1622 + 48)) (ZMod 2))
-      (R_A₀ R_A₁ R_A₂ R_B₀ R_B₁ R_B₂ : Matrix (Fin 48) (Fin 80) (ZMod 2))
-      (r₀ r₁ r₂ : Fin (16384 + 1622 + 48) → Fin 80)
-      (pktRow : ℕ → Fin (16384 + 1622 + 48) → ZMod 2),
-      let A := pcTripleHeavyMatrix R_A₀ R_A₁ R_A₂ r₀ r₁ r₂
-      let B := pcTripleHeavyMatrix R_B₀ R_B₁ R_B₂ r₀ r₁ r₂
-      Function.Injective (fun c => (r₀ c, r₁ c, r₂ c)) ∧
-      (R_A₀ ≠ 0 ∧ R_A₁ ≠ 0 ∧ R_A₂ ≠ 0 ∧ R_B₀ ≠ 0 ∧ R_B₁ ≠ 0 ∧ R_B₂ ≠ 0) ∧
-      (∀ p : Fin 1622, pcRowSupportCard (H_pre p) = 3) ∧
-      (∀ c : Fin (16384 + 1622 + 48), pcRowSupportCard (fun p : Fin 1622 => H_pre p c) ≤ 2) ∧
-      Function.Injective (fun id : Fin (16384 + 48) => pktRow id.1) ∧
-      (∀ id < 16384 + 48, pcRowSupportCard (pktRow id) = 5) ∧
-      (∀ r ≤ 48,
-        let pktId : Fin 16384 → ℕ := fun i => if i.1 < r then 16384 + i.1 else i.1
-        Function.Injective pktId ∧
-        ∃ G_free : Matrix (Fin (16384 + 1622 + 48)) (Fin 48) (ZMod 2),
-          IsPcBinaryNullspaceBasis H_pre pktRow pktId G_free ∧
-          ((A * G_free).map Polynomial.C +
-            (Polynomial.X : (ZMod 2)[X]) • (B * G_free).map Polynomial.C).det ≠ 0 ∧
-          (r = 48 →
-            (∃ u : Fin 48 → ZMod 2, u ≠ 0 ∧ (A * G_free).mulVec u = 0) ∧
-            (∃ v : Fin 48 → ZMod 2, v ≠ 0 ∧ (B * G_free).mulVec v = 0))) ∧
-      (∀ {L : Type*} [Field L] [Algebra (ZMod 2) L]
-        {p : (ZMod 2)[X]} (_ : Irreducible p) (_ : p.natDegree = 64)
-        (θ : L) (_ : Polynomial.aeval θ p = 0),
-        (∀ src : Fin 16384 → L, ∃! D : Fin (16384 + 1622 + 48) → L,
-          IsPcValidIntermediate H_pre A B pktRow θ src D) ∧
-        (∀ r ≤ 48,
-          let pktId : Fin 16384 → ℕ := fun i => if i.1 < r then 16384 + i.1 else i.1
-          ∀ (src₁ src₂ : Fin 16384 → L) (D₁ D₂ : Fin (16384 + 1622 + 48) → L),
-            IsPcValidIntermediate H_pre A B pktRow θ src₁ D₁ →
-            IsPcValidIntermediate H_pre A B pktRow θ src₂ D₂ →
-            (∀ j : Fin 16384,
-              pcPacketEval (pktRow (pktId j)) D₁ = pcPacketEval (pktRow (pktId j)) D₂) →
-            D₁ = D₂ ∧ src₁ = src₂)) := by
-  sorry
 
 /-! ## 3. Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity -/
 
@@ -820,43 +452,61 @@ theorem nonvacuous_t32_and_t64_trace_mismatch :
       (∀ i, x i ∈ W) ∧ (∀ j, y j ∈ W) := by
   sorry
 
-/-! ## 4. Hybrid Rolling + Sticky-Tail Cauchy Overflow Singularity & Conditional Window Recovery -/
+/-! ## 4. Specified `R4` / `R6` Rolling Coefficient Rank Ceilings & Sticky-Tail Cauchy Overflow -/
 
-/-- Shift-and-reduce step in `GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x^2 + 1)` (`0x11D`). -/
-@[expose] def servalGf8Step0x11D (p a b : UInt32) : UInt32 × UInt32 × UInt32 :=
-  (if (b &&& 1) == 1 then p ^^^ a else p,
-   ((a <<< 1) &&& 0xFF) ^^^ (if (a &&& 0x80) != 0 then 0x1D else 0), b >>> 1)
+/-- General single-bank / multi-bank rolling frequency rule
+`f_r = f_bank(r / L) + (r % L) * (65535 / L)` (`v2_primitives.cpp:416-420`). -/
+@[expose] def r4FreqGeneral (L : ℕ) (f_bank : ℕ → ℕ) (repair_ord : ℕ) : ℕ :=
+  f_bank (repair_ord / L) + (repair_ord % L) * (65535 / L)
 
-/-- Multiplication in `GF(2^8)` modulo `0x11D`. -/
-@[expose] def servalGf8Mul0x11D (a b : UInt32) : UInt32 :=
-  let s1 := servalGf8Step0x11D 0 (a &&& 0xFF) (b &&& 0xFF)
-  let s2 := servalGf8Step0x11D s1.1 s1.2.1 s1.2.2; let s3 := servalGf8Step0x11D s2.1 s2.2.1 s2.2.2
-  let s4 := servalGf8Step0x11D s3.1 s3.2.1 s3.2.2; let s5 := servalGf8Step0x11D s4.1 s4.2.1 s4.2.2
-  let s6 := servalGf8Step0x11D s5.1 s5.2.1 s5.2.2; let s7 := servalGf8Step0x11D s6.1 s6.2.1 s6.2.2
-  (servalGf8Step0x11D s7.1 s7.2.1 s7.2.2).1
+/-- Production bank base-frequency schedule `base_scale * (1 + q_bank % B_period)`
+(`v2_primitives.cpp:411-414`). -/
+@[expose] def r4BankBaseFreq (base_scale B_period q_bank : ℕ) : ℕ :=
+  base_scale * (1 + q_bank % B_period)
 
-/-- Multiplication in `GF(2^16) = GF(2^8)[u] / (u^2 + u + 0x20)`. -/
-@[expose] def servalGf16Mul0x20 (a b : UInt32) : UInt32 :=
-  let a0 := a &&& 0xFF; let a1 := (a >>> 8) &&& 0xFF; let b0 := b &&& 0xFF; let b1 := (b >>> 8) &&& 0xFF
-  let p0 := servalGf8Mul0x11D a0 b0; let p1 := servalGf8Mul0x11D 0x20 (servalGf8Mul0x11D a1 b1)
-  (p0 ^^^ p1) ||| ((p0 ^^^ servalGf8Mul0x11D (a0 ^^^ a1) (b0 ^^^ b1)) <<< 8)
+/-- Production `R4`/`R6` rolling frequency `r4_freq(p, repair_ord)` (`v2_primitives.cpp:416-420`). -/
+@[expose] def r4Freq (L base_scale B_period repair_ord : ℕ) : ℕ :=
+  r4FreqGeneral L (r4BankBaseFreq base_scale B_period) repair_ord
 
-/-- Multiplication in Serval's canonical `GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000)` tower. -/
-@[expose] def servalTower32Mul (a b : UInt32) : UInt32 :=
-  let a0 := a &&& 0xFFFF; let a1 := (a >>> 16) &&& 0xFFFF; let b0 := b &&& 0xFFFF; let b1 := (b >>> 16) &&& 0xFFFF
-  let p0 := servalGf16Mul0x20 a0 b0; let p1 := servalGf16Mul0x20 0x2000 (servalGf16Mul0x20 a1 b1)
-  (p0 ^^^ p1) ||| ((p0 ^^^ servalGf16Mul0x20 (a0 ^^^ a1) (b0 ^^^ b1)) <<< 16)
+/-- General `R4`/`R6` rolling repair coefficient `c_{r, s} ∈ L_ext` (`GF(2^32)`) combining the
+cyclic `GF(2^16)` exponential `g^((f_r * (s % 65535)) % 65535)` with the `m`-term moving-window
+polynomial moment sum `∑_{i < m} a_{r, i} * (coord (s % W))^i` (`v2_primitives.cpp:473-496`). -/
+@[expose] def r4CoeffGeneral
+    {K L_ext : Type*} [CommSemiring K] [CommRing L_ext] [Algebra K L_ext]
+    (L W m : ℕ) (f_bank : ℕ → ℕ) (g : K) (coord : ℕ → K)
+    (a : ℕ → Fin m → L_ext) (r s : ℕ) : L_ext :=
+  algebraMap K L_ext (g ^ ((r4FreqGeneral L f_bank r * (s % 65535)) % 65535)) +
+    ∑ i : Fin m, a r i * algebraMap K L_ext ((coord (s % W)) ^ (i : ℕ))
 
-/-- `2 × 2` mixed recovery matrix `[a, b; (x + y₀)⁻¹, (x + y₁)⁻¹]` on two erased source packets. -/
-@[expose] noncomputable def hybridMixed2x2 {L : Type*} [Field L] (a b x y₀ y₁ : L) : Matrix (Fin 2) (Fin 2) L :=
-  Matrix.of ![![a, b], ![(x + y₀)⁻¹, (x + y₁)⁻¹]]
+/-- Production `R4`/`R6` rolling repair coefficient `r4_coeff` (`v2_primitives.cpp:473-496`). -/
+@[expose] def r4Coeff
+    {K L_ext : Type*} [CommSemiring K] [CommRing L_ext] [Algebra K L_ext]
+    (L base_scale B_period W m : ℕ) (g : K) (coord : ℕ → K)
+    (a : ℕ → Fin m → L_ext) (r s : ℕ) : L_ext :=
+  r4CoeffGeneral L W m (r4BankBaseFreq base_scale B_period) g coord a r s
 
-/-- Cleared Cauchy-orthogonality polynomial `P_z(X) = ∑_j z_j ∏_{k ≠ j} (X + y_k) ∈ L[X]`. -/
-@[expose] noncomputable def cauchyNullClearedPoly {L : Type*} [CommRing L] {e : ℕ} (z y : Fin e → L) : L[X] :=
-  ∑ j : Fin e, Polynomial.C (z j) * ∏ k ∈ Finset.univ.erase j, (Polynomial.X + Polynomial.C (y k))
+/-- `R × E` rolling repair submatrix evaluated on repair ordinals `rOrd` and source sequence
+numbers `sSeq` for an arbitrary bank-frequency schedule `f_bank`. -/
+@[expose] def r4RollingMatrixGeneral
+    {K L_ext : Type*} [CommSemiring K] [CommRing L_ext] [Algebra K L_ext]
+    {R E : ℕ} (L W m : ℕ) (f_bank : ℕ → ℕ) (g : K) (coord : ℕ → K)
+    (a : ℕ → Fin m → L_ext) (rOrd : Fin R → ℕ) (sSeq : Fin E → ℕ) :
+    Matrix (Fin R) (Fin E) L_ext :=
+  Matrix.of fun i u => r4CoeffGeneral L W m f_bank g coord a (rOrd i) (sSeq u)
 
-/-- Top-bit-separated `m × w` Cauchy overflow matrix `C_{i,j} = ((τ + rowOff i) + srcCoord j)⁻¹`. -/
-@[expose] noncomputable def topBitCauchyMatrix {L : Type*} [Field L] {m w : ℕ}
+/-- `R × E` production `R4`/`R6` rolling repair submatrix on repair ordinals `rOrd` and source
+sequence numbers `sSeq`. -/
+@[expose] def r4RollingMatrix
+    {K L_ext : Type*} [CommSemiring K] [CommRing L_ext] [Algebra K L_ext]
+    {R E : ℕ} (L base_scale B_period W m : ℕ) (g : K) (coord : ℕ → K)
+    (a : ℕ → Fin m → L_ext) (rOrd : Fin R → ℕ) (sSeq : Fin E → ℕ) :
+    Matrix (Fin R) (Fin E) L_ext :=
+  r4RollingMatrixGeneral L W m (r4BankBaseFreq base_scale B_period) g coord a rOrd sSeq
+
+/-- Top-bit-separated `m × w` Cauchy overflow matrix `C_{i,j} = ((τ + rowOff i) + srcCoord j)⁻¹`,
+modeling `x_k = 0x80000000 | k = τ + rowOff_i` and `y_s = srcCoord_j` (`v2_primitives.hpp:235-242`). -/
+@[expose] noncomputable def topBitCauchyMatrix
+    {L : Type*} [Field L] {m w : ℕ}
     (τ : L) (rowOff : Fin m → L) (srcCoord : Fin w → L) : Matrix (Fin m) (Fin w) L :=
   Matrix.of fun i j => ((τ + rowOff i) + srcCoord j)⁻¹
 
@@ -867,107 +517,316 @@ structure HybridStickyState where
   cauchy_next : ℕ
   tail_mode : Bool
 
-/-- Source-insertion state transition resetting per-endpoint counters and sticky `tail_mode`. -/
+/-- Source-insertion state transition: resets per-endpoint rolling count, Cauchy ordinal, and
+sticky `tail_mode` while preserving the global `rolling_next` bank cursor. -/
 @[expose] def hybridAddSourceStep (st : HybridStickyState) : HybridStickyState :=
   { st with endpoint_rolling_emits := 0, cauchy_next := 0, tail_mode := false }
 
-/-- Single repair-emission step: freezes `rolling_next` and emits Cauchy overflow once the
-per-endpoint rolling allowance is reached or sticky `tail_mode` / `req_tail` is active. -/
-@[expose] def hybridEmitStep (rolling_budget : ℕ) (req_tail : Bool) (st : HybridStickyState) :
+/-- Single repair-emission state transition: emits a rolling repair (`Sum.inl rolling_next`) only
+when `!tail_mode`, `!req_tail`, and `endpoint_rolling_emits < rolling_budget`; otherwise freezes
+`rolling_next`, latches `tail_mode` on `req_tail`, and emits Cauchy ordinal `Sum.inr cauchy_next`. -/
+@[expose] def hybridEmitStep
+    (rolling_budget : ℕ) (req_tail : Bool) (st : HybridStickyState) :
     HybridStickyState × (ℕ ⊕ ℕ) :=
   if !st.tail_mode && !req_tail && decide (st.endpoint_rolling_emits < rolling_budget) then
-    ({ st with rolling_next := st.rolling_next + 1, endpoint_rolling_emits := st.endpoint_rolling_emits + 1 },
+    ({ st with
+        rolling_next := st.rolling_next + 1
+        endpoint_rolling_emits := st.endpoint_rolling_emits + 1 },
      Sum.inl st.rolling_next)
   else
-    ({ st with cauchy_next := st.cauchy_next + 1, tail_mode := st.tail_mode || req_tail }, Sum.inr st.cauchy_next)
+    ({ st with
+        cauchy_next := st.cauchy_next + 1
+        tail_mode := st.tail_mode || req_tail },
+     Sum.inr st.cauchy_next)
+
+/-- State after executing `k` sequential non-tail repair emissions (`req_tail = false`). -/
+@[expose] def hybridRollingStepState (rolling_budget : ℕ) :
+    HybridStickyState → ℕ → HybridStickyState
+  | st, 0 => st
+  | st, k + 1 =>
+      (hybridEmitStep rolling_budget false (hybridRollingStepState rolling_budget st k)).1
 
 /-- Execute a burst of `m` sticky-tail repair emissions (`req_tail = true`) at a fixed endpoint. -/
-@[expose] def hybridStickyTailBurst (rolling_budget : ℕ) : HybridStickyState → ℕ → HybridStickyState
+@[expose] def hybridStickyTailBurst (rolling_budget : ℕ) :
+    HybridStickyState → ℕ → HybridStickyState
   | st, 0 => st
-  | st, m + 1 => hybridStickyTailBurst rolling_budget (hybridEmitStep rolling_budget true st).1 m
+  | st, m + 1 =>
+      hybridStickyTailBurst rolling_budget (hybridEmitStep rolling_budget true st).1 m
 
-/-- **Naive Mixed Rolling+Cauchy 2-Erasure Singularity & `GF(2^32)` Counterexample:**
-Under `x + y₀ ≠ 0` and `x + y₁ ≠ 0`, proves `det = 0 ↔ (a + b) x = a y₀ + b y₁`; for distinct
-`y₀ ≠ y₁` and `r` in `H` (`τ ∉ H`), constructs nonzero distinct rolling weights `a, b` with
-`d₁ ≠ d₂` yielding identical syndromes; and kernel-verifies the `0x11D / 0x20 / 0x2000` `GF(2^32)`
-witness (`s₀ = 4121`, `s₁ = 12791`, `x₆₀ = 0x8000003c`, `a = 0xc7d49780`, `b = 0x8ecb4d74`). -/
-theorem naive_mixed_rolling_cauchy_two_erasure_singularity {L : Type*} [Field L] [CharP L 2]
-    (H : AddSubgroup L) (τ : L) (hτ : τ ∉ H)
-    (y₀ y₁ r : L) (hy₀ : y₀ ∈ H) (hy₁ : y₁ ∈ H) (hr : r ∈ H) (hy_ne : y₀ ≠ y₁) :
-    (∀ a b x : L, x + y₀ ≠ 0 → x + y₁ ≠ 0 →
-      ((hybridMixed2x2 a b x y₀ y₁).det = 0 ↔ a * (x + y₀) = b * (x + y₁)) ∧
-      (a * (x + y₀) = b * (x + y₁) ↔ (a + b) * x = a * y₀ + b * y₁)) ∧
-    (∃ a b : L, let x := τ + r
-      a ≠ 0 ∧ b ≠ 0 ∧ a ≠ b ∧ x + y₀ ≠ 0 ∧ x + y₁ ≠ 0 ∧ (hybridMixed2x2 a b x y₀ y₁).det = 0 ∧
-      ∃ d₁ d₂ : Fin 2 → L, d₁ ≠ d₂ ∧ hybridMixed2x2 a b x y₀ y₁ *ᵥ d₁ = hybridMixed2x2 a b x y₀ y₁ *ᵥ d₂) ∧
-    ((0x8000003c : UInt32) >>> 31 = 1 ∧ (4121 : UInt32) >>> 31 = 0 ∧ (12791 : UInt32) >>> 31 = 0 ∧
-      servalTower32Mul (0x8000003c ^^^ 4121) 0xc398e5b6 = 1 ∧
-      servalTower32Mul (0x8000003c ^^^ 12791) 0x9af17028 = 1 ∧
-      servalTower32Mul 0xc7d49780 (0x8000003c ^^^ 4121) = 0x2e9124da ∧
-      servalTower32Mul 0x8ecb4d74 (0x8000003c ^^^ 12791) = 0x2e9124da ∧
-      (servalTower32Mul 0xc7d49780 0x9af17028 ^^^ servalTower32Mul 0x8ecb4d74 0xc398e5b6) = 0) := by
+/-- **Seed-Independent Single-Bank Stride-`L` Rolling Rank Ceiling (`rank ≤ m + 1`):**
+For *every* bank base-frequency function `f_bank` and *every* polynomial-moment matrix `a_{r,i}`
+(independently of PRF `code_seed` and `session_epoch`), whenever `L ∣ 65535`, `g ^ 65535 = 1`, and
+all selected rolling repair ordinals `rOrd i` belong to a single bank `q` (`rOrd i / L = q`), the
+rolling submatrix evaluated on any stride-`L` erasure sequence `s_u = s₀ + u * L` factors through
+an `(m + 1)`-dimensional intermediate space (`1` shared bank exponential vector plus `m` polynomial
+moment vectors) and therefore has rank at most `m + 1` (`≤ 5` in `R4`, `≤ 7` in `R6`). -/
+theorem r4_single_bank_equal_residue_rank_le
+    {K L_ext : Type*} [CommRing K] [Field L_ext] [Algebra K L_ext]
+    {R E : ℕ} (L W m q s₀ : ℕ) (hL : L ∣ 65535)
+    (f_bank : ℕ → ℕ) (g : K) (hg : g ^ 65535 = 1)
+    (coord : ℕ → K) (a : ℕ → Fin m → L_ext)
+    (rOrd : Fin R → ℕ) (hbank : ∀ i : Fin R, rOrd i / L = q) :
+    (r4RollingMatrixGeneral L W m f_bank g coord a rOrd
+      (fun u : Fin E => s₀ + u.1 * L)).rank ≤ m + 1 := by
   sorry
 
-/-- **Cleared-Denominator Degree Ceiling on Mixed Rolling+Cauchy Collisions:**
-For any nonzero right-nullvector `z : Fin e → L` and injective missing-source coordinates `y`,
-`P_z = cauchyNullClearedPoly z y` is nonzero of degree `≤ e - 1`, so at most `e - 1` Cauchy row
-labels `x ∉ range y` can annihilate `z` (bounding rank-advancement failures as a corollary). -/
-theorem mixed_rolling_nullvector_cauchy_bad_label_bound {L : Type*} [Field L] [CharP L 2]
-    {e : ℕ} (z y : Fin e → L) (hz : z ≠ 0) (hy : Function.Injective y) :
-    let P := cauchyNullClearedPoly z y
-    P ≠ 0 ∧ P.natDegree ≤ e - 1 ∧
-    (∀ x : L, (∀ j : Fin e, x + y j ≠ 0) → ((∑ j : Fin e, z j * (x + y j)⁻¹ = 0) ↔ P.eval x = 0)) ∧
-    (∀ B : Finset L, (∀ x ∈ B, (∀ j : Fin e, x + y j ≠ 0) ∧ ∑ j : Fin e, z j * (x + y j)⁻¹ = 0) →
-      B.card ≤ e - 1) := by
+/-- **Specified `R4`/`R6` Encoder Singularity on an Admissible Stride-`L` Streaming Schedule:**
+On an explicit admissible causal schedule — `m + 2` in-window stride-`L` erasures
+`s_u = s₀ + u * L < W` (`0 < L`, `L ∣ 65535`) followed by `m + 2` sequential non-tail rolling
+emissions from bank `q` (`st.rolling_next = q * L + j₀`, `j₀ + (m + 2) ≤ L`, within
+`rolling_budget`) — `hybridEmitStep` emits `m + 2` distinct bank-`q` rolling ordinals `rOrd`, and
+the resulting `(m + 2) × (m + 2)` repair submatrix generated by `r4RollingMatrix` has
+`rank ≤ m + 1`, `det = 0`, and a nonzero right-nullvector `M *ᵥ v = 0` for *every* `base_scale`,
+`B_period`, `coord`, and PRF moment matrix `a`. -/
+theorem r4_single_bank_admissible_schedule_singular
+    {K L_ext : Type*} [CommRing K] [Field L_ext] [Algebra K L_ext]
+    (L base_scale B_period W m q j₀ s₀ rolling_budget : ℕ)
+    (hL_pos : 0 < L) (hL : L ∣ 65535)
+    (hj : j₀ + (m + 2) ≤ L)
+    (hs_win : ∀ u : Fin (m + 2), s₀ + u.1 * L < W)
+    (st : HybridStickyState)
+    (htail : st.tail_mode = false)
+    (hstart : st.rolling_next = q * L + j₀)
+    (hbud : st.endpoint_rolling_emits + (m + 2) ≤ rolling_budget)
+    (g : K) (hg : g ^ 65535 = 1)
+    (coord : ℕ → K) (a : ℕ → Fin m → L_ext) :
+    let rOrd : Fin (m + 2) → ℕ := fun i => q * L + j₀ + i.1
+    let sSeq : Fin (m + 2) → ℕ := fun u => s₀ + u.1 * L
+    let M := r4RollingMatrix L base_scale B_period W m g coord a rOrd sSeq
+    Function.Injective rOrd ∧
+    Function.Injective sSeq ∧
+    (∀ u : Fin (m + 2), sSeq u < W) ∧
+    (∀ i : Fin (m + 2),
+      (hybridEmitStep rolling_budget false
+        (hybridRollingStepState rolling_budget st i.1)).2 = Sum.inl (rOrd i) ∧
+      rOrd i / L = q) ∧
+    M.rank ≤ m + 1 ∧
+    M.det = 0 ∧
+    (∃ v : Fin (m + 2) → L_ext, v ≠ 0 ∧ M *ᵥ v = 0) := by
   sorry
 
-/-- **Sticky-Tail Frozen-Cursor Cauchy Overflow Transition & Conditional Window Uniqueness:**
-Proves the requested-tail burst transition invariants on `HybridStickyState`, nonzero square
-top-bit Cauchy determinants (`τ ∉ H`, injective coordinates in `H`), and full-window injectivity
-(`u₁ = u₂`) from agreement on surviving symbols outside `E` (`|E| ≤ m`) and matching Cauchy rows. -/
-theorem sticky_tail_frozen_cursor_cauchy_mds_recovery {L : Type*} [Field L] [CharP L 2]
-    (H : AddSubgroup L) (τ : L) (hτ : τ ∉ H) :
-    (∀ (rolling_budget m : ℕ) (st : HybridStickyState),
-      let st' := hybridStickyTailBurst rolling_budget st m
-      st'.rolling_next = st.rolling_next ∧ st'.cauchy_next = st.cauchy_next + m ∧
-      (1 ≤ m → st'.tail_mode = true ∧
-        (hybridEmitStep rolling_budget false st').1.rolling_next = st.rolling_next ∧
-        (hybridEmitStep rolling_budget false st').2 = Sum.inr (st.cauchy_next + m) ∧
-        (hybridAddSourceStep st').tail_mode = false)) ∧
-    (∀ {e : ℕ} (rowOffE srcCoordE : Fin e → L),
-      Function.Injective rowOffE → Function.Injective srcCoordE →
-      (∀ i, rowOffE i ∈ H) → (∀ j, srcCoordE j ∈ H) →
-      (∀ i j, (τ + rowOffE i) + srcCoordE j ≠ 0) ∧ (topBitCauchyMatrix τ rowOffE srcCoordE).det ≠ 0) ∧
-    (∀ {m w : ℕ} (rowOff : Fin m → L) (srcCoord : Fin w → L),
-      Function.Injective rowOff → Function.Injective srcCoord →
-      (∀ i, rowOff i ∈ H) → (∀ j, srcCoord j ∈ H) →
-      ∀ (E : Finset (Fin w)), E.card ≤ m → ∀ (u₁ u₂ : Fin w → L), (∀ j ∉ E, u₁ j = u₂ j) →
-        topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₁ = topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₂ →
-        u₁ = u₂) := by
+/-- **Global Multi-Bank Rolling Rank Ceiling at `W = 2048` (`L = 85, B_period = 24`):**
+At Serval's `W = 2048` profile (`L = 85`, `base_scale = 1`, `B_period = 24`,
+`v2_primitives.cpp:381-389`), across *all* rolling repair ordinals `r ∈ ℕ` (spanning arbitrarily
+many banks), `r4Freq 85 1 24 r` takes at most `24 * 85 = 2040` distinct values, bounding total
+rolling rank by `2040 + m` (`≤ 2044 < 2048` for `R4`, `≤ 2046 < 2048` for `R6`) and forcing every
+`2048 × 2048` full-window rolling matrix (`m ≤ 7`) to have `det = 0`. -/
+theorem r4_w2048_global_rolling_rank_lt_window
+    {K L_ext : Type*} [CommRing K] [Field L_ext] [Algebra K L_ext]
+    (g : K) (coord : ℕ → K) :
+    (∀ {R E : ℕ} (m : ℕ) (a : ℕ → Fin m → L_ext)
+      (rOrd : Fin R → ℕ) (sSeq : Fin E → ℕ),
+      (r4RollingMatrix 85 1 24 2048 m g coord a rOrd sSeq).rank ≤ 2040 + m) ∧
+    (∀ {R : ℕ} (a4 : ℕ → Fin 4 → L_ext) (rOrd : Fin R → ℕ) (sBase : ℕ),
+      let M4 := r4RollingMatrix 85 1 24 2048 4 g coord a4 rOrd (fun u : Fin 2048 => sBase + u.1)
+      M4.rank ≤ 2044 ∧ M4.rank < 2048) ∧
+    (∀ {R : ℕ} (a6 : ℕ → Fin 6 → L_ext) (rOrd : Fin R → ℕ) (sBase : ℕ),
+      let M6 := r4RollingMatrix 85 1 24 2048 6 g coord a6 rOrd (fun u : Fin 2048 => sBase + u.1)
+      M6.rank ≤ 2046 ∧ M6.rank < 2048) ∧
+    (∀ {m : ℕ} (_hm : m ≤ 7) (a : ℕ → Fin m → L_ext)
+      (rOrd : Fin 2048 → ℕ) (sBase : ℕ),
+      (r4RollingMatrix 85 1 24 2048 m g coord a rOrd
+        (fun u : Fin 2048 => sBase + u.1)).det = 0) := by
   sorry
 
-/-- **Constructive `GF(2^32)` Non-Vacuity Witness (`|L| = 2^32`, `|H| = 2^31`, `W = 16384`):**
-Simultaneously instantiates the 2-erasure mixed rolling+Cauchy singularity (`s₀ = 4121`,
-`s₁ = 12791`), nonzero `16 × 16` sticky-tail Cauchy determinants, and conditional 16-erasure
-window uniqueness (given agreement outside `E` and matching Cauchy repair rows) over `GF(2^32)`. -/
-theorem nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail :
-    ∃ (L : Type) (_ : Field L) (_ : CharP L 2) (_ : Fintype L)
-      (H : AddSubgroup L) (_ : Fintype H) (τ : L)
-      (rowOff : Fin 16 → L) (srcCoord : Fin 16384 → L),
-      Fintype.card L = 2 ^ 32 ∧ Fintype.card H = 2 ^ 31 ∧ τ ∉ H ∧
-      Function.Injective rowOff ∧ Function.Injective srcCoord ∧
-      (∀ i, rowOff i ∈ H) ∧ (∀ j, srcCoord j ∈ H) ∧
-      (∃ a b : L,
-        let x := τ + rowOff 0
-        let y₀ := srcCoord 4121
-        let y₁ := srcCoord 12791
-        a ≠ 0 ∧ b ≠ 0 ∧ a ≠ b ∧ (hybridMixed2x2 a b x y₀ y₁).det = 0 ∧
-        ∃ d₁ d₂ : Fin 2 → L, d₁ ≠ d₂ ∧
-          hybridMixed2x2 a b x y₀ y₁ *ᵥ d₁ = hybridMixed2x2 a b x y₀ y₁ *ᵥ d₂) ∧
-      (topBitCauchyMatrix τ rowOff (fun i : Fin 16 => srcCoord ⟨i.1, Nat.lt_trans i.2 (of_decide_eq_true rfl)⟩)).det ≠ 0 ∧
-      (∀ (E : Finset (Fin 16384)), E.card ≤ 16 → ∀ u₁ u₂ : Fin 16384 → L, (∀ j ∉ E, u₁ j = u₂ j) →
-        topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₁ = topBitCauchyMatrix τ rowOff srcCoord *ᵥ u₂ →
-        u₁ = u₂) := by
+/-- **Top-Bit Cauchy Overflow Restores Full Rank (`m + 2`) on Admissible Stride-`L` Schedules
+(With Concrete `GF(2^16) ↪ GF(2^32)` `W = 2048, L = 85` `R4` Witness):**
+1. *(General Symbolic Restoration)* On the exact same admissible in-window stride-`L` erasure
+   schedule `s_u = s₀ + u * L < W` (`0 < L`) where single-bank `R4`/`R6` rolling parity is
+   deterministically singular (`rank ≤ m + 1`), latching sticky-tail Cauchy overflow
+   (`hybridStickyTailBurst`) freezes `rolling_next`, advances `cauchy_next` by `m + 2`, and — for
+   any top-bit coset shift `τ ∈ L_ext` outside `Set.range (algebraMap K L_ext)` with injective
+   `K`-valued row offsets and window coordinates — produces an `(m + 2) × (m + 2)` Cauchy overflow
+   matrix with all denominators nonzero, `det ≠ 0`, and full rank `m + 2`.
+2. *(Concrete `GF(2^16) ↪ GF(2^32)` Witness)* There exist finite fields `K` of order `65536`
+   (`GF(2^16)`) and `L_ext` of order `4294967296` (`GF(2^32)`), a nontrivial root `g ∈ K` with
+   `g ≠ 1` and `g ^ 65535 = 1`, a coset shift `τ ∉ Set.range (algebraMap K L_ext)`, and injective
+   row/window coordinates such that on the `6`-packet stride-`85` erasure set `s_u = u * 85 < 2048`,
+   single-bank `R4` rolling (`m = 4`) has `det = 0` for **every** moment matrix `a`, whereas top-bit
+   Cauchy overflow on the same `6` erasures has `det ≠ 0` and full `rank = 6`. -/
+theorem r4_cauchy_overflow_restores_full_rank :
+    (∀ {K L_ext : Type} [Field K] [Field L_ext] [CharP L_ext 2] [Algebra K L_ext]
+      (L W m s₀ rolling_budget : ℕ),
+      0 < L →
+      (∀ u : Fin (m + 2), s₀ + u.1 * L < W) →
+      ∀ (st : HybridStickyState)
+        (τ : L_ext), τ ∉ Set.range (algebraMap K L_ext) →
+      ∀ (rowOff : Fin (m + 2) → K), Function.Injective rowOff →
+      ∀ (coord : ℕ → K),
+        (∀ {x y : ℕ}, x < W → y < W → coord x = coord y → x = y) →
+        let st' := hybridStickyTailBurst rolling_budget st (m + 2)
+        let rowOffL : Fin (m + 2) → L_ext := fun i => algebraMap K L_ext (rowOff i)
+        let srcCoordL : Fin (m + 2) → L_ext :=
+          fun u => algebraMap K L_ext (coord ((s₀ + u.1 * L) % W))
+        let C := topBitCauchyMatrix τ rowOffL srcCoordL
+        st'.rolling_next = st.rolling_next ∧
+        st'.cauchy_next = st.cauchy_next + (m + 2) ∧
+        st'.tail_mode = true ∧
+        (∀ i u : Fin (m + 2), (τ + rowOffL i) + srcCoordL u ≠ 0) ∧
+        C.det ≠ 0 ∧
+        C.rank = m + 2) ∧
+    (∃ (K L_ext : Type) (_ : Field K) (_ : Fintype K)
+      (_ : Field L_ext) (_ : Fintype L_ext) (_ : CharP L_ext 2) (_ : Algebra K L_ext)
+      (g : K) (τ : L_ext) (rowOff : Fin 6 → K) (coord : ℕ → K),
+      Fintype.card K = 65536 ∧
+      Fintype.card L_ext = 4294967296 ∧
+      g ≠ 1 ∧
+      g ^ 65535 = 1 ∧
+      τ ∉ Set.range (algebraMap K L_ext) ∧
+      Function.Injective rowOff ∧
+      (∀ {x y : ℕ}, x < 2048 → y < 2048 → coord x = coord y → x = y) ∧
+      (∀ a : ℕ → Fin 4 → L_ext,
+        (r4RollingMatrix 85 1 24 2048 4 g coord a
+          (fun i : Fin 6 => i.1) (fun u : Fin 6 => u.1 * 85)).det = 0) ∧
+      (topBitCauchyMatrix τ
+        (fun i : Fin 6 => algebraMap K L_ext (rowOff i))
+        (fun u : Fin 6 => algebraMap K L_ext (coord ((u.1 * 85) % 2048)))).det ≠ 0) := by
+  sorry
+
+/-! ## 5. Sharp Width-`128` 3-Row Byte Priority Code, Involution Bound & Promoted `GF(2^32)` Row -/
+
+/-- Reciprocal node `z_j = (τ + y_j)⁻¹` for a packet coordinate `y_j ∈ H` shifted by a coset
+offset `τ ∉ H`. -/
+@[expose] noncomputable def priorityReciprocalNode {F : Type*} [Field F] (τ y : F) : F :=
+  (τ + y)⁻¹
+
+/-- `3 × n` generator matrix of the sharp width-`128` 3-row byte priority code
+(`2 ALL + 1 SCOPED`): rows `0` and `1` (`ALL`) carry `(1, z_j)` for every packet `j`, while row `2`
+(`SCOPED` / `HIGH_ONLY`) carries `z_j ^ 2` when `isHigh j = true` and `0` when
+`isHigh j = false`, where `z_j = (τ + y_j)⁻¹`. -/
+@[expose] noncomputable def priorityWidth128Generator {F : Type*} [Field F] {n : ℕ}
+    (τ : F) (y : Fin n → F) (isHigh : Fin n → Bool) : Matrix (Fin 3) (Fin n) F :=
+  Matrix.of fun r j =>
+    let z := priorityReciprocalNode τ (y j)
+    match r with
+    | ⟨0, _⟩ => 1
+    | ⟨1, _⟩ => z
+    | ⟨2, _⟩ => if isHigh j then z ^ 2 else 0
+
+/-- Arbitrary 3-row `(2 ALL + 1 SCOPED)` fixed-position generator matrix on `n` packet slots:
+given per-slot column coefficients `G : Matrix (Fin 3) (Fin n) F` and a dynamic priority mask
+`isHigh : Fin n → Bool`, rows `0` and `1` (`ALL`) apply `(G 0 j, G 1 j)` to every packet while
+row `2` (`SCOPED`) applies `G 2 j` on `HIGH` packets (`isHigh j = true`) and `0` on `LOW` packets
+(`isHigh j = false`). -/
+@[expose] def scopedThreeRowMatrix {F : Type*} [Zero F] {n : ℕ}
+    (G : Matrix (Fin 3) (Fin n) F) (isHigh : Fin n → Bool) : Matrix (Fin 3) (Fin n) F :=
+  Matrix.of fun r j =>
+    match r with
+    | ⟨0, _⟩ => G 0 j
+    | ⟨1, _⟩ => G 1 j
+    | ⟨2, _⟩ => if isHigh j then G 2 j else 0
+
+/-- Bipartite-matching (Hall-marriage) admissibility for a `k × k` repair-row vs erased-column
+minor of a 3-row `(2 ALL + 1 SCOPED)` priority code: rows `0` and `1` cover all packets, while
+row `2` covers only `HIGH` packets (`isHigh j = true`), so there exists a bijective row-to-column
+matching `σ : Equiv.Perm (Fin k)` placing every selected scoped row on a `HIGH` column. -/
+@[expose] def IsPriorityHallAdmissible {n k : ℕ}
+    (isHigh : Fin n → Bool) (rowSel : Fin k → Fin 3) (colSel : Fin k → Fin n) : Prop :=
+  ∃ σ : Equiv.Perm (Fin k), ∀ i : Fin k,
+    rowSel i = ⟨2, by decide⟩ → isHigh (colSel (σ i)) = true
+
+/-- Promoted extension-field (`GF(2^32)`) scoped tail row over base-field (`GF(2^8)`) packet
+coordinates `y : Fin U → K`: assigns `(τ + algebraMap K L (y u))⁻¹` on scoped unknowns
+(`isScoped u = true`) and `0` on unscoped unknowns (`isScoped u = false`). -/
+@[expose] noncomputable def promotedScopedRow
+    {K L : Type*} [Field K] [Field L] [Algebra K L] {U : ℕ}
+    (τ : L) (y : Fin U → K) (isScoped : Fin U → Bool) : Fin U → L :=
+  fun u => if isScoped u then (τ + algebraMap K L (y u))⁻¹ else 0
+
+/-- Vertical augmentation of an `R × U` base-field (`GF(2^8)`) repair matrix `M_prev` (lifted to
+`L`) by a single promoted extension-field (`GF(2^32)`) scoped tail row at row index `Sum.inr ()`. -/
+@[expose] noncomputable def augmentScopedRowMatrix
+    {K L : Type*} [Field K] [Field L] [Algebra K L]
+    {R U : ℕ} (M_prev : Matrix (Fin R) (Fin U) K)
+    (τ : L) (y : Fin U → K) (isScoped : Fin U → Bool) :
+    Matrix (Fin R ⊕ Unit) (Fin U) L :=
+  Matrix.of fun r u =>
+    match r with
+    | Sum.inl i => algebraMap K L (M_prev i u)
+    | Sum.inr () => promotedScopedRow τ y isScoped u
+
+/-- **Sharp Width-`128` 3-Row Byte Priority Code Nonsingularity (`2 ALL + 1 SCOPED`):**
+1. *(Symbolic Char-`2` Hyperplane Theorem)* Over any characteristic-`2` field `F` with an additive
+   subgroup `H ≤ F`, coset shift `τ ∉ H`, and injective coordinates `y : Fin n → F` landing in `H`,
+   every square `k × k` minor (`1 ≤ k ≤ 3`, and `k = 0`) of `priorityWidth128Generator τ y isHigh`
+   selected by injective `rowSel : Fin k → Fin 3` and `colSel : Fin k → Fin n` is nonsingular
+   (`det ≠ 0`) **if and only if** `IsPriorityHallAdmissible isHigh rowSel colSel` holds.
+2. *(Concrete `GF(256)` Width-`128` Instantiation)* There exists a characteristic-`2` finite field
+   `F` of order `256` (`GF(2^8)`), an index-`2` additive hyperplane `H ≤ F` of order `128`, a coset
+   shift `τ ∉ H`, and `128` distinct coordinates `y : Fin 128 → F` in `H` satisfying full
+   Hall-admissible `1×1`, `2×2`, and `3×3` minor nonsingularity across all `2^128` priority masks. -/
+theorem priority_gf256_width128_admissible_minors_nonsingular :
+    (∀ {F : Type} [Field F] [CharP F 2] {n : ℕ}
+      (H : AddSubgroup F) (τ : F), τ ∉ H →
+      ∀ (y : Fin n → F), Function.Injective y → (∀ j : Fin n, y j ∈ H) →
+      ∀ (isHigh : Fin n → Bool) (k : ℕ)
+        (rowSel : Fin k → Fin 3) (colSel : Fin k → Fin n),
+        Function.Injective rowSel → Function.Injective colSel →
+        (((priorityWidth128Generator τ y isHigh).submatrix rowSel colSel).det ≠ 0 ↔
+          IsPriorityHallAdmissible isHigh rowSel colSel)) ∧
+    (∃ (F : Type) (_ : Field F) (_ : Fintype F) (_ : CharP F 2)
+      (H : AddSubgroup F) (τ : F) (y : Fin 128 → F),
+      Fintype.card F = 256 ∧
+      Nat.card H = 128 ∧
+      τ ∉ H ∧
+      Function.Injective y ∧
+      (∀ j : Fin 128, y j ∈ H) ∧
+      ∀ (isHigh : Fin 128 → Bool) (k : ℕ)
+        (rowSel : Fin k → Fin 3) (colSel : Fin k → Fin 128),
+        Function.Injective rowSel → Function.Injective colSel →
+        (((priorityWidth128Generator τ y isHigh).submatrix rowSel colSel).det ≠ 0 ↔
+          IsPriorityHallAdmissible isHigh rowSel colSel)) := by
+  sorry
+
+/-- **Unconditional Width `≤ 2^(m - 1)` Impossibility Bound for 3-Row `(2 ALL + 1 SCOPED)` Codes:**
+Over **any** finite field `F` of cardinality `2^m` (`m ≥ 2`), if an arbitrary 3-row
+`(2 ALL + 1 SCOPED)` fixed-position generator `G : Matrix (Fin 3) (Fin n) F` satisfies nonsingular
+recovery on every Hall-admissible `1×1`, `2×2`, and `3×3` minor across dynamic priority assignments
+`isHigh : Fin n → Bool`, then `n ≤ 2^(m - 1)`. In particular, over `GF(256)` (`m = 8`), no 3-row
+`(2 ALL + 1 SCOPED)` byte code can exceed width `128`, proving `priorityWidth128Generator` is
+strictly sharp. -/
+theorem priority_two_all_one_scoped_width_le_half_card
+    {F : Type*} [Field F] [Fintype F]
+    (m n : ℕ) (hm : 2 ≤ m) (hcard : Fintype.card F = 2 ^ m)
+    (G : Matrix (Fin 3) (Fin n) F)
+    (hHall : ∀ (isHigh : Fin n → Bool) (k : ℕ)
+      (rowSel : Fin k → Fin 3) (colSel : Fin k → Fin n),
+      Function.Injective rowSel →
+      Function.Injective colSel →
+      IsPriorityHallAdmissible isHigh rowSel colSel →
+      ((scopedThreeRowMatrix G isHigh).submatrix rowSel colSel).det ≠ 0) :
+    n ≤ 2 ^ (m - 1) := by
+  sorry
+
+/-- **Promoted `GF(2^32)` Scoped Tail Row Strict Rank Increment (`deg ≤ 3 < 4 ≤ deg minpoly_K τ`):**
+Let `M_prev : Matrix (Fin R) (Fin U) K` be an `R × U` base-field (`GF(2^8)`) repair matrix, let
+`τ : L` be an extension-field shift (`τ = x_tail + B ∈ GF(2^32)`) whose minimal polynomial over `K`
+has degree at least `4`, and let `w : Fin U → K` be a base-field right-nullvector (`M_prev *ᵥ w = 0`)
+supported on a set `S` of at most `4` scoped unknowns (`S.card ≤ 4`, `∀ u ∈ S, isScoped u = true`,
+`∀ u ∉ S, w u = 0`) containing at least one nonzero entry (`u₀ ∈ S`, `w u₀ ≠ 0`) with distinct
+intra-block coordinates (`Set.InjOn y S`). Then:
+1. Every promoted denominator `τ + algebraMap K L (y u)` is nonzero (`u : Fin U`);
+2. The promoted scoped tail row `promotedScopedRow τ y isScoped` pairs to a nonzero scalar against
+   the lifted nullvector `w_L u = algebraMap K L (w u)`; and
+3. Augmenting `M_prev` by that single promoted scoped tail row strictly increases matrix rank over
+   `L`: `(augmentScopedRowMatrix M_prev τ y isScoped).rank = (M_prev.map (algebraMap K L)).rank + 1`. -/
+theorem promoted_gf32_scoped_tail_row_rank_increment
+    {K L : Type*} [Field K] [Field L] [Algebra K L]
+    {R U : ℕ} (M_prev : Matrix (Fin R) (Fin U) K)
+    (τ : L) (hτ_deg : 4 ≤ (minpoly K τ).natDegree)
+    (y : Fin U → K) (isScoped : Fin U → Bool)
+    (w : Fin U → K) (hw_null : M_prev *ᵥ w = 0)
+    (S : Finset (Fin U)) (hS_card : S.card ≤ 4)
+    (hS_scoped : ∀ u ∈ S, isScoped u = true)
+    (hw_supp : ∀ u : Fin U, u ∉ S → w u = 0)
+    (hy_inj : Set.InjOn y (S : Set (Fin U)))
+    (u₀ : Fin U) (hu₀_mem : u₀ ∈ S) (hw_u₀ : w u₀ ≠ 0) :
+    let w_L : Fin U → L := fun u => algebraMap K L (w u)
+    let r_prom : Fin U → L := promotedScopedRow τ y isScoped
+    (∀ u : Fin U, τ + algebraMap K L (y u) ≠ 0) ∧
+    dotProduct r_prom w_L ≠ 0 ∧
+    (augmentScopedRowMatrix M_prev τ y isScoped).rank =
+      (M_prev.map (algebraMap K L)).rank + 1 := by
   sorry
 
 end ServalV2Bounds

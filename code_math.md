@@ -8,7 +8,7 @@ This document maps the mathematical structures and streaming algorithms in **[ma
 3. [32-Bit Artin–Schreier Tower & Cryptographic PRF Primitives](#3-32-bit-artinschreier-tower--cryptographic-prf-primitives)
 4. [Streaming Engines (`R4` + Cauchy Overflow, `M2-DEC`, `T32`, Priority `UEP`)](#4-streaming-engines-r4--cauchy-overflow-m2-dec-t32-priority-uep)
 5. [Multi-ISA SIMD Kernel Tables (`9` Core Slots + `17` Stream Leaves)](#5-multi-isa-simd-kernel-tables-9-core-slots--17-stream-leaves)
-6. [Source Layout, Verification Tests & `31`-Theorem Lean 4 Map](#6-source-layout-verification-tests--31-theorem-lean-4-map)
+6. [Source Layout, Verification Tests & `29`-Theorem Lean 4 Map](#6-source-layout-verification-tests--29-theorem-lean-4-map)
 
 ---
 
@@ -131,7 +131,7 @@ Every SIMD translation unit is compiled in strict per-TU isolation ([`cmake/nati
 
 ---
 
-## 6. Source Layout, Verification Tests & `31`-Theorem Lean 4 Map
+## 6. Source Layout, Verification Tests & `29`-Theorem Lean 4 Map
 
 | Directory / File | Contents & Verification Role |
 | :--- | :--- |
@@ -142,4 +142,4 @@ Every SIMD translation unit is compiled in strict per-TU isolation ([`cmake/nati
 | `tests/test_*.cpp`, `tests/test_abi_c99.c`, `tests/audit_isa.py` | Configuration-dependent CTest suite (`10` C++ verification binaries + `1..3` C99 ABI targets = `13` default CTests covering tower algebra, cross-ISA kernel parity, headers, C99/C++20 ABI, adversarial inputs, frozen-window Cauchy/tail recovery, differential fuzzing, and namespace coexistence; `+3` `fuzz_*_smoke` targets when `SERVAL_BUILD_FUZZERS=ON`) + ELF/ISA/spill/ABI auditor. |
 | `fuzz/fuzz_{stream,headers,c_api}.cpp` | 3 Clang `libFuzzer + ASan + UBSan` targets (`cmake/fuzz.cmake`) covering stateful streaming, malformed wire headers/CRC-16, and C99/C++20 batch & option contracts. |
 | `bindings/{rust,go,python}/` | Self-contained Rust (`serval` / `serval-sys`), Go (`cgo`), and Python (`ctypes` PEP 3118 buffer-protocol) bindings with zero native codec allocations after handle creation. |
-| `proofs/serval_v2_bounds/` | **`31` machine-checked Lean 4 theorems** (`RatelessMdsBound.lean` `8`, `MatrixPencil.lean` `11`, `ShiftedCauchy.lean` `8`, `HybridRollingCauchy.lean` `4`) + `AxiomAudit.lean` ([Ch. 4](docs/math/10-serval-v2-formal-proofs.md)). |
+| `proofs/serval_v2_bounds/` | **`29` machine-checked Lean 4 theorems** (`RatelessMdsBound.lean` `8`, `MatrixPencil.lean` `6`, `ShiftedCauchy.lean` `8`, `R4RollingBounds.lean` `4`, `PriorityWidth128.lean` `3`) + `AxiomAudit.lean` ([Ch. 4](docs/math/10-serval-v2-formal-proofs.md)). |

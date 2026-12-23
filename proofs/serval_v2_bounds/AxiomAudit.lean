@@ -10,26 +10,26 @@ public meta section
 
 Verifies at compile time across `Challenge`, `Solution`, `comparator.json`, `formalization.yaml`,
 and all `ServalV2Bounds` modules:
-1. `Challenge` (`<= 1,000` physical lines, `<= 102,400` bytes) imports only `Init` / `Mathlib.*`
-   and contains `0` definition `sorry`s, custom axioms, opaques, unsafe declarations, or
-   compiler-trust reductions.
-2. Every one of the `31` advertised public theorems exists as `ConstantInfo.thmInfo` in both
+1. `Challenge` (`<= 950` physical lines, well below Palomar's `1,000`-line hard cap, `<= 102,400` B)
+   imports only `Init` / `Mathlib.*` and contains `0` definition `sorry`s, custom axioms, opaques,
+   unsafe declarations, or compiler-trust reductions.
+2. Every one of the `29` advertised public theorems exists as `ConstantInfo.thmInfo` in both
    `Challenge` and `Solution` with identical universe parameters and kernel/meta definitionally
    equal types (`isDefEq`), synchronized with both `comparator.json` and `formalization.yaml`, and
    every `Challenge` domain definition is definitionally equal to its `Solution` counterpart.
-3. Transitive axioms (`Lean.collectAxioms`) of all `31` `Solution` theorems lie strictly within
+3. Transitive axioms (`Lean.collectAxioms`) of all `29` `Solution` theorems lie strictly within
    `{propext, Quot.sound, Classical.choice}`.
 4. Full project-module scan across `ServalV2Bounds*`, `Solution`, and `AxiomAudit` — inspecting
    every constant type **and** every definition/theorem body via `ci.value? (allowOpaque := true)`
    (with a compile-time negative self-test on an unadvertised theorem body) — finds `0` custom
    axioms, `0` opaques, `0` unsafe declarations, `0` `sorryAx`, `0` `Lean.ofReduceBool`,
    `0` `Lean.trustCompiler`, and `0` vacuous `True` theorems.
-5. Witness declaration and syntactic structure validation: confirms that the `4` witness theorems
-   (`rateless_constant_read_mds_tight_witness`, `nonvacuous_pc6_binary_pencil_48_deg64`,
-   `nonvacuous_t32_and_t64_trace_mismatch`,
-   `nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail`) are proved existential propositions
-   referencing their expected domain symbols (while semantic non-degeneracy is established by their
-   kernel-checked theorem statements and proof bodies).
+5. Witness declaration and syntactic structure validation across **all 5 pillars** (`5 / 5`):
+   confirms that `rateless_constant_read_mds_tight_witness`,
+   `nonvacuous_pc6_binary_pencil_48_deg64`, `nonvacuous_t32_and_t64_trace_mismatch`,
+   `r4_cauchy_overflow_restores_full_rank`, and
+   `priority_gf256_width128_admissible_minors_nonsingular` carry proved existential non-vacuity
+   propositions referencing their expected domain symbols.
 -/
 
 namespace ServalV2Bounds.AxiomAudit
@@ -51,11 +51,6 @@ private def advertisedTheorems : List Name := [
   `ServalV2Bounds.krylov_reduced_pencil_det_ne_zero,
   `ServalV2Bounds.pc6_binary_pencil_48_deg64_nonsingular_iff,
   `ServalV2Bounds.nonvacuous_pc6_binary_pencil_48_deg64,
-  `ServalV2Bounds.pc_two_stage_unique_recovery_iff,
-  `ServalV2Bounds.pc_singular_b_krylov_schedule_rank_and_recovery,
-  `ServalV2Bounds.pc6_k1024_latin67_repair_pencil_rank_and_recovery,
-  `ServalV2Bounds.pc5_k4096_latin87_repair_pencil_rank_and_recovery,
-  `ServalV2Bounds.pc5_k16384_triple80_repair_pencil_rank_and_recovery,
   `ServalV2Bounds.masked_shifted_cauchy_clearing_identity,
   `ServalV2Bounds.masked_shifted_cauchy_det_ne_zero_of_lt_natDegree,
   `ServalV2Bounds.masked_shifted_cauchy_det_ne_zero_of_trace_mismatch,
@@ -64,10 +59,13 @@ private def advertisedTheorems : List Name := [
   `ServalV2Bounds.t64_four_hole_critical_deg8_cleared_polys,
   `ServalV2Bounds.t64_four_hole_critical_deg8_nonsingular,
   `ServalV2Bounds.nonvacuous_t32_and_t64_trace_mismatch,
-  `ServalV2Bounds.naive_mixed_rolling_cauchy_two_erasure_singularity,
-  `ServalV2Bounds.mixed_rolling_nullvector_cauchy_bad_label_bound,
-  `ServalV2Bounds.sticky_tail_frozen_cursor_cauchy_mds_recovery,
-  `ServalV2Bounds.nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail
+  `ServalV2Bounds.r4_single_bank_equal_residue_rank_le,
+  `ServalV2Bounds.r4_single_bank_admissible_schedule_singular,
+  `ServalV2Bounds.r4_w2048_global_rolling_rank_lt_window,
+  `ServalV2Bounds.r4_cauchy_overflow_restores_full_rank,
+  `ServalV2Bounds.priority_gf256_width128_admissible_minors_nonsingular,
+  `ServalV2Bounds.priority_two_all_one_scoped_width_le_half_card,
+  `ServalV2Bounds.promoted_gf32_scoped_tail_row_rank_increment
 ]
 
 private def nonVacuityWitnesses : List (Name × List Name) := [
@@ -77,8 +75,11 @@ private def nonVacuityWitnesses : List (Name × List Name) := [
    [`Irreducible, `Matrix.det]),
   (`ServalV2Bounds.nonvacuous_t32_and_t64_trace_mismatch,
    [`minpoly, `Function.Injective]),
-  (`ServalV2Bounds.nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail,
-   [`ServalV2Bounds.hybridMixed2x2, `ServalV2Bounds.topBitCauchyMatrix])
+  (`ServalV2Bounds.r4_cauchy_overflow_restores_full_rank,
+   [`ServalV2Bounds.r4RollingMatrix, `ServalV2Bounds.topBitCauchyMatrix,
+    `ServalV2Bounds.hybridStickyTailBurst]),
+  (`ServalV2Bounds.priority_gf256_width128_admissible_minors_nonsingular,
+   [`ServalV2Bounds.priorityWidth128Generator, `ServalV2Bounds.IsPriorityHallAdmissible])
 ]
 
 private def permittedAxioms : List Name := [
@@ -102,9 +103,13 @@ private def isAllowedChallengeImport (m : Name) : Bool :=
   let s := m.toString
   s == "Init" || s.startsWith "Init." || s == "Mathlib" || s.startsWith "Mathlib."
 
-private def isExistentialProp (e : Expr) : Bool :=
+private def hasExistentialWitness (e : Expr) : Bool :=
   match e.consumeMData with
   | .app (.app (.const ``Exists _) _) _ => true
+  | .app (.app (.const ``And _) _) rhs =>
+    match rhs.consumeMData with
+    | .app (.app (.const ``Exists _) _) _ => true
+    | _ => false
   | _ => false
 
 private def countPhysicalLines (s : String) : Nat :=
@@ -146,8 +151,8 @@ private def auditConstantClean (modName : Name) (ci : ConstantInfo) : CommandEla
     return false
 
 elab "#run_serval_streaming_axiom_audit" : command => do
-  if advertisedTheorems.length != 31 || advertisedTheorems.eraseDups.length != 31 then
-    throwError "AxiomAudit: expected 31 unique advertised theorems"
+  if advertisedTheorems.length != 29 || advertisedTheorems.eraseDups.length != 29 then
+    throwError "AxiomAudit: expected 29 unique advertised theorems"
 
   -- Self-test: ensure `auditConstantClean` rejects forbidden refs inside an unadvertised `.thmInfo` body
   let fakeBadThm : ConstantInfo := .thmInfo {
@@ -168,8 +173,8 @@ elab "#run_serval_streaming_axiom_audit" : command => do
   let challBytes ← liftIO (IO.FS.readBinFile "Challenge.lean")
   let challText ← liftIO (IO.FS.readFile "Challenge.lean")
   let challLines := countPhysicalLines challText
-  if challLines > 1000 || challBytes.size > 102400 then
-    throwError "AxiomAudit: Challenge.lean ({challLines} lines, {challBytes.size} B) exceeds 1000 lines / 102400 B"
+  if challLines > 950 || challBytes.size > 102400 then
+    throwError "AxiomAudit: Challenge.lean ({challLines} lines, {challBytes.size} B) exceeds 950 lines / 102400 B"
 
   let compRaw ← liftIO (IO.FS.readFile "comparator.json")
   let .ok compJson := Json.parse compRaw
@@ -257,8 +262,8 @@ elab "#run_serval_streaming_axiom_audit" : command => do
   for (wName, reqSyms) in nonVacuityWitnesses do
     let some (ConstantInfo.thmInfo wv) := envSol.find? wName
       | throwError "AxiomAudit: missing non-vacuity witness '{wName}'"
-    if !isExistentialProp wv.type then
-      throwError "AxiomAudit: non-vacuity witness '{wName}' must be an existential proposition"
+    if !hasExistentialWitness wv.type then
+      throwError "AxiomAudit: non-vacuity witness '{wName}' must carry an existential witness proposition"
     let usedType := wv.type.getUsedConstants
     for req in reqSyms do
       if !usedType.contains req then
@@ -279,12 +284,12 @@ elab "#run_serval_streaming_axiom_audit" : command => do
   for (_, ci) in envSelf.constants.map₂.toList do
     if (← auditConstantClean `AxiomAudit ci) then
       scannedThmBodies := scannedThmBodies + 1
-  if scannedMods < 6 then
-    throwError "AxiomAudit: expected >= 6 project modules scanned, got {scannedMods}"
-  if scannedThmBodies < 200 then
-    throwError "AxiomAudit: expected >= 200 theorem bodies scanned with allowOpaque := true, got {scannedThmBodies}"
+  if scannedMods < 7 then
+    throwError "AxiomAudit: expected >= 7 project modules scanned, got {scannedMods}"
+  if scannedThmBodies < 300 then
+    throwError "AxiomAudit: expected >= 300 theorem bodies scanned with allowOpaque := true, got {scannedThmBodies}"
 
-  logInfo m!"AxiomAudit PASS: 31/31 theorems isDefEq (Challenge == Solution, JSON/YAML synced), {chalDefsChecked} Challenge defs sorry-free & isDefEq, 4/4 witness declarations structurally validated, {scannedMods} project modules & {scannedThmBodies} theorem bodies scanned (axioms <= \{propext, Quot.sound, Classical.choice}, 0 sorryAx/ofReduceBool/trustCompiler)."
+  logInfo m!"AxiomAudit PASS: 29/29 theorems isDefEq (Challenge == Solution, JSON/YAML synced), {chalDefsChecked} Challenge defs sorry-free & isDefEq, 5/5 witness declarations structurally validated, {scannedMods} project modules & {scannedThmBodies} theorem bodies scanned (axioms <= \{propext, Quot.sound, Classical.choice}, 0 sorryAx/ofReduceBool/trustCompiler)."
 
 #run_serval_streaming_axiom_audit
 

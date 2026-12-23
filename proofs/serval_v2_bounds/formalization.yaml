@@ -4,47 +4,51 @@ version: "v0.4"
 project:
   name: "ServalV2Bounds"
   description: >-
-    Machine-checked algebraic and combinatorial bounds (31 machine-checked
-    theorems across four pillars) in Lean 4 and Mathlib developed alongside the
-    Serval causal sliding-window streaming erasure-coding library (including
-    historical PC6/PC5 block-pencil and T64 design models). Establishes:
-    (1) the double-counting impossibility bound
-    R * C(K - 1, d) <= (K + t - 1) * C(M, d) on constant-read low-RAM rateless
-    MDS codes storing M packet-sized cells (1 <= K, K - 1 <= M) where every
-    repair symbol reads a fixed, non-adaptive support of size <= d and every
-    (K + t)-element received repair subset is injective on the K-symbol source
-    message—proved for both linear codes over arbitrary fields (with an explicit
-    floor-division theorem when d <= K - 1 and four +0-overhead integer ceilings
-    2003, 6556, 26626, 123871) and possibly nonlinear codes over finite
-    alphabets with |alpha| > 1, plus a non-identity GF(2) shear-encoder equality
-    witness (enc(x) = (x_0 + x_1, x_1)); (2) degree-D matrix-pencil
-    non-vanishing theorems over field extensions L/F (D > m) and roots of
-    irreducible p in F[X] (deg p > m), rectangular r x f minor-rank preservation
-    (f < D), Krylov companion nonsingularity det(theta I_f + T) != 0, and
-    specializations to historical PC6/PC5 binary block-pencil design models
-    (Stage-1 GF(2) sparse-kernel basis G_free of width f <= 48, degree-64
-    irreducible root theta, conditional pairwise block/source uniqueness under
-    full GF(2)[X] column rank or invertible singular-B' + Krylov reduction
-    certificates, and deterministic Latin-67, Latin-87, and Triple-80
-    constructions proving total unique systematic encoding and +0-overhead
-    recovery on 49 prescribed prefix-replacement schedules); (3) masked
-    shifted-Cauchy denominator-clearing and sub-leading trace-mismatch
-    nonsingularity theorems over [K(T) : K] = D >= 2, proving characteristic-2
-    body-matrix nonsingularity across all 30 causal staircase masks of shipped
-    T32 (1 <= e <= 3, D = 4) and all three critical degree-8 four-hole masks of
+    Machine-checked algebraic and combinatorial bounds (29 theorems across five
+    pillars) in Lean 4 and Mathlib for the Serval causal sliding-window
+    streaming erasure-coding architecture. Establishes: (1) the double-counting
+    impossibility bound R * C(K - 1, d) <= (K + t - 1) * C(M, d) on
+    constant-read low-RAM rateless MDS codes storing M packet-sized cells
+    (1 <= K, K - 1 <= M) where every repair symbol reads a fixed, non-adaptive
+    support of size <= d and every (K + t)-element received repair subset is
+    injective on the K-symbol source message—proved for both linear codes over
+    arbitrary fields (with an explicit floor-division ceiling when d <= K - 1
+    and four +0-overhead integer ceilings 2003, 6556, 26626, 123871) and
+    possibly nonlinear codes over finite alphabets with |alpha| > 1, plus a
+    non-identity GF(2) shear-encoder tightness witness enc(x) = (x_0 + x_1, x_1);
+    (2) degree-D matrix-pencil non-vanishing theorems over field extensions L/F
+    (D > m) and roots of irreducible p in F[X] (deg p > m), rectangular r x f
+    minor-rank preservation (f < D), Krylov companion nonsingularity
+    det(theta I_f + T) != 0, binary f <= 48 degree-64 specialization, and a
+    finite GF(2^64) primitive-element witness; (3) masked shifted-Cauchy
+    denominator-clearing and sub-leading trace-mismatch nonsingularity theorems
+    over [K(T) : K] = D >= 2, proving characteristic-2 body-matrix
+    nonsingularity across all 30 causal staircase masks of shipped T32
+    (1 <= e <= 3, D = 4) and all three critical degree-8 four-hole masks of
     historical T64 (e = 4, D = 8) under separately injective row and column
     label families inside an additive subgroup W < K avoiding
-    (minpoly K T).coeff (D - 1); and (4) hybrid rolling + sticky-tail Cauchy
-    overflow theorems for unified streaming Serval, proving the guarded
-    characteristic-2 Mobius pole equivalence (under x + y_0 != 0, x + y_1 != 0),
-    existential nonzero distinct rolling weights collapsing top-bit-separated
-    2 x 2 mixed systems for distinct y_0 != y_1 in H (plus pure kernel reduction
-    of the 0x11D/0x20/0x2000 GF(2^32) counterexample), the degree-(e - 1)
-    cleared-denominator bound on Cauchy labels annihilating a fixed nonzero
-    vector z, requested-tail sticky-latch transition invariants on
-    HybridStickyState, and conditional full-window injectivity (u_1 = u_2) from
-    agreement on surviving source symbols outside E (|E| <= m) and matching
-    top-bit-separated Cauchy overflow observations.
+    (minpoly K T).coeff (D - 1), plus GF(2^8) normal-basis witnesses;
+    (4) exact structural rank ceilings and recovery restoration for Serval's
+    specified R4/R6 rolling-window coefficient generator
+    c_{r,s} = g^((f_r * (s % 65535)) % 65535) + sum_{i < m} a_{r,i} (coord (s % W))^i
+    with f_r = f_bank(r / L) + (r % L) * (65535 / L), proving seed-independent
+    rank <= m + 1 on single-bank stride-L erasures whenever L | 65535 and
+    g^65535 = 1, deterministic singularity (det = 0 and nonzero right
+    nullvector) on an explicit admissible causal (m + 2)-packet schedule for
+    every moment matrix a, global rolling rank <= 2040 + m < 2048 at W = 2048,
+    L = 85, B_period = 24 across all rolling ordinals (<= 2044 for R4, <= 2046
+    for R6), and full-rank (m + 2) restoration via sticky-tail top-bit Cauchy
+    overflow (with an explicit GF(2^16) -> GF(2^32) witness at W = 2048, L = 85,
+    m = 4); and (5) purely symbolic characteristic-2 hyperplane nonsingularity
+    (det != 0 <-> IsPriorityHallAdmissible) for the sharp width-128 3-row
+    (2 ALL + 1 SCOPED) byte priority code (1, z_j, z_j^2) / (1, z_j, 0) with
+    z_j = (tau + y_j)^{-1} (instantiated at |F| = 256, |H| = 128), a matching
+    unconditional width <= 2^(m - 1) impossibility bound via a fixed-point-free
+    involution over projective lines for arbitrary 3-row (2 ALL + 1 SCOPED)
+    linear codes over any finite field of size 2^m (m >= 2), and strict +1
+    matrix-rank increment of a single promoted GF(2^32) scoped tail row on any
+    GF(2^8) nullvector supported on <= 4 scoped unknowns with distinct
+    coordinates.
   authors:
     - "Christopher Taylor"
   license: "Apache-2.0"
@@ -56,19 +60,20 @@ classification:
   msc2020: ["94B05", "15A15", "12E20", "05D05", "68P30"]
 
 sources:
-  - title: "Serval Constant-Read Rateless MDS Impossibility Bounds, Degree-D Matrix Pencils, Shifted-Cauchy Trace-Mismatch Nonsingularity, and Hybrid Rolling+Cauchy Overflow Theorems"
+  - title: "Serval Constant-Read Rateless MDS Impossibility Bounds, Degree-D Matrix Pencils, Shifted-Cauchy Trace-Mismatch Nonsingularity, Specified R4/R6 Rolling Rank Ceilings, and Sharp Width-128 Priority Code Theorems"
     authors:
       - "Christopher Taylor"
     type: "original-proof"
     relationship: "other"
     note: >-
-      Machine-checked Lean 4 formalization (31 theorems, distinguishing primary
-      theorems from numerical anchor specializations, corollaries, and
-      non-vacuity witnesses) of constant-read rateless MDS impossibility bounds,
-      degree-D matrix-pencil non-vanishing and historical PC6/PC5 block-pencil
-      theorems, masked shifted-Cauchy trace-mismatch nonsingularity theorems
-      (T32 and historical T64), and hybrid rolling + sticky-tail Cauchy overflow
-      singularity and conditional recovery theorems.
+      Machine-checked Lean 4 formalization (29 theorems across five modules,
+      with zero sorrys outside Challenge.lean and zero native_decide) of
+      constant-read rateless MDS impossibility bounds, degree-D matrix-pencil
+      non-vanishing theorems, masked shifted-Cauchy trace-mismatch
+      nonsingularity theorems (T32 and historical T64), specified R4/R6
+      rolling-window coefficient rank ceilings and sticky-tail Cauchy overflow
+      restoration, and sharp width-128 3-row byte priority code nonsingularity,
+      involution optimality, and promoted GF(2^32) scoped tail rank increment.
     license: "Apache-2.0"
     author_endorsement: "participated"
   - title: "Serval: Causal Sliding-Window Streaming Erasure Codes"
@@ -79,10 +84,11 @@ sources:
     location: "https://github.com/catid/serval"
     relationship: "background"
     note: >-
-      Upstream BSD-3-Clause C++ repository for the unified Serval causal
-      sliding-window streaming erasure-coding library (shipping R4, T32, and
-      sticky-tail GF(2^32) Cauchy overflow; PC6/PC5 and T64 in Pillars 2-3
-      correspond to historical block-pencil and degree-8 design models).
+      Upstream BSD-3-Clause C++ repository for the Serval causal sliding-window
+      streaming erasure-coding library (shipping R4/R6 rolling parity with
+      sticky-tail GF(2^32) Cauchy overflow in v2_primitives.cpp, T32 shifted
+      Cauchy parity, and UEP priority streaming with promoted GF(2^32) scoped
+      tail repair).
     license: "BSD-3-Clause"
     author_endorsement: "participated"
 
@@ -90,53 +96,51 @@ related_formalizations: []
 
 status:
   scope: >-
-    Formalizes all 31 advertised declarations (40 domain definitions with zero
-    definition holes, 31 proved theorems with zero sorrys outside Challenge.lean
+    Formalizes all 29 advertised theorem declarations and all public domain
+    definitions (with zero definition holes, zero sorrys outside Challenge.lean,
     and zero native_decide) under standard Lean axioms (propext, Quot.sound,
     Classical.choice):
     (1) linear (over arbitrary fields F) and possibly nonlinear (over finite
     alphabets with |alpha| > 1) constant-read rateless MDS bounds
     R * C(K - 1, d) <= (K + t - 1) * C(M, d) under fixed non-adaptive support
-    size |(supp r)| <= d, 1 <= K, K - 1 <= M, and injectivity on every
-    (K + t)-element received repair subset; the linear floor-division theorem
-    for d <= K - 1; four +0-overhead (t = 0) numerical ceiling specializations;
-    and a tight GF(2) witness using a non-identity shear encoder
-    enc(x) = (x_0 + x_1, x_1);
+    size <= d, 1 <= K, K - 1 <= M, and injectivity on every (K + t)-element
+    received repair subset; the linear floor-division theorem for d <= K - 1;
+    four +0-overhead (t = 0) numerical ceiling specializations; and a tight
+    GF(2) witness using enc(x) = (x_0 + x_1, x_1);
     (2) square minpoly (L/F field extension, m < deg minpoly_F(theta)) and
     irreducible-polynomial (nontrivial commutative F-algebra L, root theta of
     irreducible p with m < deg p) matrix-pencil determinant equivalences,
     rectangular r x f full-column-rank minor equivalence for
     f < deg minpoly_F(theta), Krylov companion nonsingularity
     det(theta I_f + T) != 0 for f < deg p, binary f <= 48 degree-64
-    specialization and finite GF(2^64) witness, conditional pairwise block/source
-    uniqueness (D_1 = D_2 and src_1 = src_2) for historical PC6/PC5 two-stage
-    (K, s, 48) systems given a Stage-1 GF(2) sparse-kernel basis G_free
-    (f <= 48), degree-64 irreducible root theta in Field L, and either a nonzero
-    f x f GF(2)[X] repair-pencil minor or an invertible singular-B' + Krylov
-    block-upper-triangular reduction certificate, plus deterministic 3-bucket
-    Latin-67 (K = 1024), Latin-87 (K = 4096), and Triple-80 (K = 16384)
-    constructions proving total unique systematic encoding and +0-overhead
-    recovery across 49 prescribed prefix-replacement schedules (0 <= r <= 48);
+    specialization, and finite GF(2^64) witness;
     (3) general masked shifted-Cauchy clearing identity, sub-degree (P_M != 0,
     deg P_M < D) and critical-degree (deg P_M = D) trace-mismatch criteria,
     symbolic characterizations and characteristic-2 nonsingularity across all 30
     shipped T32 causal staircase body masks (1 <= e <= 3, D = 4) and all three
     historical T64 critical degree-8 4-hole masks (e = 4, D = 8) under
     separately injective x, y in an additive subgroup W < K avoiding
-    (minpoly K T).coeff (D - 1), and GF(2^8) normal-basis witnesses; and
-    (4) guarded characteristic-2 Mobius pole equivalence (det = 0 <->
-    (a + b) x = a y_0 + b y_1 under x + y_0 != 0 and x + y_1 != 0), existential
-    nonzero distinct rolling weights collapsing top-bit-separated 2 x 2 mixed
-    matrices for distinct y_0 != y_1 in H (x = tau + r, tau notin H, r in H),
-    pure kernel reduction of the canonical 0x11D/0x20/0x2000 GF(2^32) witness
-    (s_0 = 4121, s_1 = 12791, x_60 = 0x8000003c), the degree-(e - 1) cleared
-    bound on Cauchy labels outside range(y) annihilating a fixed nonzero vector
-    z, requested-tail burst transition invariants on HybridStickyState,
-    non-vanishing square top-bit Cauchy determinants, conditional full-window
-    injectivity (u_1 = u_2) given agreement on surviving source symbols outside
-    E (|E| <= m) and matching Cauchy repair observations across injective
-    rowOff and srcCoord in H, and a GaloisField 2 32 (|L| = 2^32, |H| = 2^31,
-    W = 16384) witness.
+    (minpoly K T).coeff (D - 1), and GF(2^8) normal-basis witnesses;
+    (4) seed-independent rank <= m + 1 for single-bank submatrices of the
+    specified r4CoeffGeneral generator on stride-L erasures s_u = s_0 + u * L
+    when L | 65535 and g^65535 = 1, explicit admissible causal (m + 2)-packet
+    schedule singularity (rank <= m + 1, det = 0, nonzero right nullvector) for
+    r4RollingMatrix across all PRF moment matrices a, global W = 2048 (L = 85,
+    base_scale = 1, B_period = 24) rolling rank <= 2040 + m across all repair
+    ordinals (<= 2044 < 2048 for R4, <= 2046 < 2048 for R6, forcing det = 0 on
+    every 2048 x 2048 full-window rolling matrix for m <= 7), and sticky-tail
+    top-bit Cauchy overflow full-rank (m + 2) restoration on the same in-window
+    stride-L schedule together with a concrete GF(2^16) -> GF(2^32) witness
+    (|K| = 65536, |L_ext| = 2^32, g != 1, g^65535 = 1); and
+    (5) symbolic characteristic-2 hyperplane nonsingularity equivalence
+    (det != 0 <-> IsPriorityHallAdmissible) for all k x k minors (k <= 3) of
+    priorityWidth128Generator plus concrete |F| = 256, |H| = 128 instantiation,
+    unconditional width n <= 2^(m - 1) impossibility for arbitrary 3-row
+    (2 ALL + 1 SCOPED) fixed-position linear codes over any finite field F of
+    cardinality 2^m (m >= 2) with full Hall-admissible recovery across dynamic
+    priority masks, and strict +1 rank increment of one promoted extension-field
+    scoped tail row (4 <= deg minpoly_K(tau)) against any base-field nullvector
+    supported on <= 4 scoped unknowns with distinct coordinates.
   sorry_count: 0
   sorry_in_definitions: 0
   axioms: ["propext", "Quot.sound", "Classical.choice"]
@@ -156,17 +160,20 @@ automation:
         verification via ./scripts/verify-comparator.sh (Lean default kernel,
         nanoda, and con-ron).
       cost:
-        wall_time: "~4 hours"
+        wall_time: "~5 hours"
         spend_usd: "subscription-based"
         hardware: "local Linux x86_64 workstation"
       prompting_notes: >-
-        Statement-first formalization discipline followed by independent
-        statement-fidelity, witness non-degeneracy, and multi-kernel audit.
+        Statement-first formalization discipline tying rolling and priority
+        generator rules directly to Serval's coefficient definitions, followed
+        by independent statement-fidelity, witness non-degeneracy, and
+        multi-kernel audit.
   spend_usd: "subscription-based"
   notes: >-
-    All proofs are symbolic algebraic and combinatorial proofs in Lean 4 +
-    Mathlib without native_decide or external SMT certificates, verified by
-    Lean's default kernel (plus leanchecker fresh replay), nanoda, and con-ron.
+    All 29 proofs are purely symbolic algebraic and combinatorial proofs in
+    Lean 4 + Mathlib without native_decide or external SMT certificates,
+    verified by Lean's default kernel (plus leanchecker fresh replay), nanoda,
+    and con-ron.
 
 fidelity:
   divergences: >-
@@ -175,39 +182,48 @@ fidelity:
     explicit floor-division form for linear codes when d <= K - 1, and witnesses
     tightness at K = 2, M = 2, R = 4, d = 1, t = 1 with the non-identity GF(2)
     shear encoder enc(x) = (x_0 + x_1, x_1).
-    (2) Section 2 (MatrixPencil) formalizes general degree-D pencil algebra and
-    historical PC6/PC5 block-pencil design models (absent from the unified
-    streaming C++ runtime): Theorems 15-16 establish conditional pairwise
-    uniqueness under Stage-1 GF(2) sparse-kernel basis and polynomial-minor or
-    block-upper-triangular reduction certificates (modeling the output shape of
-    historical compile_pencil_schedule), while Theorems 17-19 prove total unique
-    systematic encoding and +0-overhead recovery on 49 prescribed
-    prefix-replacement schedules (without claiming random-ensemble recovery
-    outside those prescribed schedules).
+    (2) Section 2 (MatrixPencil) formalizes general degree-D square and
+    rectangular pencil algebra, Krylov companion nonsingularity, and the binary
+    f <= 48 degree-64 criterion with a finite GF(2^64) witness (historical
+    PC6/PC5 block-pencil schedule instances are retired so all domain codecs in
+    Sections 3-5 are streaming erasure-coding mechanisms).
     (3) Section 3 (ShiftedCauchy) proves body-matrix nonsingularity across all
     30 causal staircase masks of shipped T32 (D = 4) and the 3 critical
     degree-8 four-hole masks of historical T64 (D = 8) under separately
     injective row and column coordinates in W < K (leaving binary marker-system
-    equations and the 193 sub-degree <= 7 four-hole T64 masks outside the
-    enumerated theorem).
-    (4) Section 4 (HybridRollingCauchy) models requested-tail sticky-latch
-    state transitions via HybridStickyState (without claiming arbitrary C++
-    event-trace refinement or ordinary budget-exhaustion latch entry), proves
-    full-window uniqueness conditionally on survivor agreement outside E and
-    matching consistent Cauchy observations, and pairs UInt32 kernel reduction
-    of servalTower32Mul in Theorem 28 with an abstract GaloisField 2 32 instance
-    in Theorem 31.
+    equations and sub-degree <= 7 four-hole T64 masks outside the enumerated
+    theorem).
+    (4) Section 4 (R4RollingBounds) directly formalizes Serval's specified
+    r4_freq and r4_coeff algebraic rule (g^((f_r * (s % 65535)) % 65535) plus m
+    window-coordinate moments), abstracting the deterministic SplitMix64 PRF
+    coefficients a_{r,i} universally so every rank upper bound and singularity
+    statement holds simultaneously for all PRF seeds and moment matrices, while
+    modeling sticky-tail Cauchy cursor freezing via HybridStickyState.
+    (5) Section 5 (PriorityWidth128) proves constructive width-128 byte
+    nonsingularity over any characteristic-2 field with an additive subgroup H
+    and coset shift tau notin H (instantiated at |F| = 256, |H| = 128) alongside
+    its matching n <= 2^(m - 1) impossibility theorem for fixed-position 3-row
+    (2 ALL + 1 SCOPED) linear codes across dynamic priority masks (evaluating a
+    fixed window of n slots rather than cyclic wrap-around across sliding
+    epochs), and proves the promoted GF(2^32) scoped tail +1 rank increment for
+    base-field nullvectors supported on <= 4 scoped unknowns with distinct
+    coordinates.
 
 review:
   status: "self-assessed"
   reviewers:
     - "Independent cross-model statement-fidelity, witness non-degeneracy, and multi-kernel proof audit"
   notes: >-
-    Independent review verified all 31 theorem proofs and 40 domain definitions,
-    replayed the exported proof development through Lean's default kernel (and
-    leanchecker), nanoda, and con-ron, upgraded Theorem 8 to a non-identity
-    GF(2) encoder, tightened AxiomAudit.lean to inspect all theorem bodies with
-    allowOpaque := true, and aligned all hypothesis and scope descriptions.
+    Updated in response to Palomar editorial feedback to replace existential
+    arbitrary-weight mixed 2 x 2 collision statements with exact rank ceilings
+    and admissible-schedule singularity / Cauchy-restoration theorems derived
+    directly from Serval's specified r4_coeff rolling rule, add symbolic sharp
+    width-128 3-row byte priority code nonsingularity, fixed-point-free
+    involution optimality (n <= 2^(m - 1)), and promoted GF(2^32) scoped tail
+    rank increment theorems (0 native_decide), retire verbose historical PC6/PC5
+    block-pencil instances (keeping Challenge.lean at 833 <= 1,000 lines), and
+    replay all 29 theorems through Lean's default kernel, leanchecker, nanoda,
+    and con-ron.
 
 alignment:
   namespace: "ServalV2Bounds"
@@ -216,7 +232,7 @@ alignment:
       lean: "ServalV2Bounds.rateless_constant_read_mds_bound"
       module: "Challenge"
       status: "proved"
-      note: "Over any field F with 1 <= K, K - 1 <= M, fixed non-adaptive support size |(supp r)| <= d, and injectivity on every (K + t)-element received repair subset, proves R * C(K - 1, d) <= (K + t - 1) * C(M, d)."
+      note: "Over any field F with 1 <= K, K - 1 <= M, fixed non-adaptive support size <= d, and injectivity on every (K + t)-element received repair subset, proves R * C(K - 1, d) <= (K + t - 1) * C(M, d)."
     - source: "Section 1: Constant-Read Linear Floor-Division Ceiling"
       lean: "ServalV2Bounds.rateless_constant_read_mds_div_bound"
       module: "Challenge"
@@ -231,17 +247,17 @@ alignment:
       lean: "ServalV2Bounds.rateless_mds_ceiling_k1024_m1144_d6"
       module: "Challenge"
       status: "proved"
-      note: "Numerical t = 0 linear ceiling specialization for historical PC6 anchor (K = 1024, M = 1144, d = 6)."
+      note: "Numerical t = 0 linear ceiling specialization for anchor (K = 1024, M = 1144, d = 6)."
     - source: "Section 1: +0 MDS Repair Ceiling Specialization (K = 4096, M = 4499, d = 5 -> R <= 6556)"
       lean: "ServalV2Bounds.rateless_mds_ceiling_k4096_m4499_d5"
       module: "Challenge"
       status: "proved"
-      note: "Numerical t = 0 linear ceiling specialization for historical PC5 anchor (K = 4096, M = 4499, d = 5)."
+      note: "Numerical t = 0 linear ceiling specialization for anchor (K = 4096, M = 4499, d = 5)."
     - source: "Section 1: +0 MDS Repair Ceiling Specialization (K = 16384, M = 18054, d = 5 -> R <= 26626)"
       lean: "ServalV2Bounds.rateless_mds_ceiling_k16384_m18054_d5"
       module: "Challenge"
       status: "proved"
-      note: "Numerical t = 0 linear ceiling specialization for historical PC5 anchor (K = 16384, M = 18054, d = 5)."
+      note: "Numerical t = 0 linear ceiling specialization for anchor (K = 16384, M = 18054, d = 5)."
     - source: "Section 1: +0 MDS Repair Ceiling Specialization (K = 65536, M = 74434, d = 5 -> R <= 123871)"
       lean: "ServalV2Bounds.rateless_mds_ceiling_k65536_m74434_d5"
       module: "Challenge"
@@ -282,31 +298,6 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "Constructs an explicit finite extension field L of order 2^64 and degree-64 irreducible root theta."
-    - source: "Section 2: Historical PC6/PC5 Two-Stage Nullspace Lifting & Conditional Pairwise Uniqueness"
-      lean: "ServalV2Bounds.pc_two_stage_unique_recovery_iff"
-      module: "Challenge"
-      status: "proved"
-      note: "Given a Stage-1 GF(2) sparse-kernel basis G_free of width f <= 48 and a root theta in Field L of an irreducible degree-64 p in GF(2)[X], proves equivalence between trivial joint homogeneous L-kernel and existence of a nonzero f x f GF(2)[X] minor of (A G_free) + X (B G_free), implying conditional pairwise uniqueness D_1 = D_2 and src_1 = src_2."
-    - source: "Section 2: Historical PC6/PC5 Singular-B' + Krylov Reduction Certificate Guarantee"
-      lean: "ServalV2Bounds.pc_singular_b_krylov_schedule_rank_and_recovery"
-      module: "Challenge"
-      status: "proved"
-      note: "Given f <= 48, Stage-1 GF(2) sparse-kernel basis G_free, degree-64 irreducible root theta in Field L, and an invertible block-upper-triangular certificate IsPcSingularBKrylovSchedule (num_rec <= f degree-0 A-pivots above invertible B_core), certifies full GF(2)[X] column rank and conditional pairwise block/source uniqueness."
-    - source: "Section 2: Deterministic 3-Bucket Latin-67 Historical PC6 Model (K = 1024, s = 72, h = 48)"
-      lean: "ServalV2Bounds.pc6_k1024_latin67_repair_pencil_rank_and_recovery"
-      module: "Challenge"
-      status: "proved"
-      note: "Explicit deterministic 2D Latin-67 construction proving total unique systematic encoding (forall src, exists! D) and nonzero GF(2)[X] repair-pencil determinant with unique +0-overhead recovery across all 49 prescribed prefix-replacement schedules (0 <= r <= 48)."
-    - source: "Section 2: Deterministic 3-Bucket Latin-87 Historical PC5 Model (K = 4096, s = 355, h = 48)"
-      lean: "ServalV2Bounds.pc5_k4096_latin87_repair_pencil_rank_and_recovery"
-      module: "Challenge"
-      status: "proved"
-      note: "Explicit deterministic 2D Latin-87 construction proving total unique systematic encoding (forall src, exists! D) and nonzero GF(2)[X] repair-pencil determinant with unique +0-overhead recovery across all 49 prescribed prefix-replacement schedules (0 <= r <= 48)."
-    - source: "Section 2: Deterministic 3-Bucket Triple-80 Historical PC5 Model (K = 16384, s = 1622, h = 48)"
-      lean: "ServalV2Bounds.pc5_k16384_triple80_repair_pencil_rank_and_recovery"
-      module: "Challenge"
-      status: "proved"
-      note: "Explicit deterministic 3D Triple-80 construction proving total unique systematic encoding (forall src, exists! D) and nonzero GF(2)[X] repair-pencil determinant with unique +0-overhead recovery across all 49 prescribed prefix-replacement schedules (0 <= r <= 48)."
     - source: "Section 3: Fundamental Masked Shifted-Cauchy Clearing Identity"
       lean: "ServalV2Bounds.masked_shifted_cauchy_clearing_identity"
       module: "Challenge"
@@ -347,26 +338,41 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "Normal-basis construction over GaloisField 2 8 (card = 256) with separately injective x, y in W < K realizing both D = 4 and D = 8 trace-mismatch regimes."
-    - source: "Section 4: Naive Mixed Rolling+Cauchy 2-Erasure Singularity and GF(2^32) Counterexample"
-      lean: "ServalV2Bounds.naive_mixed_rolling_cauchy_two_erasure_singularity"
+    - source: "Section 4: Specified R4/R6 Single-Bank Stride-L Rank Ceiling (<= m + 1)"
+      lean: "ServalV2Bounds.r4_single_bank_equal_residue_rank_le"
       module: "Challenge"
       status: "proved"
-      note: "Under x + y_0 != 0 and x + y_1 != 0 in char 2, proves det = 0 <-> (a + b) x = a y_0 + b y_1; for distinct y_0 != y_1 and r in H (tau notin H, x = tau + r), existentially constructs nonzero distinct rolling weights a, b with distinct indistinguishable 2-packet erasures d_1 != d_2; and verifies by pure kernel reduction the 0x11D/0x20/0x2000 GF(2^32) witness (s_0 = 4121, s_1 = 12791, x_60 = 0x8000003c)."
-    - source: "Section 4: Cleared-Denominator Degree Ceiling on Nullvector-Annihilating Cauchy Labels"
-      lean: "ServalV2Bounds.mixed_rolling_nullvector_cauchy_bad_label_bound"
+      note: "For any bank-frequency map f_bank and any polynomial moment matrix a, proves that when L | 65535 and g^65535 = 1, every single-bank (rOrd i / L = q) submatrix of r4RollingMatrixGeneral on stride-L erasures s_u = s_0 + u * L has rank <= m + 1."
+    - source: "Section 4: Specified R4/R6 Admissible Causal Stride-L Schedule Singularity"
+      lean: "ServalV2Bounds.r4_single_bank_admissible_schedule_singular"
       module: "Challenge"
       status: "proved"
-      note: "For any fixed nonzero z in L^e and injective missing-source coordinates y in char 2, proves P_z != 0 has degree <= e - 1 and bounds Cauchy labels x (with x + y_j != 0) annihilating z by e - 1 (bounding rank-advancement failures as a linear-algebraic corollary)."
-    - source: "Section 4: Sticky-Tail Transition Invariants & Conditional Full-Window Uniqueness"
-      lean: "ServalV2Bounds.sticky_tail_frozen_cursor_cauchy_mds_recovery"
+      note: "On an admissible causal schedule of m + 2 in-window stride-L erasures (s_u = s_0 + u * L < W) and m + 2 sequential non-tail hybridEmitStep emissions from bank q, proves r4RollingMatrix has rank <= m + 1, det = 0, and a nonzero right nullvector for every moment matrix a."
+    - source: "Section 4: Global W = 2048 (L = 85, B_period = 24) Rolling Rank Ceiling (< 2048)"
+      lean: "ServalV2Bounds.r4_w2048_global_rolling_rank_lt_window"
       module: "Challenge"
       status: "proved"
-      note: "Proves requested-tail burst transition invariants on HybridStickyState, non-vanishing square top-bit Cauchy determinants (tau notin H, injective offsets and coordinates in H), and conditional full-window injectivity (u_1 = u_2) for any |E| <= m whenever u_1, u_2 agree on surviving symbols outside E and produce matching Cauchy observations."
-    - source: "Section 4: Symbolic GF(2^32) Hybrid Rolling+Cauchy and Sticky-Tail Non-Vacuity Witness"
-      lean: "ServalV2Bounds.nonvacuous_gf32_hybrid_rolling_cauchy_and_sticky_tail"
+      note: "At W = 2048 (L = 85, base_scale = 1, B_period = 24), proves global r4RollingMatrix rank <= 2040 + m across arbitrary repair ordinals (<= 2044 < 2048 for R4, <= 2046 < 2048 for R6, and det = 0 on every 2048 x 2048 full-window rolling matrix for m <= 7)."
+    - source: "Section 4: Top-Bit Sticky-Tail Cauchy Overflow Full-Rank Restoration & GF(2^16)->GF(2^32) Witness"
+      lean: "ServalV2Bounds.r4_cauchy_overflow_restores_full_rank"
       module: "Challenge"
       status: "proved"
-      note: "Constructs GaloisField 2 32 (|L| = 2^32) with an index-2 hyperplane H (|H| = 2^31) and W = 16384 window coordinates simultaneously instantiating the 2-erasure mixed singularity and conditional 16-erasure sticky-tail window uniqueness."
+      note: "Proves hybridStickyTailBurst cursor-freeze/latch invariants and full rank m + 2 (det != 0, nonzero denominators) of topBitCauchyMatrix on the same in-window stride-L schedule for tau outside range(algebraMap K L_ext), plus a concrete |K| = 65536, |L_ext| = 2^32, g != 1, g^65535 = 1 witness at W = 2048, L = 85, m = 4."
+    - source: "Section 5: Sharp Width-128 3-Row Byte Priority Code Admissible Minor Nonsingularity"
+      lean: "ServalV2Bounds.priority_gf256_width128_admissible_minors_nonsingular"
+      module: "Challenge"
+      status: "proved"
+      note: "Symbolic characteristic-2 proof for additive subgroup H <= F and tau notin H that every k x k minor (k <= 3) of priorityWidth128Generator is nonsingular iff IsPriorityHallAdmissible holds, together with an explicit |F| = 256, |H| = 128 width-128 instantiation."
+    - source: "Section 5: Unconditional Width <= 2^(m - 1) Involution Bound for 3-Row (2 ALL + 1 SCOPED) Codes"
+      lean: "ServalV2Bounds.priority_two_all_one_scoped_width_le_half_card"
+      module: "Challenge"
+      status: "proved"
+      note: "Fixed-point-free projective-line involution proof showing that over any finite field F of order 2^m (m >= 2), any 3-row (2 ALL + 1 SCOPED) generator G with full Hall-admissible minor nonsingularity across dynamic priority masks satisfies n <= 2^(m - 1) (making width 128 over GF(256) sharp)."
+    - source: "Section 5: Promoted GF(2^32) Scoped Tail Row Strict Rank Increment"
+      lean: "ServalV2Bounds.promoted_gf32_scoped_tail_row_rank_increment"
+      module: "Challenge"
+      status: "proved"
+      note: "Cleared-denominator degree-3 (< 4 <= deg minpoly_K(tau)) proof that augmenting a base-field repair matrix M_prev by one promoted extension-field scoped tail row yields nonzero denominators, nonzero pairing against any base-field nullvector supported on <= 4 scoped unknowns with distinct coordinates, and rank = M_L.rank + 1."
 
 acknowledgements: >-
   Built on Lean 4 (v4.35.0-rc2), Mathlib4, and the Palomar Registry comparator
