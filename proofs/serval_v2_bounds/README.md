@@ -1,6 +1,6 @@
 # Serval Streaming Erasure-Coding Bounds & Nonsingularity Proofs (`ServalV2Bounds`)
 
-Machine-checked **Lean 4** (`leanprover/lean4:v4.35.0-rc2` + **Mathlib**) formalization of **`29` machine-checked theorems** across five algebraic and combinatorial pillars developed alongside [**Serval (`catid/serval`)**](https://github.com/catid/serval), a causal sliding-window streaming erasure-coding library, and prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
+Machine-checked **Lean 4** (`leanprover/lean4:v4.35.0-rc2` + **Mathlib**) formalization of **`23` machine-checked theorems** across four algebraic and combinatorial pillars developed alongside [**Serval (`catid/serval`)**](https://github.com/catid/serval), a causal sliding-window streaming erasure-coding library, and prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
 
 ## Mathematical Scope, Hypotheses & Design-Model Correspondence
 
@@ -14,21 +14,11 @@ R \cdot \binom{K - 1}{d} \le (K + t - 1) \cdot \binom{M}{d}
 
 for both linear encoders/repair functionals over arbitrary fields $`F`$ (`rateless_constant_read_mds_bound`) and arbitrary (possibly nonlinear) encoders/repair maps over any finite alphabet $`\alpha`$ with $`\lvert\alpha\rvert \gt 1`$ (`rateless_constant_read_nonlinear_mds_bound`). For linear codes with $`d \le K - 1`$, `rateless_constant_read_mds_div_bound` derives the explicit natural-number floor-division ceiling on $`R`$, yielding exact $`+0`$-overhead ($`t = 0`$) integer ceilings (`2003`, `6556`, `26626`, `123871`) on four anchor parameter tuples, while `rateless_constant_read_mds_tight_witness` exhibits a **non-identity** invertible $`\mathbb{F}_2`$ shear encoder ($`\mathrm{enc}(x) = (x_0 + x_1, x_1) \ne \mathrm{id}`$) with $`K = 2, M = 2, R = 4 \gt M, d = 1, t = 1`$ attaining exact equality.
 
-### Pillar 2 — Degree-$`D`$ Matrix-Pencil Non-Vanishing & Binary Degree-`64` Specialization (`ServalV2Bounds/MatrixPencil.lean`, `6` theorems)
-
-Evaluating an $`m \times m`$ matrix pencil $`A + X B`$ over $`F`$ at an algebraic element $`\theta \in L`$ of minimal-polynomial degree $`D \gt m`$ in a field extension $`L / F`$ (`matrix_pencil_det_eq_zero_iff`), or at a root $`\theta`$ in any nontrivial commutative $`F`$-algebra $`L`$ of an irreducible polynomial $`p \in F[X]`$ with $`m \lt \deg p`$ (`matrix_pencil_det_eq_zero_iff_of_irreducible`), satisfies
-
-```math
-\det(A + \theta B) = 0 \iff \det(A + X B) = 0 \quad \text{in } F[X].
-```
-
-Over field extensions $`L / F`$, rectangular $`r \times f`$ column injectivity of $`A' + \theta B'`$ is equivalent to existence of a nonzero $`f \times f`$ polynomial minor in $`F[X]`$ whenever $`f \lt \deg \mathrm{minpoly}_F(\theta)`$ (`rectangular_matrix_pencil_full_col_rank_iff`), and every Krylov companion core $`\theta I_f + T`$ is nonsingular when $`\theta`$ is a root of an irreducible $`p \in F[X]`$ with $`f \lt \deg p`$ (`krylov_reduced_pencil_det_ne_zero`). Specializing to $`\mathbb{F}_2`$ with $`f \le 48`$ and a degree-`64` irreducible polynomial $`p \in \mathbb{F}_2[X]`$ yields `pc6_binary_pencil_48_deg64_nonsingular_iff`, backed by an explicit finite-field $`\mathbb{F}_{2^{64}}`$ primitive-element witness (`nonvacuous_pc6_binary_pencil_48_deg64`).
-
-### Pillar 3 — Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity (`ServalV2Bounds/ShiftedCauchy.lean`, `8` theorems)
+### Pillar 2 — Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity (`ServalV2Bounds/ShiftedCauchy.lean`, `8` theorems)
 
 Clears denominators in masked shifted-Cauchy matrices $`G_{i,j} = (T + x_i + y_j)^{-1}`$ ($`M_{i,j} = \mathrm{true}`$) over field extensions $`[K(T) : K] = D \ge 2`$ to obtain $`P_M \in K[X]`$ with $`\det G \ne 0 \iff P_M(T) \ne 0`$, establishes both the sub-degree ($`P_M \ne 0`$, $`\deg P_M \lt D`$) and critical-degree ($`\deg P_M = D`$) trace-mismatch criteria, and proves characteristic-2 body-matrix nonsingularity across all `30` causal sliding-window staircase masks of shipped streaming mode `T32` ($`1 \le e \le 3`$, $`D = 4`$) and all `3` critical degree-8 four-hole causal masks of the historical `T64` ($`e = 4`$, $`D = 8`$) design model whenever **separately injective** row and column label families $`x, y`$ lie in an additive subgroup $`W \subsetneq K`$ avoiding $`(\mathrm{minpoly}_K T).\mathrm{coeff}(D - 1)`$, backed by normal-basis finite-field witnesses over $`\mathbb{F}_{2^8}`$.
 
-### Pillar 4 — Specified `R4`/`R6` Rolling-Window Rank Ceilings & Sticky-Tail Cauchy Overflow (`ServalV2Bounds/R4RollingBounds.lean`, `4` theorems)
+### Pillar 3 — Specified `R4`/`R6` Rolling-Window Rank Ceilings & Sticky-Tail Cauchy Overflow (`ServalV2Bounds/R4RollingBounds.lean`, `4` theorems)
 
 Directly formalizes Serval's specified `R4`/`R6` rolling-window coefficient rule (`src/internal/v2_common/v2_primitives.cpp:411-496`),
 
@@ -41,9 +31,9 @@ and proves structural rank ceilings and overflow recovery guarantees derived pur
 1. **Single-Bank Stride-$`L`$ Rank Ceiling (`r4_single_bank_equal_residue_rank_le`):** Whenever $`L \mid 65535`$ and $`g^{65535} = 1`$, for **any** bank base-frequency map $`f_{\mathrm{bank}}`$ and **any** moment matrix $`a`$, every single-bank ($`\lfloor r_i / L \rfloor = q`$) rolling submatrix evaluated on a stride-$`L`$ erasure sequence $`s_u = s_0 + u L`$ factors through an $`(m + 1)`$-column basis and satisfies $`\mathrm{rank}(M) \le m + 1`$.
 2. **Admissible Causal Schedule Singularity (`r4_single_bank_admissible_schedule_singular`):** On an explicit admissible causal streaming schedule of $`m + 2`$ in-window stride-$`L`$ erasures $`s_u = s_0 + u L \lt W`$ followed by $`m + 2`$ sequential non-tail `hybridEmitStep` emissions from bank $`q`$, the emitted $`(m + 2) \times (m + 2)`$ `r4RollingMatrix` has $`\mathrm{rank}(M) \le m + 1`$, $`\det(M) = 0`$, and a nonzero right-nullvector $`M v = 0`$ for **every** moment matrix $`a`$.
 3. **Global $`W = 2048`$ Rolling Rank Ceiling (`r4_w2048_global_rolling_rank_lt_window`):** Under Serval's production $`W = 2048`$ parameters ($`L = 85`$, $`\mathrm{base\_scale} = 1`$, $`B_{\mathrm{period}} = 24`$), across **all** rolling repair ordinals $`r \in \mathbb{N}`$ (spanning only $`24 \times 85 = 2040`$ distinct cyclic frequencies), global rolling rank is bounded by $`2040 + m`$ — forcing $`\mathrm{rank} \le 2044 \lt 2048`$ for `R4` ($`m = 4`$), $`\mathrm{rank} \le 2046 \lt 2048`$ for `R6` ($`m = 6`$), and $`\det = 0`$ on every $`2048 \times 2048`$ full-window rolling matrix for $`m \le 7`$.
-4. **Top-Bit Sticky-Tail Cauchy Overflow Full-Rank Restoration (`r4_cauchy_overflow_restores_full_rank`):** On the exact same admissible in-window stride-$`L`$ erasure schedule, latching `hybridStickyTailBurst` freezes `rolling_next`, advances `cauchy_next` by $`m + 2`$, and — for any top-bit coset shift $`\tau \in L_{\mathrm{ext}} \setminus \mathrm{range}(\mathrm{algebraMap}\,K\,L_{\mathrm{ext}})`$ with injective $`K`$-valued row offsets and window coordinates — produces an $`(m + 2) \times (m + 2)`$ `topBitCauchyMatrix` with nonzero denominators, $`\det(C) \ne 0`$, and full $`\mathrm{rank}(C) = m + 2`$, paired with an explicit $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ ($`\lvert K \rvert = 65536`$, $`\lvert L_{\mathrm{ext}} \rvert = 2^{32}`$, $`g \ne 1`$, $`g^{65535} = 1`$) witness at $`W = 2048, L = 85, m = 4`$.
+4. **Top-Bit Sticky-Tail Cauchy Overflow Full-Rank Restoration (`r4_cauchy_overflow_restores_full_rank`):** Establishes two distinct properties on the same admissible in-window stride-$`L`$ erasure schedule: (a) for the state-machine burst (`hybridStickyTailBurst`), latching sticky tail mode freezes `rolling_next`, keeps `tail_latched = true`, and advances `cauchy_next` by $`m + 2`$ emitted tail repairs; and (b) for the specified $`(m + 2) \times (m + 2)`$ `topBitCauchyMatrix`, full-rank Cauchy invertibility (nonzero denominators, $`\det(C) \ne 0`$, and $`\mathrm{rank}(C) = m + 2`$) holds for any top-bit coset shift $`\tau \in L_{\mathrm{ext}} \setminus \mathrm{range}(\mathrm{algebraMap}\,K\,L_{\mathrm{ext}})`$ under its separately injective $`K`$-valued row-offset and window-coordinate hypotheses, paired with an explicit $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ ($`\lvert K \rvert = 65536`$, $`\lvert L_{\mathrm{ext}} \rvert = 2^{32}`$, $`g \ne 1`$, $`g^{65535} = 1`$) witness at $`W = 2048, L = 85, m = 4`$.
 
-### Pillar 5 — Sharp Width-`128` 3-Row Byte Priority Code, Involution Optimality & Promoted $`\mathbb{F}_{2^{32}}`$ Scoped Tail Row (`ServalV2Bounds/PriorityWidth128.lean`, `3` theorems)
+### Pillar 4 — Sharp Width-`128` 3-Row Byte Priority Code, Involution Optimality & Promoted $`\mathbb{F}_{2^{32}}`$ Scoped Tail Row (`ServalV2Bounds/PriorityWidth128.lean`, `3` theorems)
 
 Provides purely symbolic (`0` `native_decide`) constructive, impossibility, and extension-field promotion proofs for Serval's 3-row (`2 ALL + 1 SCOPED`) priority erasure-coding architecture:
 
@@ -63,16 +53,15 @@ proved by constructing a fixed-point-free involution $`\pi`$ on `Fin (2^(m - 1) 
 
 | File | Role |
 | :--- | :--- |
-| `Challenge.lean` | Self-contained statement surface (`832` lines $`\le 950 \lt 1{,}000`$ cap, `0` definition `sorry`s, `29` theorem stubs) importing only `Mathlib.*` |
-| `Solution.lean` | Re-export module supplying complete symbolic proofs for all `29` declarations in `Challenge.lean` |
-| `AxiomAudit.lean` | Compile-time meta-level verifier checking `29/29` `Challenge == Solution` `isDefEq`, `45` domain definitions `isDefEq`, JSON/YAML alignment, full theorem-body scan (`359` bodies) via `ci.value? (allowOpaque := true)`, transitive axioms $`\subseteq \{\mathtt{propext}, \mathtt{Quot.sound}, \mathtt{Classical.choice}\}`$, `0` `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler`, and `5/5` pillar witness validations |
-| `comparator.json` | Machine-readable specification listing all `29` theorem names and permitted standard Lean axioms |
-| `formalization.yaml` | Palomar `v0.4` metadata manifest (`Apache-2.0`, `29` aligned theorem entries) |
+| `Challenge.lean` | Self-contained statement surface (`740` lines $`\le 950 \lt 1{,}000`$ cap, `0` definition `sorry`s, `23` theorem stubs) importing only `Mathlib.*` |
+| `Solution.lean` | Re-export module supplying complete symbolic proofs for all `23` declarations in `Challenge.lean` |
+| `AxiomAudit.lean` | Compile-time meta-level verifier checking `23/23` `Challenge == Solution` `isDefEq`, `45` domain definitions `isDefEq`, JSON/YAML alignment, full theorem-body scan (`344` bodies) via `ci.value? (allowOpaque := true)`, transitive axioms $`\subseteq \{\mathtt{propext}, \mathtt{Quot.sound}, \mathtt{Classical.choice}\}`$, `0` `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler`, and `4/4` pillar witness validations |
+| `comparator.json` | Machine-readable specification listing all `23` theorem names and permitted standard Lean axioms |
+| `formalization.yaml` | Palomar `v0.4` metadata manifest (`Apache-2.0`, `23` aligned theorem entries) |
 | `ServalV2Bounds/RatelessMdsBound.lean` | Pillar 1 proofs (`8` theorems: linear & nonlinear constant-read rateless MDS ceilings + non-identity $`\mathbb{F}_2`$ witness) |
-| `ServalV2Bounds/MatrixPencil.lean` | Pillar 2 proofs (`6` theorems: degree-$`D`$ square & rectangular matrix pencils, Krylov companion cores, binary $`f \le 48`$ degree-`64` specialization + $`\mathbb{F}_{2^{64}}`$ witness) |
-| `ServalV2Bounds/ShiftedCauchy.lean` | Pillar 3 proofs (`8` theorems: masked shifted-Cauchy clearing, `T32` 30-mask & historical `T64` critical 4-hole trace-mismatch nonsingularity + $`\mathbb{F}_{2^8}`$ witness) |
-| `ServalV2Bounds/R4RollingBounds.lean` | Pillar 4 proofs (`4` theorems: specified `r4_coeff` single-bank stride-$`L`$ rank $`\le m + 1`$, admissible causal schedule singularity, global $`W = 2048`$ rank $`\le 2040 + m \lt 2048`$, and sticky-tail Cauchy overflow rank restoration + $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ witness) |
-| `ServalV2Bounds/PriorityWidth128.lean` | Pillar 5 proofs (`3` theorems: sharp width-`128` 3-row byte priority code minor nonsingularity + $`\mathbb{F}_{2^8}`$ witness, unconditional $`n \le 2^{m - 1}`$ projective involution bound, and promoted $`\mathbb{F}_{2^{32}}`$ scoped tail `+1` rank increment) |
+| `ServalV2Bounds/ShiftedCauchy.lean` | Pillar 2 proofs (`8` theorems: masked shifted-Cauchy clearing, `T32` 30-mask & historical `T64` critical 4-hole trace-mismatch nonsingularity + $`\mathbb{F}_{2^8}`$ witness) |
+| `ServalV2Bounds/R4RollingBounds.lean` | Pillar 3 proofs (`4` theorems: specified `r4_coeff` single-bank stride-$`L`$ rank $`\le m + 1`$, admissible causal schedule singularity, global $`W = 2048`$ rank $`\le 2040 + m \lt 2048`$, and sticky-tail Cauchy overflow rank restoration + $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ witness) |
+| `ServalV2Bounds/PriorityWidth128.lean` | Pillar 4 proofs (`3` theorems: sharp width-`128` 3-row byte priority code minor nonsingularity + $`\mathbb{F}_{2^8}`$ witness, unconditional $`n \le 2^{m - 1}`$ projective involution bound, and promoted $`\mathbb{F}_{2^{32}}`$ scoped tail `+1` rank increment) |
 
 ---
 

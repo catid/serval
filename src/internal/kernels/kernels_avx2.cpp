@@ -1145,6 +1145,54 @@ SERVAL_NOINLINE void avx2_matmul_gf8_tile(uint8_t* const dsts[Rows],
         if constexpr (Rows >= 3) fn.template operator()<2>();
         if constexpr (Rows >= 4) fn.template operator()<3>();
     };
+    if constexpr (Rows == 1) {
+        for (; len - pos >= 128u; pos += 128u) {
+            __m256i a0, a1, a2, a3;
+            if (accumulate) {
+                a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[0] + pos));
+                a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[0] + pos + 32u));
+                a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[0] + pos + 64u));
+                a3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dsts[0] + pos + 96u));
+            } else {
+                a0 = _mm256_setzero_si256();
+                a1 = _mm256_setzero_si256();
+                a2 = _mm256_setzero_si256();
+                a3 = _mm256_setzero_si256();
+            }
+            for (uint32_t j = 0u; j < num_cols; ++j) {
+                const uint8_t c = mat_col[j];
+                if (c == 0u) continue;
+                const uint8_t* const sp = srcs[j] + pos;
+                const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+                const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u));
+                const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u));
+                const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u));
+                if (c == 1u) {
+                    a0 = _mm256_xor_si256(a0, x0);
+                    a1 = _mm256_xor_si256(a1, x1);
+                    a2 = _mm256_xor_si256(a2, x2);
+                    a3 = _mm256_xor_si256(a3, x3);
+                } else {
+                    const NibblePair* entry = &tbl_base[c];
+                    AVX2_PIN_PTR(entry);
+                    const __m256i lo_tbl = bcast_16b_aligned(entry->lo);
+                    const __m256i hi_tbl = bcast_16b_aligned(entry->hi);
+                    a0 = _mm256_xor_si256(a0, _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(x0, mask_0f)));
+                    a1 = _mm256_xor_si256(a1, _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(x1, mask_0f)));
+                    a2 = _mm256_xor_si256(a2, _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(x2, mask_0f)));
+                    a3 = _mm256_xor_si256(a3, _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(x3, mask_0f)));
+                    a0 = _mm256_xor_si256(a0, _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f)));
+                    a1 = _mm256_xor_si256(a1, _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f)));
+                    a2 = _mm256_xor_si256(a2, _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(x2, 4), mask_0f)));
+                    a3 = _mm256_xor_si256(a3, _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(x3, 4), mask_0f)));
+                }
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + pos), a0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + pos + 32u), a1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + pos + 64u), a2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + pos + 96u), a3);
+        }
+    }
     for (; len - pos >= 32u; pos += 32u) {
         __m256i acc[Rows];
         if (accumulate) {

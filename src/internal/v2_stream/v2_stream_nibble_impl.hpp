@@ -242,6 +242,14 @@ static SERVAL_FORCE_INLINE typename Ops::Lut lut_streamed_of(uint8_t c) noexcept
 }
 
 template <typename Ops>
+static SERVAL_FORCE_INLINE typename Ops::Lut lut_ptr_streamed(const NibblePair* np) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(np));
+#endif
+    return Ops::load_lut(np->lo, np->hi);
+}
+
+template <typename Ops>
 static SERVAL_FORCE_INLINE typename Ops::Lut lut_lanes_of(const uint8_t cs[Ops::kLanes16]) noexcept {
     const uint8_t* lo_p[Ops::kLanes16];
     const uint8_t* hi_p[Ops::kLanes16];
@@ -286,6 +294,12 @@ static inline void vec_zero_range(uint8_t* dst, size_t n) noexcept {
 template <typename Ops>
 static inline void vec_xor_range(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
     size_t off = 0u;
+    for (; off + 2u * Ops::kW <= n; off += 2u * Ops::kW) {
+        const auto v0 = Ops::vxor(Ops::loadu(dst + off), Ops::loadu(src + off));
+        const auto v1 = Ops::vxor(Ops::loadu(dst + off + Ops::kW), Ops::loadu(src + off + Ops::kW));
+        Ops::storeu(dst + off, v0);
+        Ops::storeu(dst + off + Ops::kW, v1);
+    }
     for (; off + Ops::kW <= n; off += Ops::kW) {
         Ops::storeu(dst + off, Ops::vxor(Ops::loadu(dst + off), Ops::loadu(src + off)));
     }
@@ -295,7 +309,39 @@ static inline void vec_xor_range(uint8_t* dst, const uint8_t* src, size_t n) noe
             Ops::mask_storeu(dst + off, m, Ops::vxor(Ops::maskz_loadu(m, dst + off), Ops::maskz_loadu(m, src + off)));
         }
     } else {
+        for (; off + 8u <= n; off += 8u) {
+            uint64_t a, b;
+            std::memcpy(&a, dst + off, 8u);
+            std::memcpy(&b, src + off, 8u);
+            a ^= b;
+            std::memcpy(dst + off, &a, 8u);
+        }
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+        SERVAL_AVX128_NOVEC_LOOP
+#endif
         for (; off < n; ++off) dst[off] ^= src[off];
+    }
+}
+
+template <typename Ops>
+static SERVAL_NOINLINE void vec_mul_gf8_tail_noinline(uint8_t* dst, const uint8_t* src,
+                                                      uint8_t c, size_t rem,
+                                                      bool accumulate) noexcept {
+    const typename Ops::Lut lut = lut_of<Ops>(c);
+    alignas(64) uint8_t ps[Ops::kW];
+    vec_zero_range<Ops>(ps, Ops::kW);
+    alignas(64) uint8_t pd[Ops::kW];
+    uint8_t* psp = ps;
+    uint8_t* pdp = pd;
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(psp), "+r"(pdp) : : "memory");
+#endif
+    std::memcpy(psp, src, rem);
+    Ops::storeu(pdp, Ops::mul_split(Ops::split(Ops::loadu(psp)), lut));
+    if (accumulate) {
+        vec_xor_range<Ops>(dst, pdp, rem);
+    } else {
+        std::memcpy(dst, pdp, rem);
     }
 }
 
@@ -328,8 +374,8 @@ static inline void vec_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_t c
                 const auto s = Ops::split(Ops::maskz_loadu(m, src + off));
                 Ops::mask_storeu(dst + off, m, Ops::madd_split(Ops::maskz_loadu(m, dst + off), s, lut));
             }
-        } else {
-            for (; off < n; ++off) dst[off] ^= gf8_mul_rt(src[off], c);
+        } else if (off < n) {
+            vec_mul_gf8_tail_noinline<Ops>(dst + off, src + off, c, n - off, true);
         }
     } else {
         for (; off + Ops::kW <= n; off += Ops::kW) {
@@ -342,8 +388,8 @@ static inline void vec_mul_gf8_range(uint8_t* dst, const uint8_t* src, uint8_t c
                 const auto s = Ops::split(Ops::maskz_loadu(m, src + off));
                 Ops::mask_storeu(dst + off, m, Ops::mul_split(s, lut));
             }
-        } else {
-            for (; off < n; ++off) dst[off] = gf8_mul_rt(src[off], c);
+        } else if (off < n) {
+            vec_mul_gf8_tail_noinline<Ops>(dst + off, src + off, c, n - off, false);
         }
     }
 }
@@ -4007,6 +4053,148 @@ static inline void impl_stream_mul_add_gf32_1src(uint8_t* const* dsts, uint32_t 
 }
 
 template <typename Ops>
+static SERVAL_NOINLINE void sub16_partial_half_noinline(
+    uint8_t* acc02_dst, uint8_t* acc13_dst,
+    const uint8_t* sp, size_t rem, uint8_t a0, uint8_t a1) noexcept {
+    using V = typename Ops::Vec;
+    static constexpr size_t W = Ops::kW;
+    alignas(64) uint8_t pad[2u * W];
+    uint8_t* pp = pad;
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(pp) : : "memory");
+#endif
+    vec_zero_range<Ops>(pp, 2u * W);
+    vec_copy_range<Ops>(pp, sp, rem);
+    V u02, w13;
+    Ops::deinterleave_u02_w13_pair(pp, u02, w13);
+    const auto su = Ops::split(u02);
+    const V m = Ops::mul_split(su, lut_of<Ops>(a0));
+    const auto sw = Ops::split(w13);
+    const V p02 = Ops::madd_split(m, sw, lut_of<Ops>(kNibble.a20[a1]));
+    const V p13 = Ops::madd_split(m, Ops::split_xor(su, sw), lut_of<Ops>(static_cast<uint8_t>(a0 ^ a1)));
+    Ops::storeu(acc02_dst, Ops::vxor(Ops::loadu(acc02_dst), p02));
+    Ops::storeu(acc13_dst, Ops::vxor(Ops::loadu(acc13_dst), p13));
+}
+
+template <typename Ops>
+static SERVAL_NOINLINE void impl_stream_uep_gf8_to_gf16sub32_16reg(
+    uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8,
+    const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride,
+    size_t dst_qwire, bool accumulate) noexcept {
+    using V = typename Ops::Vec;
+    static constexpr size_t W = Ops::kW;
+    static constexpr size_t kHalfSpan = 2u * W;
+    static constexpr size_t kFullSpan = 4u * W;
+    const size_t ps = dst_plane_stride;
+    const size_t ps2 = ps * 2u;
+    const size_t ps3 = ps * 3u;
+
+    static constexpr size_t kMaxBlocks = 16u;
+    static constexpr size_t kSlabQ = kMaxBlocks * W;
+    alignas(64) uint8_t acc02[2u * kSlabQ];
+    alignas(64) uint8_t acc13[2u * kSlabQ];
+
+    for (size_t q_base = 0u; q_base < dst_qwire; q_base += kSlabQ) {
+        const size_t q_len = (dst_qwire - q_base > kSlabQ) ? kSlabQ : (dst_qwire - q_base);
+        const size_t n_blocks = (q_len + W - 1u) / W;
+        const size_t n_halves = 2u * n_blocks;
+        const size_t s_base = q_base << 2u;
+        const size_t max_s = n_halves * kHalfSpan;
+
+        uint8_t* p_acc02 = acc02;
+        uint8_t* p_acc13 = acc13;
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(p_acc02), "+r"(p_acc13) : : "memory");
+#endif
+        vec_zero_range<Ops>(p_acc02, n_halves * W);
+        vec_zero_range<Ops>(p_acc13, n_halves * W);
+
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint32_t c = coeffs[i];
+            const size_t qs = src_qsimd8[i];
+            if (c == 0u || qs <= s_base) continue;
+            const size_t rem_total = qs - s_base;
+            const size_t avail = (rem_total < max_s) ? rem_total : max_s;
+            const uint8_t a0 = static_cast<uint8_t>(c & 0xFFu);
+            const uint8_t a1 = static_cast<uint8_t>((c >> 8u) & 0xFFu);
+            const uint8_t* const sp_base = srcs[i] + s_base;
+
+            size_t h_off = 0u;
+            {
+                const auto l0 = lut_of<Ops>(a0);
+                const auto l1 = lut_of<Ops>(kNibble.a20[a1]);
+                const auto l2 = lut_of<Ops>(static_cast<uint8_t>(a0 ^ a1));
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#endif
+                for (; h_off + kHalfSpan <= avail; h_off += kHalfSpan) {
+                    const size_t a_off = h_off >> 1u;
+                    V u02, w13;
+                    Ops::deinterleave_u02_w13_pair(sp_base + h_off, u02, w13);
+                    const auto su = Ops::split(u02);
+                    V m = Ops::mul_split(su, l0);
+                    nibble_vec_fence(m);
+                    const auto sw = Ops::split(w13);
+                    const V p02 = Ops::madd_split(m, sw, l1);
+                    Ops::storeu(p_acc02 + a_off, Ops::vxor(Ops::loadu(p_acc02 + a_off), p02));
+                    nibble_vec_fence(m);
+                    const V p13 = Ops::madd_split(m, Ops::split_xor(su, sw), l2);
+                    Ops::storeu(p_acc13 + a_off, Ops::vxor(Ops::loadu(p_acc13 + a_off), p13));
+                }
+            }
+            if (SERVAL_UNLIKELY(h_off < avail)) {
+                sub16_partial_half_noinline<Ops>(
+                    p_acc02 + (h_off >> 1u), p_acc13 + (h_off >> 1u),
+                    sp_base + h_off, avail - h_off, a0, a1);
+            }
+        }
+
+        for (size_t b = 0u; b < n_blocks; ++b) {
+            const size_t local_q = b * W;
+            const size_t p_off = q_base + local_q;
+            const size_t a_off = b * (2u * W);
+            V y0, y2, y1, y3;
+            Ops::unscramble_02(Ops::loadu(p_acc02 + a_off), Ops::loadu(p_acc02 + a_off + W), y0, y2);
+            Ops::unscramble_02(Ops::loadu(p_acc13 + a_off), Ops::loadu(p_acc13 + a_off + W), y1, y3);
+            if (SERVAL_LIKELY(local_q + W <= q_len)) {
+                if (accumulate) {
+                    y0 = Ops::vxor(y0, Ops::loadu(dst + p_off));
+                    y2 = Ops::vxor(y2, Ops::loadu(dst + ps + p_off));
+                    y1 = Ops::vxor(y1, Ops::loadu(dst + ps2 + p_off));
+                    y3 = Ops::vxor(y3, Ops::loadu(dst + ps3 + p_off));
+                }
+                Ops::storeu(dst + p_off, y0);
+                Ops::storeu(dst + ps + p_off, y2);
+                Ops::storeu(dst + ps2 + p_off, y1);
+                Ops::storeu(dst + ps3 + p_off, y3);
+            } else {
+                const size_t rem_q = q_len - local_q;
+                alignas(64) uint8_t td[kFullSpan];
+                uint8_t* tdp = td;
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : "+r"(tdp) : : "memory");
+#endif
+                Ops::storeu(tdp + 0u * W, y0);
+                Ops::storeu(tdp + 1u * W, y2);
+                Ops::storeu(tdp + 2u * W, y1);
+                Ops::storeu(tdp + 3u * W, y3);
+                if (accumulate) {
+                    vec_xor_range<Ops>(dst + p_off, tdp + 0u * W, rem_q);
+                    vec_xor_range<Ops>(dst + ps + p_off, tdp + 1u * W, rem_q);
+                    vec_xor_range<Ops>(dst + ps2 + p_off, tdp + 2u * W, rem_q);
+                    vec_xor_range<Ops>(dst + ps3 + p_off, tdp + 3u * W, rem_q);
+                } else {
+                    vec_copy_range<Ops>(dst + p_off, tdp + 0u * W, rem_q);
+                    vec_copy_range<Ops>(dst + ps + p_off, tdp + 1u * W, rem_q);
+                    vec_copy_range<Ops>(dst + ps2 + p_off, tdp + 2u * W, rem_q);
+                    vec_copy_range<Ops>(dst + ps3 + p_off, tdp + 3u * W, rem_q);
+                }
+            }
+        }
+    }
+}
+
+template <typename Ops>
 static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
     uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8,
     const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride,
@@ -4029,6 +4217,18 @@ static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
     static constexpr size_t kSrcSpan = 4u * Ops::kW;
 
     if constexpr (!(Ops::kLargeRegFile && Ops::kHasMaskedTail)) {
+        bool entire_sub16 = true;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if ((coeffs[i] >> 16u) != 0u) {
+                entire_sub16 = false;
+                break;
+            }
+        }
+        if (entire_sub16) {
+            impl_stream_uep_gf8_to_gf16sub32_16reg<Ops>(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+        }
         // 16-reg ISAs (AVX2, AVX-128, SSSE3, WASM SIMD128): 4-vector L1 tile with k-outer
         // 3-subpass hoisted LUTs (<= 13/16 regs per subpass -> 0 spills, 4x fewer LUT loads!).
         static constexpr size_t kTileV = 4u;
@@ -4121,7 +4321,7 @@ static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
 #if defined(__GNUC__) || defined(__clang__)
                     asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
 #endif
-                    {
+                    if ((twp->k[3] | twp->k[4] | twp->k[5]) == 0u) {
                         const auto l0 = lut_of<Ops>(twp->k[0]);
                         const auto l1 = lut_of<Ops>(twp->k[1]);
                         const auto l2 = lut_of<Ops>(twp->k[2]);
@@ -4130,68 +4330,104 @@ static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
                             asm volatile("" : "+r"(v));
 #endif
                             const size_t vo = v * Ops::kW;
-                            const V v0 = Ops::loadu(stp + 0u * kTileB + vo);
-                            V m = Ops::mul_split(Ops::split(v0), l0);
-                            nibble_vec_fence(m);
-                            const V v1 = Ops::loadu(stp + 2u * kTileB + vo);
-                            V v01 = Ops::vxor(v0, v1);
-                            const V p0 = Ops::madd_split(m, Ops::split(v1), l1);
-                            Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), p0));
-                            Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), p0));
-                            nibble_vec_fence2(m, v01);
-                            const V p1 = Ops::madd_split(m, Ops::split(v01), l2);
-                            Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), p1));
-                            Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), p1));
+                            {
+                                const V v0 = Ops::loadu(stp + 0u * kTileB + vo);
+                                V m = Ops::mul_split(Ops::split(v0), l0);
+                                nibble_vec_fence(m);
+                                const V v1 = Ops::loadu(stp + 2u * kTileB + vo);
+                                V v01 = Ops::vxor(v0, v1);
+                                const V p0 = Ops::madd_split(m, Ops::split(v1), l1);
+                                Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), p0));
+                                nibble_vec_fence2(m, v01);
+                                const V p1 = Ops::madd_split(m, Ops::split(v01), l2);
+                                Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), p1));
+                            }
+                            {
+                                const V v2 = Ops::loadu(stp + 1u * kTileB + vo);
+                                V m = Ops::mul_split(Ops::split(v2), l0);
+                                nibble_vec_fence(m);
+                                const V v3 = Ops::loadu(stp + 3u * kTileB + vo);
+                                V v23 = Ops::vxor(v2, v3);
+                                const V p2 = Ops::madd_split(m, Ops::split(v3), l1);
+                                Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), p2));
+                                nibble_vec_fence2(m, v23);
+                                const V p3 = Ops::madd_split(m, Ops::split(v23), l2);
+                                Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), p3));
+                            }
                         }
-                    }
+                    } else {
+                        {
+                            const auto l0 = lut_of<Ops>(twp->k[0]);
+                            const auto l1 = lut_of<Ops>(twp->k[1]);
+                            const auto l2 = lut_of<Ops>(twp->k[2]);
+                            for (size_t v = 0u; v < k_vecs; ++v) {
 #if defined(__GNUC__) || defined(__clang__)
-                    asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
+                                asm volatile("" : "+r"(v));
 #endif
-                    {
-                        const auto l3 = lut_of<Ops>(twp->k[3]);
-                        const auto l4 = lut_of<Ops>(twp->k[4]);
-                        const auto l5 = lut_of<Ops>(twp->k[5]);
-                        for (size_t v = 0u; v < k_vecs; ++v) {
-#if defined(__GNUC__) || defined(__clang__)
-                            asm volatile("" : "+r"(v));
-#endif
-                            const size_t vo = v * Ops::kW;
-                            const V v2 = Ops::loadu(stp + 1u * kTileB + vo);
-                            Ops::storeu(stp + 0u * kTileB + vo, Ops::vxor(Ops::loadu(stp + 0u * kTileB + vo), v2));
-                            V m = Ops::mul_split(Ops::split(v2), l3);
-                            nibble_vec_fence(m);
-                            const V v3 = Ops::loadu(stp + 3u * kTileB + vo);
-                            Ops::storeu(stp + 2u * kTileB + vo, Ops::vxor(Ops::loadu(stp + 2u * kTileB + vo), v3));
-                            V v23 = Ops::vxor(v2, v3);
-                            const V q0 = Ops::madd_split(m, Ops::split(v3), l4);
-                            Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), q0));
-                            nibble_vec_fence2(m, v23);
-                            const V q1 = Ops::madd_split(m, Ops::split(v23), l5);
-                            Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), q1));
+                                const size_t vo = v * Ops::kW;
+                                const V v0 = Ops::loadu(stp + 0u * kTileB + vo);
+                                V m = Ops::mul_split(Ops::split(v0), l0);
+                                nibble_vec_fence(m);
+                                const V v1 = Ops::loadu(stp + 2u * kTileB + vo);
+                                V v01 = Ops::vxor(v0, v1);
+                                const V p0 = Ops::madd_split(m, Ops::split(v1), l1);
+                                Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), p0));
+                                Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), p0));
+                                nibble_vec_fence2(m, v01);
+                                const V p1 = Ops::madd_split(m, Ops::split(v01), l2);
+                                Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), p1));
+                                Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), p1));
+                            }
                         }
-                    }
 #if defined(__GNUC__) || defined(__clang__)
-                    asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
+                        asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
 #endif
-                    {
-                        const auto l6 = lut_of<Ops>(twp->k[6]);
-                        const auto l7 = lut_of<Ops>(twp->k[7]);
-                        const auto l8 = lut_of<Ops>(twp->k[8]);
-                        for (size_t v = 0u; v < k_vecs; ++v) {
+                        {
+                            const auto l3 = lut_of<Ops>(twp->k[3]);
+                            const auto l4 = lut_of<Ops>(twp->k[4]);
+                            const auto l5 = lut_of<Ops>(twp->k[5]);
+                            for (size_t v = 0u; v < k_vecs; ++v) {
 #if defined(__GNUC__) || defined(__clang__)
-                            asm volatile("" : "+r"(v));
+                                asm volatile("" : "+r"(v));
 #endif
-                            const size_t vo = v * Ops::kW;
-                            const V u0 = Ops::loadu(stp + 0u * kTileB + vo);
-                            V m = Ops::mul_split(Ops::split(u0), l6);
-                            nibble_vec_fence(m);
-                            const V u1 = Ops::loadu(stp + 2u * kTileB + vo);
-                            V u01 = Ops::vxor(u0, u1);
-                            const V r0 = Ops::madd_split(m, Ops::split(u1), l7);
-                            Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), r0));
-                            nibble_vec_fence2(m, u01);
-                            const V r1 = Ops::madd_split(m, Ops::split(u01), l8);
-                            Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), r1));
+                                const size_t vo = v * Ops::kW;
+                                const V v2 = Ops::loadu(stp + 1u * kTileB + vo);
+                                Ops::storeu(stp + 0u * kTileB + vo, Ops::vxor(Ops::loadu(stp + 0u * kTileB + vo), v2));
+                                V m = Ops::mul_split(Ops::split(v2), l3);
+                                nibble_vec_fence(m);
+                                const V v3 = Ops::loadu(stp + 3u * kTileB + vo);
+                                Ops::storeu(stp + 2u * kTileB + vo, Ops::vxor(Ops::loadu(stp + 2u * kTileB + vo), v3));
+                                V v23 = Ops::vxor(v2, v3);
+                                const V q0 = Ops::madd_split(m, Ops::split(v3), l4);
+                                Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), q0));
+                                nibble_vec_fence2(m, v23);
+                                const V q1 = Ops::madd_split(m, Ops::split(v23), l5);
+                                Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), q1));
+                            }
+                        }
+#if defined(__GNUC__) || defined(__clang__)
+                        asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
+#endif
+                        {
+                            const auto l6 = lut_of<Ops>(twp->k[6]);
+                            const auto l7 = lut_of<Ops>(twp->k[7]);
+                            const auto l8 = lut_of<Ops>(twp->k[8]);
+                            for (size_t v = 0u; v < k_vecs; ++v) {
+#if defined(__GNUC__) || defined(__clang__)
+                                asm volatile("" : "+r"(v));
+#endif
+                                const size_t vo = v * Ops::kW;
+                                const V u0 = Ops::loadu(stp + 0u * kTileB + vo);
+                                V m = Ops::mul_split(Ops::split(u0), l6);
+                                nibble_vec_fence(m);
+                                const V u1 = Ops::loadu(stp + 2u * kTileB + vo);
+                                V u01 = Ops::vxor(u0, u1);
+                                const V r0 = Ops::madd_split(m, Ops::split(u1), l7);
+                                Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), r0));
+                                nibble_vec_fence2(m, u01);
+                                const V r1 = Ops::madd_split(m, Ops::split(u01), l8);
+                                Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), r1));
+                            }
                         }
                     }
                 }
@@ -4223,11 +4459,101 @@ static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
         Tw32Entry tws[32];
         uint16_t qss[32];
         bool nonzero[32];
+        bool all_sub16 = true;
         for (uint32_t k = 0u; k < n_sub; ++k) {
             const uint32_t c = coeffs[i0 + k];
             nonzero[k] = (c != 0u);
             qss[k] = src_qsimd8[i0 + k];
-            if (c != 0u) tws[k] = make_tw32_rt(c);
+            if (c != 0u) {
+                if ((c >> 16u) != 0u) all_sub16 = false;
+                tws[k] = make_tw32_rt(c);
+            }
+        }
+
+        if (all_sub16) {
+            static constexpr size_t kHalfSpan = 2u * Ops::kW;
+            for (size_t p_off = 0u; p_off < dst_qwire; p_off += Ops::kW) {
+                const bool full_out = (p_off + Ops::kW <= dst_qwire);
+                const size_t rem_q = full_out ? Ops::kW : (dst_qwire - p_off);
+                const size_t s_off = p_off << 2u;
+                V acc02_a = Ops::zero(), acc13_a = Ops::zero();
+                V acc02_b = Ops::zero(), acc13_b = Ops::zero();
+                for (uint32_t k = 0u; k < n_sub; ++k) {
+                    const size_t qs_k = qss[k];
+                    if (!nonzero[k] || qs_k <= s_off) continue;
+                    const uint8_t* const sp = srcs[i0 + k] + s_off;
+                    const size_t rem_s = qs_k - s_off;
+                    const Tw32Entry& tw = tws[k];
+                    const auto l0 = lut_streamed_of<Ops>(tw.k[0]);
+                    const auto l1 = lut_streamed_of<Ops>(tw.k[1]);
+                    const auto l2 = lut_streamed_of<Ops>(tw.k[2]);
+                    {
+                        alignas(64) uint8_t pad_a[kHalfSpan];
+                        const uint8_t* spa = sp;
+                        if (SERVAL_UNLIKELY(rem_s < kHalfSpan)) {
+                            const V z = Ops::zero();
+                            Ops::storeu(pad_a, z);
+                            Ops::storeu(pad_a + Ops::kW, z);
+                            vec_copy_range<Ops>(pad_a, sp, rem_s);
+                            spa = pad_a;
+                        }
+                        V u02, w13;
+                        Ops::deinterleave_u02_w13_pair(spa, u02, w13);
+                        const auto su = Ops::split(u02);
+                        const auto sw = Ops::split(w13);
+                        const V m = Ops::mul_split(su, l0);
+                        acc02_a = Ops::madd_split(Ops::vxor(acc02_a, m), sw, l1);
+                        acc13_a = Ops::madd_split(Ops::vxor(acc13_a, m), Ops::split_xor(su, sw), l2);
+                    }
+                    if (SERVAL_LIKELY(rem_s > kHalfSpan)) {
+                        const size_t rem_b = rem_s - kHalfSpan;
+                        alignas(64) uint8_t pad_b[kHalfSpan];
+                        const uint8_t* spb = sp + kHalfSpan;
+                        if (SERVAL_UNLIKELY(rem_b < kHalfSpan)) {
+                            const V z = Ops::zero();
+                            Ops::storeu(pad_b, z);
+                            Ops::storeu(pad_b + Ops::kW, z);
+                            vec_copy_range<Ops>(pad_b, spb, rem_b);
+                            spb = pad_b;
+                        }
+                        V u02, w13;
+                        Ops::deinterleave_u02_w13_pair(spb, u02, w13);
+                        const auto su = Ops::split(u02);
+                        const auto sw = Ops::split(w13);
+                        const V m = Ops::mul_split(su, l0);
+                        acc02_b = Ops::madd_split(Ops::vxor(acc02_b, m), sw, l1);
+                        acc13_b = Ops::madd_split(Ops::vxor(acc13_b, m), Ops::split_xor(su, sw), l2);
+                    }
+                }
+                V y0, y2, y1, y3;
+                Ops::unscramble_02(acc02_a, acc02_b, y0, y2);
+                Ops::unscramble_02(acc13_a, acc13_b, y1, y3);
+                if (full_out) {
+                    if (acc_sub) {
+                        y0 = Ops::vxor(y0, Ops::loadu(dst + p_off));
+                        y2 = Ops::vxor(y2, Ops::loadu(dst + ps + p_off));
+                        y1 = Ops::vxor(y1, Ops::loadu(dst + ps2 + p_off));
+                        y3 = Ops::vxor(y3, Ops::loadu(dst + ps3 + p_off));
+                    }
+                    Ops::storeu(dst + p_off, y0);
+                    Ops::storeu(dst + ps + p_off, y2);
+                    Ops::storeu(dst + ps2 + p_off, y1);
+                    Ops::storeu(dst + ps3 + p_off, y3);
+                } else {
+                    const auto mk = Ops::tail_mask(rem_q);
+                    if (acc_sub) {
+                        y0 = Ops::vxor(y0, Ops::maskz_loadu(mk, dst + p_off));
+                        y2 = Ops::vxor(y2, Ops::maskz_loadu(mk, dst + ps + p_off));
+                        y1 = Ops::vxor(y1, Ops::maskz_loadu(mk, dst + ps2 + p_off));
+                        y3 = Ops::vxor(y3, Ops::maskz_loadu(mk, dst + ps3 + p_off));
+                    }
+                    Ops::mask_storeu(dst + p_off, mk, y0);
+                    Ops::mask_storeu(dst + ps + p_off, mk, y2);
+                    Ops::mask_storeu(dst + ps2 + p_off, mk, y1);
+                    Ops::mask_storeu(dst + ps3 + p_off, mk, y3);
+                }
+            }
+            continue;
         }
 
         for (size_t p_off = 0u; p_off < dst_qwire; p_off += Ops::kW) {
@@ -4268,30 +4594,46 @@ static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
                 V v0, v2, v1, v3;
                 Ops::deinterleave4_vecs(sp_eff, v0, v2, v1, v3);
                 const Tw32Entry& tw = tws[k];
-                {
+                if ((tw.k[3] | tw.k[4] | tw.k[5]) == 0u) {
+                    const auto l0 = lut_streamed_of<Ops>(tw.k[0]);
+                    const auto l1 = lut_streamed_of<Ops>(tw.k[1]);
+                    const auto l2 = lut_streamed_of<Ops>(tw.k[2]);
                     const auto s0 = Ops::split(v0);
                     const auto s1 = Ops::split(v1);
-                    const V m = Ops::mul_split(s0, lut_streamed_of<Ops>(tw.k[0]));
-                    const V p0 = Ops::madd_split(m, s1, lut_streamed_of<Ops>(tw.k[1]));
-                    y0 = Ops::vxor(y0, p0);
-                    y2 = Ops::vxor(y2, p0);
-                    const V p1 = Ops::madd_split(m, Ops::split_xor(s0, s1), lut_streamed_of<Ops>(tw.k[2]));
-                    y1 = Ops::vxor(y1, p1);
-                    y3 = Ops::vxor(y3, p1);
-                }
-                {
+                    const V m0 = Ops::mul_split(s0, l0);
+                    y0 = Ops::madd_split(Ops::vxor(y0, m0), s1, l1);
+                    y1 = Ops::madd_split(Ops::vxor(y1, m0), Ops::split_xor(s0, s1), l2);
                     const auto s2 = Ops::split(v2);
                     const auto s3 = Ops::split(v3);
-                    const V m = Ops::mul_split(s2, lut_streamed_of<Ops>(tw.k[3]));
-                    y0 = Ops::madd_split(Ops::vxor(y0, m), s3, lut_streamed_of<Ops>(tw.k[4]));
-                    y1 = Ops::madd_split(Ops::vxor(y1, m), Ops::split_xor(s2, s3), lut_streamed_of<Ops>(tw.k[5]));
-                }
-                {
-                    const auto u0 = Ops::split(Ops::vxor(v0, v2));
-                    const auto u1 = Ops::split(Ops::vxor(v1, v3));
-                    const V m = Ops::mul_split(u0, lut_streamed_of<Ops>(tw.k[6]));
-                    y2 = Ops::madd_split(Ops::vxor(y2, m), u1, lut_streamed_of<Ops>(tw.k[7]));
-                    y3 = Ops::madd_split(Ops::vxor(y3, m), Ops::split_xor(u0, u1), lut_streamed_of<Ops>(tw.k[8]));
+                    const V m2 = Ops::mul_split(s2, l0);
+                    y2 = Ops::madd_split(Ops::vxor(y2, m2), s3, l1);
+                    y3 = Ops::madd_split(Ops::vxor(y3, m2), Ops::split_xor(s2, s3), l2);
+                } else {
+                    {
+                        const auto s0 = Ops::split(v0);
+                        const auto s1 = Ops::split(v1);
+                        const V m = Ops::mul_split(s0, lut_streamed_of<Ops>(tw.k[0]));
+                        const V p0 = Ops::madd_split(m, s1, lut_streamed_of<Ops>(tw.k[1]));
+                        y0 = Ops::vxor(y0, p0);
+                        y2 = Ops::vxor(y2, p0);
+                        const V p1 = Ops::madd_split(m, Ops::split_xor(s0, s1), lut_streamed_of<Ops>(tw.k[2]));
+                        y1 = Ops::vxor(y1, p1);
+                        y3 = Ops::vxor(y3, p1);
+                    }
+                    {
+                        const auto s2 = Ops::split(v2);
+                        const auto s3 = Ops::split(v3);
+                        const V m = Ops::mul_split(s2, lut_streamed_of<Ops>(tw.k[3]));
+                        y0 = Ops::madd_split(Ops::vxor(y0, m), s3, lut_streamed_of<Ops>(tw.k[4]));
+                        y1 = Ops::madd_split(Ops::vxor(y1, m), Ops::split_xor(s2, s3), lut_streamed_of<Ops>(tw.k[5]));
+                    }
+                    {
+                        const auto u0 = Ops::split(Ops::vxor(v0, v2));
+                        const auto u1 = Ops::split(Ops::vxor(v1, v3));
+                        const V m = Ops::mul_split(u0, lut_streamed_of<Ops>(tw.k[6]));
+                        y2 = Ops::madd_split(Ops::vxor(y2, m), u1, lut_streamed_of<Ops>(tw.k[7]));
+                        y3 = Ops::madd_split(Ops::vxor(y3, m), Ops::split_xor(u0, u1), lut_streamed_of<Ops>(tw.k[8]));
+                    }
                 }
             }
 
@@ -4519,5 +4861,572 @@ static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* co
                 dst[ps3 + off] = static_cast<uint8_t>(p1 ^ r1);
             }
         }
+    }
+}
+
+template <typename Ops>
+static SERVAL_FORCE_INLINE void nibble_stream_uep_xor_1dst(
+    uint8_t* dst, const uint8_t* const* srcs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+    using V = typename Ops::Vec;
+    constexpr size_t W = Ops::kW;
+    constexpr size_t W4 = W * 4u;
+    size_t off = 0u;
+    for (; off + W4 <= nbytes; off += W4) {
+        V a0, a1, a2, a3;
+        uint32_t i = 0u;
+        if (accumulate) {
+            a0 = Ops::loadu(dst + off);
+            a1 = Ops::loadu(dst + off + W);
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0, a1);
+#endif
+            a2 = Ops::loadu(dst + off + 2u * W);
+            a3 = Ops::loadu(dst + off + 3u * W);
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a2, a3);
+#endif
+        } else if (cnt >= 2u) {
+            const uint8_t* const s0 = srcs[0] + off;
+            const uint8_t* const s1 = srcs[1] + off;
+            a0 = Ops::vxor(Ops::loadu(s0), Ops::loadu(s1));
+            a1 = Ops::vxor(Ops::loadu(s0 + W), Ops::loadu(s1 + W));
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0, a1);
+#endif
+            a2 = Ops::vxor(Ops::loadu(s0 + 2u * W), Ops::loadu(s1 + 2u * W));
+            a3 = Ops::vxor(Ops::loadu(s0 + 3u * W), Ops::loadu(s1 + 3u * W));
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a2, a3);
+#endif
+            i = 2u;
+        } else {
+            const uint8_t* const s0 = srcs[0] + off;
+            a0 = Ops::loadu(s0);
+            a1 = Ops::loadu(s0 + W);
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0, a1);
+#endif
+            a2 = Ops::loadu(s0 + 2u * W);
+            a3 = Ops::loadu(s0 + 3u * W);
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a2, a3);
+#endif
+            i = 1u;
+        }
+        for (; i + 2u <= cnt; i += 2u) {
+            const uint8_t* const sa = srcs[i] + off;
+            const uint8_t* const sb = srcs[i + 1u] + off;
+            a0 = Ops::vxor3(a0, Ops::loadu(sa), Ops::loadu(sb));
+            a1 = Ops::vxor3(a1, Ops::loadu(sa + W), Ops::loadu(sb + W));
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0, a1);
+#endif
+            a2 = Ops::vxor3(a2, Ops::loadu(sa + 2u * W), Ops::loadu(sb + 2u * W));
+            a3 = Ops::vxor3(a3, Ops::loadu(sa + 3u * W), Ops::loadu(sb + 3u * W));
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a2, a3);
+#endif
+        }
+        if (i < cnt) {
+            const uint8_t* const sa = srcs[i] + off;
+            a0 = Ops::vxor(a0, Ops::loadu(sa));
+            a1 = Ops::vxor(a1, Ops::loadu(sa + W));
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0, a1);
+#endif
+            a2 = Ops::vxor(a2, Ops::loadu(sa + 2u * W));
+            a3 = Ops::vxor(a3, Ops::loadu(sa + 3u * W));
+            #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a2, a3);
+#endif
+        }
+        Ops::storeu(dst + off, a0);
+        Ops::storeu(dst + off + W, a1);
+        #if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0, a1);
+#endif
+        Ops::storeu(dst + off + 2u * W, a2);
+        Ops::storeu(dst + off + 3u * W, a3);
+    }
+    for (; off + W <= nbytes; off += W) {
+        V a0;
+        uint32_t i = 0u;
+        if (accumulate) {
+            a0 = Ops::loadu(dst + off);
+        } else {
+            a0 = Ops::loadu(srcs[0] + off);
+            i = 1u;
+        }
+        for (; i + 2u <= cnt; i += 2u) {
+            a0 = Ops::vxor3(a0, Ops::loadu(srcs[i] + off), Ops::loadu(srcs[i + 1u] + off));
+        }
+        if (i < cnt) {
+            a0 = Ops::vxor(a0, Ops::loadu(srcs[i] + off));
+        }
+        Ops::storeu(dst + off, a0);
+    }
+    if constexpr (Ops::kHasMaskedTail) {
+        if (off < nbytes) {
+            const auto mk = Ops::tail_mask(nbytes - off);
+            V a0;
+            uint32_t i = 0u;
+            if (accumulate) {
+                a0 = Ops::maskz_loadu(mk, dst + off);
+            } else {
+                a0 = Ops::maskz_loadu(mk, srcs[0] + off);
+                i = 1u;
+            }
+            for (; i + 2u <= cnt; i += 2u) {
+                a0 = Ops::vxor3(a0, Ops::maskz_loadu(mk, srcs[i] + off),
+                                Ops::maskz_loadu(mk, srcs[i + 1u] + off));
+            }
+            if (i < cnt) {
+                a0 = Ops::vxor(a0, Ops::maskz_loadu(mk, srcs[i] + off));
+            }
+            Ops::mask_storeu(dst + off, mk, a0);
+            return;
+        }
+    }
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+    SERVAL_AVX128_NOVEC_LOOP
+#endif
+    for (; off < nbytes; ++off) {
+        uint8_t acc = accumulate ? dst[off] : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            acc ^= srcs[i][off];
+        }
+        dst[off] = acc;
+    }
+}
+
+template <typename Ops>
+static SERVAL_NOINLINE void nibble_varlen_xor_w32_aligned64(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    using V = typename Ops::Vec;
+    size_t off = 0u;
+    // Zero-sort off-outer 128B 4-YMM pure XOR (0 boff stalls, 1 dst write pass, 0 spills!).
+    for (; off + 128u <= nbytes; off += 128u) {
+        V a0 = accumulate ? Ops::loadu(dst + off) : Ops::zero();
+        V a1 = accumulate ? Ops::loadu(dst + off + 32u) : Ops::zero();
+        V a2 = accumulate ? Ops::loadu(dst + off + 64u) : Ops::zero();
+        V a3 = accumulate ? Ops::loadu(dst + off + 96u) : Ops::zero();
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const size_t qs_i = src_qsimd8[i];
+            if (qs_i <= off) continue;
+            const uint8_t* const sp = srcs[i] + off;
+            if (SERVAL_LIKELY(qs_i >= off + 128u)) {
+                a0 = Ops::vxor(a0, Ops::loadu(sp));
+                a1 = Ops::vxor(a1, Ops::loadu(sp + 32u));
+                a2 = Ops::vxor(a2, Ops::loadu(sp + 64u));
+                a3 = Ops::vxor(a3, Ops::loadu(sp + 96u));
+            } else {
+                // qs_i is a multiple of 64 and off < qs_i < off + 128 => qs_i == off + 64!
+                a0 = Ops::vxor(a0, Ops::loadu(sp));
+                a1 = Ops::vxor(a1, Ops::loadu(sp + 32u));
+            }
+        }
+        Ops::storeu(dst + off, a0);
+        Ops::storeu(dst + off + 32u, a1);
+        Ops::storeu(dst + off + 64u, a2);
+        Ops::storeu(dst + off + 96u, a3);
+    }
+    for (; off + 32u <= nbytes; off += 32u) {
+        V a0 = accumulate ? Ops::loadu(dst + off) : Ops::zero();
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (src_qsimd8[i] > off) a0 = Ops::vxor(a0, Ops::loadu(srcs[i] + off));
+        }
+        Ops::storeu(dst + off, a0);
+    }
+    for (; off + 8u <= nbytes; off += 8u) {
+        uint64_t acc = 0u;
+        if (accumulate) std::memcpy(&acc, dst + off, 8u);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (src_qsimd8[i] > off) {
+                uint64_t v;
+                std::memcpy(&v, srcs[i] + off, 8u);
+                acc ^= v;
+            }
+        }
+        std::memcpy(dst + off, &acc, 8u);
+    }
+    for (; off < nbytes; ++off) {
+        uint8_t acc = accumulate ? dst[off] : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (src_qsimd8[i] > off) acc ^= srcs[i][off];
+        }
+        dst[off] = acc;
+    }
+}
+
+template <typename Ops>
+static SERVAL_NOINLINE void nibble_stream_uep_gf8_varlen_dot_1dst(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+
+    using V = typename Ops::Vec;
+    static constexpr size_t W = Ops::kW;
+
+    if (coeffs == nullptr) {
+        if constexpr (W == 32u) {
+            uint16_t qs_or = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) qs_or |= src_qsimd8[i];
+            if (SERVAL_LIKELY((qs_or & 63u) == 0u)) {
+                nibble_varlen_xor_w32_aligned64<Ops>(dst, srcs, src_qsimd8, cnt, nbytes, accumulate);
+                return;
+            }
+        }
+        if constexpr (!Ops::kLargeRegFile) {
+            bool wrote = accumulate;
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const size_t qs = src_qsimd8[j];
+                if (qs == 0u) continue;
+                const size_t lim = (qs < nbytes) ? qs : nbytes;
+                if (!wrote) {
+                    vec_copy_range<Ops>(dst, srcs[j], lim);
+                    if (lim < nbytes) vec_zero_range<Ops>(dst + lim, nbytes - lim);
+                    wrote = true;
+                } else {
+                    vec_xor_range<Ops>(dst, srcs[j], lim);
+                }
+            }
+            if (!wrote) vec_zero_range<Ops>(dst, nbytes);
+        } else {
+            size_t off = 0u;
+            for (; off + 2u * W <= nbytes; off += 2u * W) {
+                V a0 = accumulate ? Ops::loadu(dst + off) : Ops::zero();
+                V a1 = accumulate ? Ops::loadu(dst + off + W) : Ops::zero();
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const size_t qs_i = src_qsimd8[i];
+                    if (qs_i <= off) continue;
+                    const uint8_t* const sp = srcs[i] + off;
+                    if (SERVAL_LIKELY(qs_i >= off + 2u * W)) {
+                        a0 = Ops::vxor(a0, Ops::loadu(sp));
+                        a1 = Ops::vxor(a1, Ops::loadu(sp + W));
+                    } else if constexpr (W == 64u) {
+                        if (SERVAL_LIKELY(qs_i == off + 64u)) {
+                            a0 = Ops::vxor(a0, Ops::loadu(sp));
+                        } else {
+                            const size_t rem = qs_i - off;
+                            a0 = Ops::vxor(a0, Ops::maskz_loadu(Ops::tail_mask(rem), sp));
+                            if (rem > 64u) a1 = Ops::vxor(a1, Ops::maskz_loadu(Ops::tail_mask(rem - 64u), sp + 64u));
+                        }
+                    } else {
+                        alignas(64) uint8_t pad[2u * W];
+                        uint8_t* pp = pad;
+#if defined(__GNUC__) || defined(__clang__)
+                        asm volatile("" : "+r"(pp) : : "memory");
+#endif
+                        vec_zero_range<Ops>(pp, 2u * W);
+                        vec_copy_range<Ops>(pp, sp, qs_i - off);
+                        a0 = Ops::vxor(a0, Ops::loadu(pp));
+                        a1 = Ops::vxor(a1, Ops::loadu(pp + W));
+                    }
+                }
+                Ops::storeu(dst + off, a0);
+                Ops::storeu(dst + off + W, a1);
+            }
+            for (; off + W <= nbytes; off += W) {
+                V a0 = accumulate ? Ops::loadu(dst + off) : Ops::zero();
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const size_t qs_i = src_qsimd8[i];
+                    if (qs_i <= off) continue;
+                    if (SERVAL_LIKELY(qs_i >= off + W)) {
+                        a0 = Ops::vxor(a0, Ops::loadu(srcs[i] + off));
+                    } else if constexpr (Ops::kHasMaskedTail) {
+                        a0 = Ops::vxor(a0, Ops::maskz_loadu(Ops::tail_mask(qs_i - off), srcs[i] + off));
+                    } else {
+                        alignas(64) uint8_t pad[W];
+                        uint8_t* pp = pad;
+#if defined(__GNUC__) || defined(__clang__)
+                        asm volatile("" : "+r"(pp) : : "memory");
+#endif
+                        vec_zero_range<Ops>(pp, W);
+                        vec_copy_range<Ops>(pp, srcs[i] + off, qs_i - off);
+                        a0 = Ops::vxor(a0, Ops::loadu(pp));
+                    }
+                }
+                Ops::storeu(dst + off, a0);
+            }
+            if constexpr (Ops::kHasMaskedTail) {
+                if (off < nbytes) {
+                    const size_t tile = nbytes - off;
+                    const auto mk = Ops::tail_mask(tile);
+                    V a0 = accumulate ? Ops::maskz_loadu(mk, dst + off) : Ops::zero();
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const size_t qs_i = src_qsimd8[i];
+                        if (qs_i <= off) continue;
+                        const size_t rem = (qs_i - off < tile) ? (qs_i - off) : tile;
+                        a0 = Ops::vxor(a0, Ops::maskz_loadu(Ops::tail_mask(rem), srcs[i] + off));
+                    }
+                    Ops::mask_storeu(dst + off, mk, a0);
+                    return;
+                }
+            }
+            for (; off < nbytes; ++off) {
+                uint8_t acc = accumulate ? dst[off] : 0u;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    if (src_qsimd8[i] > off) acc ^= srcs[i][off];
+                }
+                dst[off] = acc;
+            }
+        }
+        return;
+    }
+
+    if constexpr (!Ops::kLargeRegFile) {
+        // 16-reg ISAs (AVX2, AVX-128, SSSE3, WASM SIMD128): j-outer over 2048B L1D slab
+        // hoisting Lut ONCE per packet, stopping at qs_j, with SIMD-padded < W tail (0 gf8_mul_rt!).
+        static constexpr size_t kSlab = 2048u;
+        for (size_t sb = 0u; sb < nbytes; sb += kSlab) {
+            const size_t len = (nbytes - sb > kSlab) ? kSlab : (nbytes - sb);
+            uint8_t* const dp = dst + sb;
+            bool wrote = accumulate;
+
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const uint8_t c = coeffs[j];
+                const size_t qs = src_qsimd8[j];
+                if (c == 0u || qs <= sb) continue;
+                const size_t rem_s = qs - sb;
+                const size_t lim = (rem_s < len) ? rem_s : len;
+                const uint8_t* const sp = srcs[j] + sb;
+                size_t pos = 0u;
+
+                if (!wrote) {
+                    if (c == 1u) {
+                        vec_copy_range<Ops>(dp, sp, lim);
+                    } else {
+                        const auto l = lut_of<Ops>(c);
+                        if constexpr (W == 32u) {
+                            for (; pos + 4u * W <= lim; pos += 4u * W) {
+                                const V p0 = Ops::mul_split(Ops::split(Ops::loadu(sp + pos)), l);
+                                const V p1 = Ops::mul_split(Ops::split(Ops::loadu(sp + pos + W)), l);
+                                const V p2 = Ops::mul_split(Ops::split(Ops::loadu(sp + pos + 2u * W)), l);
+                                const V p3 = Ops::mul_split(Ops::split(Ops::loadu(sp + pos + 3u * W)), l);
+                                Ops::storeu(dp + pos, p0);
+                                Ops::storeu(dp + pos + W, p1);
+                                Ops::storeu(dp + pos + 2u * W, p2);
+                                Ops::storeu(dp + pos + 3u * W, p3);
+                            }
+                        }
+                        for (; pos + 2u * W <= lim; pos += 2u * W) {
+                            const V p0 = Ops::mul_split(Ops::split(Ops::loadu(sp + pos)), l);
+                            const V p1 = Ops::mul_split(Ops::split(Ops::loadu(sp + pos + W)), l);
+                            Ops::storeu(dp + pos, p0);
+                            Ops::storeu(dp + pos + W, p1);
+                        }
+                        for (; pos + W <= lim; pos += W) {
+                            Ops::storeu(dp + pos, Ops::mul_split(Ops::split(Ops::loadu(sp + pos)), l));
+                        }
+                        if (pos < lim) {
+                            const size_t rem = lim - pos;
+                            alignas(64) uint8_t ps_b[W];
+                            alignas(64) uint8_t pd_b[W];
+                            uint8_t* psp = ps_b;
+                            uint8_t* pdp = pd_b;
+#if defined(__GNUC__) || defined(__clang__)
+                            asm volatile("" : "+r"(psp), "+r"(pdp) : : "memory");
+#endif
+                            std::memcpy(psp, sp + pos, rem);
+                            Ops::storeu(pdp, Ops::mul_split(Ops::split(Ops::loadu(psp)), l));
+                            std::memcpy(dp + pos, pdp, rem);
+                        }
+                    }
+                    if (lim < len) vec_zero_range<Ops>(dp + lim, len - lim);
+                    wrote = true;
+                } else if (c == 1u) {
+                    vec_xor_range<Ops>(dp, sp, lim);
+                } else {
+                    const auto l = lut_of<Ops>(c);
+                    if constexpr (W == 32u) {
+                        for (; pos + 4u * W <= lim; pos += 4u * W) {
+                            const V p0 = Ops::madd_split(Ops::loadu(dp + pos), Ops::split(Ops::loadu(sp + pos)), l);
+                            const V p1 = Ops::madd_split(Ops::loadu(dp + pos + W), Ops::split(Ops::loadu(sp + pos + W)), l);
+                            const V p2 = Ops::madd_split(Ops::loadu(dp + pos + 2u * W), Ops::split(Ops::loadu(sp + pos + 2u * W)), l);
+                            const V p3 = Ops::madd_split(Ops::loadu(dp + pos + 3u * W), Ops::split(Ops::loadu(sp + pos + 3u * W)), l);
+                            Ops::storeu(dp + pos, p0);
+                            Ops::storeu(dp + pos + W, p1);
+                            Ops::storeu(dp + pos + 2u * W, p2);
+                            Ops::storeu(dp + pos + 3u * W, p3);
+                        }
+                    }
+                    for (; pos + 2u * W <= lim; pos += 2u * W) {
+                        const V p0 = Ops::madd_split(Ops::loadu(dp + pos), Ops::split(Ops::loadu(sp + pos)), l);
+                        const V p1 = Ops::madd_split(Ops::loadu(dp + pos + W), Ops::split(Ops::loadu(sp + pos + W)), l);
+                        Ops::storeu(dp + pos, p0);
+                        Ops::storeu(dp + pos + W, p1);
+                    }
+                    for (; pos + W <= lim; pos += W) {
+                        Ops::storeu(dp + pos, Ops::madd_split(Ops::loadu(dp + pos), Ops::split(Ops::loadu(sp + pos)), l));
+                    }
+                    if (pos < lim) {
+                        const size_t rem = lim - pos;
+                        alignas(64) uint8_t ps_b[W];
+                        alignas(64) uint8_t pd_b[W];
+                        uint8_t* psp = ps_b;
+                        uint8_t* pdp = pd_b;
+#if defined(__GNUC__) || defined(__clang__)
+                        asm volatile("" : "+r"(psp), "+r"(pdp) : : "memory");
+#endif
+                        std::memcpy(psp, sp + pos, rem);
+                        Ops::storeu(pdp, Ops::mul_split(Ops::split(Ops::loadu(psp)), l));
+                        vec_xor_range<Ops>(dp + pos, pdp, rem);
+                    }
+                }
+            }
+            if (!wrote) vec_zero_range<Ops>(dp, len);
+        }
+        return;
+    }
+
+    // 32-reg ISAs (AVX-512, ARM64 NEON): off-outer in-register accumulator path (+32% on AVX-512!).
+    static constexpr size_t kStep = 2u * W;
+    const uint8_t* sp_act[32];
+    uint16_t qs_act[32];
+    uint8_t c_act[32];
+    bool any_written = accumulate;
+
+    for (uint32_t base = 0u; base < cnt; base += 32u) {
+        const uint32_t n_raw = (cnt - base > 32u) ? 32u : (cnt - base);
+        uint32_t n_live = 0u;
+        uint16_t min_qs = 0xFFFFu;
+        for (uint32_t i = 0u; i < n_raw; ++i) {
+            const uint8_t c = coeffs[base + i];
+            const uint16_t qs = src_qsimd8[base + i];
+            if (c == 0u || qs == 0u) continue;
+            sp_act[n_live] = srcs[base + i];
+            qs_act[n_live] = qs;
+            c_act[n_live] = c;
+            if (qs < min_qs) min_qs = qs;
+            ++n_live;
+        }
+        if (n_live == 0u) continue;
+        const bool acc_sub = any_written;
+        any_written = true;
+        size_t off = 0u;
+
+        for (; off + kStep <= nbytes; off += kStep) {
+            V a0 = acc_sub ? Ops::loadu(dst + off) : Ops::zero();
+            V a1 = acc_sub ? Ops::loadu(dst + off + W) : Ops::zero();
+            if (SERVAL_LIKELY(off + kStep <= min_qs)) {
+                for (uint32_t i = 0u; i < n_live; ++i) {
+                    const uint8_t* const sp = sp_act[i] + off;
+                    const uint8_t c = c_act[i];
+                    a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(sp)), lut_streamed_of<Ops>(c));
+                    a1 = Ops::madd_split(a1, Ops::split(Ops::loadu(sp + W)), lut_streamed_of<Ops>(c));
+                }
+            } else {
+                uint32_t w_idx = 0u;
+                uint16_t next_min = 0xFFFFu;
+                for (uint32_t i = 0u; i < n_live; ++i) {
+                    const uint16_t qs_i = qs_act[i];
+                    if (qs_i <= off) continue;
+                    if (w_idx != i) {
+                        sp_act[w_idx] = sp_act[i];
+                        qs_act[w_idx] = qs_i;
+                        c_act[w_idx] = c_act[i];
+                    }
+                    if (qs_i < next_min) next_min = qs_i;
+                    ++w_idx;
+                }
+                n_live = w_idx;
+                min_qs = next_min;
+                for (uint32_t i = 0u; i < n_live; ++i) {
+                    const size_t qs_i = qs_act[i];
+                    const uint8_t* const sp = sp_act[i] + off;
+                    const uint8_t c = c_act[i];
+                    if (SERVAL_LIKELY(qs_i >= off + kStep)) {
+                        a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(sp)), lut_streamed_of<Ops>(c));
+                        a1 = Ops::madd_split(a1, Ops::split(Ops::loadu(sp + W)), lut_streamed_of<Ops>(c));
+                    } else if constexpr (W == 64u) {
+                        if (SERVAL_LIKELY(qs_i == off + 64u)) {
+                            a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(sp)), lut_streamed_of<Ops>(c));
+                        } else {
+                            const size_t rem = qs_i - off;
+                            a0 = Ops::madd_split(a0, Ops::split(Ops::maskz_loadu(Ops::tail_mask(rem), sp)), lut_streamed_of<Ops>(c));
+                            if (rem > 64u) {
+                                a1 = Ops::madd_split(a1, Ops::split(Ops::maskz_loadu(Ops::tail_mask(rem - 64u), sp + 64u)), lut_streamed_of<Ops>(c));
+                            }
+                        }
+                    } else {
+                        alignas(64) uint8_t pad[kStep];
+                        uint8_t* pp = pad;
+#if defined(__GNUC__) || defined(__clang__)
+                        asm volatile("" : "+r"(pp) : : "memory");
+#endif
+                        vec_zero_range<Ops>(pp, kStep);
+                        vec_copy_range<Ops>(pp, sp, qs_i - off);
+                        a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(pp)), lut_streamed_of<Ops>(c));
+                        a1 = Ops::madd_split(a1, Ops::split(Ops::loadu(pp + W)), lut_streamed_of<Ops>(c));
+                    }
+                }
+            }
+            Ops::storeu(dst + off, a0);
+            Ops::storeu(dst + off + W, a1);
+        }
+
+        for (; off + W <= nbytes; off += W) {
+            V a0 = acc_sub ? Ops::loadu(dst + off) : Ops::zero();
+            for (uint32_t i = 0u; i < n_live; ++i) {
+                const size_t qs_i = qs_act[i];
+                if (qs_i <= off) continue;
+                const uint8_t* const sp = sp_act[i] + off;
+                const uint8_t c = c_act[i];
+                if (SERVAL_LIKELY(qs_i >= off + W)) {
+                    a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(sp)), lut_streamed_of<Ops>(c));
+                } else if constexpr (Ops::kHasMaskedTail) {
+                    a0 = Ops::madd_split(a0, Ops::split(Ops::maskz_loadu(Ops::tail_mask(qs_i - off), sp)), lut_streamed_of<Ops>(c));
+                } else {
+                    alignas(64) uint8_t pad[W];
+                    uint8_t* pp = pad;
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+r"(pp) : : "memory");
+#endif
+                    vec_zero_range<Ops>(pp, W);
+                    vec_copy_range<Ops>(pp, sp, qs_i - off);
+                    a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(pp)), lut_streamed_of<Ops>(c));
+                }
+            }
+            Ops::storeu(dst + off, a0);
+        }
+        if constexpr (Ops::kHasMaskedTail) {
+            if (off < nbytes) {
+                const size_t tile = nbytes - off;
+                const auto mk = Ops::tail_mask(tile);
+                V a0 = acc_sub ? Ops::maskz_loadu(mk, dst + off) : Ops::zero();
+                for (uint32_t i = 0u; i < n_live; ++i) {
+                    const size_t qs_i = qs_act[i];
+                    if (qs_i <= off) continue;
+                    const size_t rem = (qs_i - off < tile) ? (qs_i - off) : tile;
+                    const auto smk = Ops::tail_mask(rem);
+                    a0 = Ops::madd_split(a0, Ops::split(Ops::maskz_loadu(smk, sp_act[i] + off)), lut_streamed_of<Ops>(c_act[i]));
+                }
+                Ops::mask_storeu(dst + off, mk, a0);
+                continue;
+            }
+        }
+        for (; off < nbytes; ++off) {
+            uint8_t acc = acc_sub ? dst[off] : 0u;
+            for (uint32_t i = 0u; i < n_live; ++i) {
+                if (qs_act[i] <= off) continue;
+                acc ^= gf8_mul_rt(sp_act[i][off], c_act[i]);
+            }
+            dst[off] = acc;
+        }
+    }
+    if (!any_written) {
+        std::memset(dst, 0, nbytes);
     }
 }

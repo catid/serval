@@ -29,6 +29,17 @@ struct WasmStreamOps : WasmNibbleOps {
         wasm_v128_store(dst4 + 48u, wasm_i8x16_shuffle(od01, od23, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
     }
 
+    static SERVAL_FORCE_INLINE void deinterleave_u02_w13_pair(const uint8_t* s32, Vec& u02, Vec& w13) noexcept {
+        const v128_t a = wasm_v128_load(s32 + 0u);
+        const v128_t b = wasm_v128_load(s32 + 16u);
+        u02 = wasm_i8x16_shuffle(a, b, 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29);
+        w13 = wasm_i8x16_shuffle(a, b, 2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31);
+    }
+    static SERVAL_FORCE_INLINE void unscramble_02(Vec acc_a, Vec acc_b, Vec& y0, Vec& y2) noexcept {
+        y0 = wasm_i8x16_shuffle(acc_a, acc_b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        y2 = wasm_i8x16_shuffle(acc_a, acc_b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    }
+
     static SERVAL_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
         return load_lut(lo, hi);
     }
@@ -234,6 +245,21 @@ void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
         wasm_v128_store(dst + (b << 5u), lo);
         wasm_v128_store(dst + (b << 5u) + 16u, hi);
     }
+}
+
+
+void stream_uep_xor_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
+                               uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_xor_1dst<WasmStreamOps>(dst, srcs, cnt, nbytes, accumulate);
+}
+
+
+void stream_uep_gf8_varlen_dot_1dst_wasm_simd128(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_gf8_varlen_dot_1dst<WasmStreamOps>(
+        dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
 }
 
 }  // namespace serval::v2::stream

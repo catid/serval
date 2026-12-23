@@ -219,4 +219,76 @@ void stream_deinterleave4_avx512(uint8_t* SERVAL_RESTRICT d0,
                                  size_t n_quads) noexcept;
 #endif
 
+
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+void stream_uep_gf8_varlen_dot_1dst_neon(uint8_t* dst, const uint8_t* const* srcs,
+                                         const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                         uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
+                                                 const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                                 uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs,
+                                          const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                          uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_avx128(uint8_t* dst, const uint8_t* const* srcs,
+                                           const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                           uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs,
+                                         const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                         uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_avx2_gfni(uint8_t* dst, const uint8_t* const* srcs,
+                                              const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                              uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs,
+                                           const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                           uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
+void stream_uep_gf8_varlen_dot_1dst_avx512_gfni(uint8_t* dst, const uint8_t* const* srcs,
+                                                const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                                uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+
+void stream_uep_gf8_varlen_dot_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
+                                           const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                           uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+void stream_uep_xor_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
+                                uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+void stream_uep_xor_1dst_neon(uint8_t* dst, const uint8_t* const* srcs,
+                              uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+void stream_uep_xor_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
+                                      uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+void stream_uep_xor_1dst_ssse3(uint8_t* dst, const uint8_t* const* srcs,
+                               uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+void stream_uep_xor_1dst_avx128(uint8_t* dst, const uint8_t* const* srcs,
+                                uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+void stream_uep_xor_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs,
+                              uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+void stream_uep_xor_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs,
+                                uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+
 }  // namespace serval::v2::stream

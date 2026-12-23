@@ -103,6 +103,20 @@ struct Avx128NibbleOps {
         _mm_store_si128(reinterpret_cast<__m128i*>(dst4 + 48u), _mm_unpackhi_epi64(t01_hi, t23_hi));
     }
 
+    static SERVAL_FORCE_INLINE void deinterleave_u02_w13_pair(const uint8_t* s32, Vec& u02, Vec& w13) noexcept {
+        const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s32 + 0u)), shuf);
+        const __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s32 + 16u)), shuf);
+        u02 = _mm_unpacklo_epi64(s0, s1);
+        w13 = _mm_unpackhi_epi64(s0, s1);
+    }
+    static SERVAL_FORCE_INLINE void unscramble_02(Vec acc_a, Vec acc_b, Vec& y0, Vec& y2) noexcept {
+        const __m128i a = _mm_shuffle_epi32(acc_a, _MM_SHUFFLE(3, 1, 2, 0));
+        const __m128i b = _mm_shuffle_epi32(acc_b, _MM_SHUFFLE(3, 1, 2, 0));
+        y0 = _mm_unpacklo_epi64(a, b);
+        y2 = _mm_unpackhi_epi64(a, b);
+    }
+
     struct Lut {
         __m128i lo;
         __m128i hi;
@@ -271,6 +285,21 @@ void stream_deinterleave4_avx128(uint8_t* SERVAL_RESTRICT d0,
         d2[k] = src[b + 2u];
         d3[k] = src[b + 3u];
     }
+}
+
+
+void stream_uep_xor_1dst_avx128(uint8_t* dst, const uint8_t* const* srcs,
+                               uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_xor_1dst<Avx128NibbleOps>(dst, srcs, cnt, nbytes, accumulate);
+}
+
+
+void stream_uep_gf8_varlen_dot_1dst_avx128(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_gf8_varlen_dot_1dst<Avx128NibbleOps>(
+        dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
 }
 
 }  // namespace serval::v2::stream

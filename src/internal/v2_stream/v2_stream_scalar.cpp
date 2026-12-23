@@ -1344,56 +1344,303 @@ SERVAL_SCALAR_NO_VEC void stream_uep_gf8_to_gf32_dot_1dst_scalar(
         Tw32Entry tw_buf[32];
         uint32_t chunk_c[32];
         uint16_t chunk_qs[32];
+        bool all_sub16 = true;
         for (uint32_t i = 0u; i < n; ++i) {
             const uint32_t c = coeffs[base + i];
             chunk_c[i] = c;
             chunk_qs[i] = src_qsimd8[base + i];
-            if (c != 0u) tw_buf[i] = make_tw32_rt(c);
+            if (c != 0u) {
+                if ((c >> 16u) != 0u) all_sub16 = false;
+                tw_buf[i] = make_tw32_rt(c);
+            }
         }
 
+        if (all_sub16) {
+            const uint8_t* sp_act[32];
+            uint16_t qs_act[32];
+            Tw32Entry tw_act[32];
+            uint32_t n_act = 0u;
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (chunk_c[i] == 0u || chunk_qs[i] == 0u) continue;
+                sp_act[n_act] = srcs[base + i];
+                qs_act[n_act] = chunk_qs[i];
+                tw_act[n_act] = tw_buf[i];
+                ++n_act;
+            }
+            if (n_act == 0u) {
+                if (!acc_chunk) {
+                    std::memset(dst, 0, dst_qwire);
+                    std::memset(dst + ps, 0, dst_qwire);
+                    std::memset(dst + ps2, 0, dst_qwire);
+                    std::memset(dst + ps3, 0, dst_qwire);
+                }
+                continue;
+            }
+            auto build_dyadic_sub16 = [&](const Tw32Entry& tw, uint16_t (&tlo)[256], uint16_t (&thi)[256]) noexcept {
+                const uint8_t* const rk0 = kGf8Mul.row[tw.k[0]];
+                const uint8_t* const rk1 = kGf8Mul.row[tw.k[1]];
+                const uint8_t* const rk2 = kGf8Mul.row[tw.k[2]];
+                auto elo = [&](uint8_t b) noexcept -> uint16_t {
+                    return static_cast<uint16_t>(rk0[b]) |
+                           static_cast<uint16_t>(static_cast<uint16_t>(rk0[b] ^ rk2[b]) << 8u);
+                };
+                auto ehi = [&](uint8_t b) noexcept -> uint16_t {
+                    return static_cast<uint16_t>(rk1[b]) |
+                           static_cast<uint16_t>(static_cast<uint16_t>(rk2[b]) << 8u);
+                };
+                const uint16_t l1 = elo(1u), l2 = elo(2u);
+                const uint16_t h1 = ehi(1u), h2 = ehi(2u);
+                tlo[0] = 0u; tlo[1] = l1; tlo[2] = l2; tlo[3] = static_cast<uint16_t>(l1 ^ l2);
+                thi[0] = 0u; thi[1] = h1; thi[2] = h2; thi[3] = static_cast<uint16_t>(h1 ^ h2);
+                uint64_t* const tlo64 = reinterpret_cast<uint64_t*>(tlo);
+                uint64_t* const thi64 = reinterpret_cast<uint64_t*>(thi);
+                for (uint32_t bit = 2u; bit < 8u; ++bit) {
+                    const uint32_t step64 = 1u << (bit - 2u);
+                    const uint64_t ml64 = 0x0001000100010001ULL * static_cast<uint64_t>(elo(static_cast<uint8_t>(1u << bit)));
+                    const uint64_t mh64 = 0x0001000100010001ULL * static_cast<uint64_t>(ehi(static_cast<uint8_t>(1u << bit)));
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                    for (uint32_t m = 0u; m < step64; ++m) {
+                        tlo64[step64 + m] = tlo64[m] ^ ml64;
+                        thi64[step64 + m] = thi64[m] ^ mh64;
+                    }
+                }
+            };
+
+            alignas(64) uint16_t alo[256], ahi[256], blo[256], bhi[256];
+            bool dst_init = acc_chunk;
+            uint32_t i = 0u;
+            for (; i + 2u <= n_act; i += 2u) {
+                build_dyadic_sub16(tw_act[i], alo, ahi);
+                build_dyadic_sub16(tw_act[i + 1u], blo, bhi);
+                const uint8_t* const sa = sp_act[i];
+                const uint8_t* const sb = sp_act[i + 1u];
+                const size_t qa = (static_cast<size_t>(qs_act[i]) >> 2u < dst_qwire) ? (static_cast<size_t>(qs_act[i]) >> 2u) : dst_qwire;
+                const size_t qb = (static_cast<size_t>(qs_act[i + 1u]) >> 2u < dst_qwire) ? (static_cast<size_t>(qs_act[i + 1u]) >> 2u) : dst_qwire;
+                const size_t q_pair = (qa < qb) ? qa : qb;
+                size_t q = 0u;
+                if (!dst_init) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                    for (; q + 8u <= q_pair; q += 8u) {
+                        const uint8_t* const pa = sa + (q << 2u);
+                        const uint8_t* const pb = sb + (q << 2u);
+                        alignas(8) uint8_t by0[8], by2[8], by1[8], by3[8];
+                        for (uint32_t u = 0u; u < 8u; ++u) {
+                            const uint16_t r01 = static_cast<uint16_t>(
+                                alo[pa[4u * u + 0u]] ^ ahi[pa[4u * u + 2u]] ^
+                                blo[pb[4u * u + 0u]] ^ bhi[pb[4u * u + 2u]]);
+                            const uint16_t r23 = static_cast<uint16_t>(
+                                alo[pa[4u * u + 1u]] ^ ahi[pa[4u * u + 3u]] ^
+                                blo[pb[4u * u + 1u]] ^ bhi[pb[4u * u + 3u]]);
+                            by0[u] = static_cast<uint8_t>(r01);
+                            by1[u] = static_cast<uint8_t>(r01 >> 8u);
+                            by2[u] = static_cast<uint8_t>(r23);
+                            by3[u] = static_cast<uint8_t>(r23 >> 8u);
+                        }
+                        store_u64(dst + q, load_u64(by0));
+                        store_u64(dst + ps + q, load_u64(by2));
+                        store_u64(dst + ps2 + q, load_u64(by1));
+                        store_u64(dst + ps3 + q, load_u64(by3));
+                    }
+                    if (q < dst_qwire) {
+                        const size_t rem_z = dst_qwire - q;
+                        std::memset(dst + q, 0, rem_z);
+                        std::memset(dst + ps + q, 0, rem_z);
+                        std::memset(dst + ps2 + q, 0, rem_z);
+                        std::memset(dst + ps3 + q, 0, rem_z);
+                    }
+                    dst_init = true;
+                } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                    for (; q + 8u <= q_pair; q += 8u) {
+                        const uint8_t* const pa = sa + (q << 2u);
+                        const uint8_t* const pb = sb + (q << 2u);
+                        alignas(8) uint8_t by0[8], by2[8], by1[8], by3[8];
+                        for (uint32_t u = 0u; u < 8u; ++u) {
+                            const uint16_t r01 = static_cast<uint16_t>(
+                                alo[pa[4u * u + 0u]] ^ ahi[pa[4u * u + 2u]] ^
+                                blo[pb[4u * u + 0u]] ^ bhi[pb[4u * u + 2u]]);
+                            const uint16_t r23 = static_cast<uint16_t>(
+                                alo[pa[4u * u + 1u]] ^ ahi[pa[4u * u + 3u]] ^
+                                blo[pb[4u * u + 1u]] ^ bhi[pb[4u * u + 3u]]);
+                            by0[u] = static_cast<uint8_t>(r01);
+                            by1[u] = static_cast<uint8_t>(r01 >> 8u);
+                            by2[u] = static_cast<uint8_t>(r23);
+                            by3[u] = static_cast<uint8_t>(r23 >> 8u);
+                        }
+                        store_u64(dst + q, load_u64(dst + q) ^ load_u64(by0));
+                        store_u64(dst + ps + q, load_u64(dst + ps + q) ^ load_u64(by2));
+                        store_u64(dst + ps2 + q, load_u64(dst + ps2 + q) ^ load_u64(by1));
+                        store_u64(dst + ps3 + q, load_u64(dst + ps3 + q) ^ load_u64(by3));
+                    }
+                }
+                auto finish_one = [&](const uint8_t* sp_base, size_t qs_one, size_t q_start,
+                                      const uint16_t (&tlo)[256], const uint16_t (&thi)[256]) noexcept {
+                    const size_t fq = (qs_one >> 2u < dst_qwire) ? (qs_one >> 2u) : dst_qwire;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                    for (; q_start + 8u <= fq; q_start += 8u) {
+                        const uint8_t* const p = sp_base + (q_start << 2u);
+                        alignas(8) uint8_t by0[8], by2[8], by1[8], by3[8];
+                        for (uint32_t u = 0u; u < 8u; ++u) {
+                            const uint16_t r01 = static_cast<uint16_t>(tlo[p[4u * u + 0u]] ^ thi[p[4u * u + 2u]]);
+                            const uint16_t r23 = static_cast<uint16_t>(tlo[p[4u * u + 1u]] ^ thi[p[4u * u + 3u]]);
+                            by0[u] = static_cast<uint8_t>(r01);
+                            by1[u] = static_cast<uint8_t>(r01 >> 8u);
+                            by2[u] = static_cast<uint8_t>(r23);
+                            by3[u] = static_cast<uint8_t>(r23 >> 8u);
+                        }
+                        store_u64(dst + q_start, load_u64(dst + q_start) ^ load_u64(by0));
+                        store_u64(dst + ps + q_start, load_u64(dst + ps + q_start) ^ load_u64(by2));
+                        store_u64(dst + ps2 + q_start, load_u64(dst + ps2 + q_start) ^ load_u64(by1));
+                        store_u64(dst + ps3 + q_start, load_u64(dst + ps3 + q_start) ^ load_u64(by3));
+                    }
+                    for (size_t qq = q_start; qq < fq; ++qq) {
+                        const uint8_t* const p = sp_base + (qq << 2u);
+                        const uint16_t r01 = static_cast<uint16_t>(tlo[p[0]] ^ thi[p[2]]);
+                        const uint16_t r23 = static_cast<uint16_t>(tlo[p[1]] ^ thi[p[3]]);
+                        dst[qq] ^= static_cast<uint8_t>(r01);
+                        dst[ps + qq] ^= static_cast<uint8_t>(r23);
+                        dst[ps2 + qq] ^= static_cast<uint8_t>(r01 >> 8u);
+                        dst[ps3 + qq] ^= static_cast<uint8_t>(r23 >> 8u);
+                    }
+                    const size_t used_b = fq << 2u;
+                    if (SERVAL_UNLIKELY(fq < dst_qwire && used_b < qs_one)) {
+                        const uint8_t* const st = sp_base + used_b;
+                        const size_t tb = qs_one - used_b;
+                        const uint8_t b0 = st[0];
+                        const uint8_t b1 = (tb > 1u) ? st[1] : 0u;
+                        const uint8_t b2 = (tb > 2u) ? st[2] : 0u;
+                        const uint16_t r01 = static_cast<uint16_t>(tlo[b0] ^ thi[b2]);
+                        const uint16_t r23 = tlo[b1];
+                        dst[fq] ^= static_cast<uint8_t>(r01);
+                        dst[ps + fq] ^= static_cast<uint8_t>(r23);
+                        dst[ps2 + fq] ^= static_cast<uint8_t>(r01 >> 8u);
+                        dst[ps3 + fq] ^= static_cast<uint8_t>(r23 >> 8u);
+                    }
+                };
+                finish_one(sa, qs_act[i], q, alo, ahi);
+                finish_one(sb, qs_act[i + 1u], q, blo, bhi);
+            }
+            if (!dst_init) {
+                std::memset(dst, 0, dst_qwire);
+                std::memset(dst + ps, 0, dst_qwire);
+                std::memset(dst + ps2, 0, dst_qwire);
+                std::memset(dst + ps3, 0, dst_qwire);
+                dst_init = true;
+            }
+            for (; i < n_act; ++i) {
+                build_dyadic_sub16(tw_act[i], alo, ahi);
+                const uint8_t* const sp_base = sp_act[i];
+                const size_t qs_i = qs_act[i];
+                const size_t fq = (qs_i >> 2u < dst_qwire) ? (qs_i >> 2u) : dst_qwire;
+                size_t q = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (; q + 8u <= fq; q += 8u) {
+                    const uint8_t* const p = sp_base + (q << 2u);
+                    alignas(8) uint8_t by0[8], by2[8], by1[8], by3[8];
+                    for (uint32_t u = 0u; u < 8u; ++u) {
+                        const uint16_t r01 = static_cast<uint16_t>(alo[p[4u * u + 0u]] ^ ahi[p[4u * u + 2u]]);
+                        const uint16_t r23 = static_cast<uint16_t>(alo[p[4u * u + 1u]] ^ ahi[p[4u * u + 3u]]);
+                        by0[u] = static_cast<uint8_t>(r01);
+                        by1[u] = static_cast<uint8_t>(r01 >> 8u);
+                        by2[u] = static_cast<uint8_t>(r23);
+                        by3[u] = static_cast<uint8_t>(r23 >> 8u);
+                    }
+                    store_u64(dst + q, load_u64(dst + q) ^ load_u64(by0));
+                    store_u64(dst + ps + q, load_u64(dst + ps + q) ^ load_u64(by2));
+                    store_u64(dst + ps2 + q, load_u64(dst + ps2 + q) ^ load_u64(by1));
+                    store_u64(dst + ps3 + q, load_u64(dst + ps3 + q) ^ load_u64(by3));
+                }
+                for (; q < fq; ++q) {
+                    const uint8_t* const p = sp_base + (q << 2u);
+                    const uint16_t r01 = static_cast<uint16_t>(alo[p[0]] ^ ahi[p[2]]);
+                    const uint16_t r23 = static_cast<uint16_t>(alo[p[1]] ^ ahi[p[3]]);
+                    dst[q] ^= static_cast<uint8_t>(r01);
+                    dst[ps + q] ^= static_cast<uint8_t>(r23);
+                    dst[ps2 + q] ^= static_cast<uint8_t>(r01 >> 8u);
+                    dst[ps3 + q] ^= static_cast<uint8_t>(r23 >> 8u);
+                }
+                const size_t used_b = fq << 2u;
+                if (SERVAL_UNLIKELY(fq < dst_qwire && used_b < qs_i)) {
+                    const uint8_t* const st = sp_base + used_b;
+                    const size_t tb = qs_i - used_b;
+                    const uint8_t b0 = st[0];
+                    const uint8_t b1 = (tb > 1u) ? st[1] : 0u;
+                    const uint8_t b2 = (tb > 2u) ? st[2] : 0u;
+                    const uint16_t r01 = static_cast<uint16_t>(alo[b0] ^ ahi[b2]);
+                    const uint16_t r23 = alo[b1];
+                    dst[fq] ^= static_cast<uint8_t>(r01);
+                    dst[ps + fq] ^= static_cast<uint8_t>(r23);
+                    dst[ps2 + fq] ^= static_cast<uint8_t>(r01 >> 8u);
+                    dst[ps3 + fq] ^= static_cast<uint8_t>(r23 >> 8u);
+                }
+            }
+            continue;
+        }
         for (size_t off = 0u; off < dst_qwire; off += kChunk) {
             const size_t len = (dst_qwire - off > kChunk) ? kChunk : (dst_qwire - off);
             const size_t s_off = off << 2u;
             bool init_acc = false;
+            std::memset(p0, 0, len);
+            std::memset(p1, 0, len);
+            std::memset(q0, 0, len);
+            std::memset(q1, 0, len);
+            std::memset(r0, 0, len);
+            std::memset(r1, 0, len);
             for (uint32_t i = 0u; i < n; ++i) {
                 const size_t qs_i = chunk_qs[i];
                 if (chunk_c[i] == 0u || qs_i <= s_off) continue;
                 const size_t rem_s = qs_i - s_off;
                 const size_t avail_q = (rem_s >> 2u < len) ? (rem_s >> 2u) : len;
                 stream_deinterleave4_scalar(d0, d1, d2, d3, srcs[base + i] + s_off, avail_q);
+                size_t cur_q = avail_q;
                 const size_t used_b = avail_q << 2u;
-                if (SERVAL_UNLIKELY(avail_q < len)) {
-                    size_t cur_q = avail_q;
-                    if (used_b < rem_s) {
-                        const uint8_t* const st = srcs[base + i] + s_off + used_b;
-                        const size_t tb = rem_s - used_b;
-                        d0[cur_q] = st[0];
-                        d1[cur_q] = (tb > 1u) ? st[1] : 0u;
-                        d2[cur_q] = (tb > 2u) ? st[2] : 0u;
-                        d3[cur_q] = 0u;
-                        ++cur_q;
-                    }
-                    if (cur_q < len) {
-                        const size_t zlen = len - cur_q;
-                        std::memset(d0 + cur_q, 0, zlen);
-                        std::memset(d1 + cur_q, 0, zlen);
-                        std::memset(d2 + cur_q, 0, zlen);
-                        std::memset(d3 + cur_q, 0, zlen);
-                    }
+                if (SERVAL_UNLIKELY(avail_q < len && used_b < rem_s)) {
+                    const uint8_t* const st = srcs[base + i] + s_off + used_b;
+                    const size_t tb = rem_s - used_b;
+                    d0[cur_q] = st[0];
+                    d1[cur_q] = (tb > 1u) ? st[1] : 0u;
+                    d2[cur_q] = (tb > 2u) ? st[2] : 0u;
+                    d3[cur_q] = 0u;
+                    ++cur_q;
                 }
                 const Tw32Entry& tw = tw_buf[i];
-                scalar_mul_gf16_range(p0, p1, d0, d2, tw.k[0], tw.k[1], tw.k[2], len, init_acc);
-                scalar_mul_gf16_range(q0, q1, d1, d3, tw.k[3], tw.k[4], tw.k[5], len, init_acc);
-                size_t j = 0u;
-                for (; j + 8u <= len; j += 8u) {
-                    store_u64(u0 + j, load_u64(d0 + j) ^ load_u64(d1 + j));
-                    store_u64(u1 + j, load_u64(d2 + j) ^ load_u64(d3 + j));
+                scalar_mul_gf16_range(p0, p1, d0, d2, tw.k[0], tw.k[1], tw.k[2], cur_q, true);
+                if ((chunk_c[i] >> 16u) == 0u) {
+                    // Subfield GF(2^16) fastpath: q0=q1=0, and (p0^r0, p1^r1) = (d1, d3)*w0!
+                    // Accumulate (d0^d1, d2^d3)*w0 into (r0, r1), or even faster: (d0,d2)*w0XOR into (r0,r1) + (d1,d3)*w0!
+                    size_t j = 0u;
+                    for (; j + 8u <= cur_q; j += 8u) {
+                        store_u64(u0 + j, load_u64(d0 + j) ^ load_u64(d1 + j));
+                        store_u64(u1 + j, load_u64(d2 + j) ^ load_u64(d3 + j));
+                    }
+                    for (; j < cur_q; ++j) {
+                        u0[j] = static_cast<uint8_t>(d0[j] ^ d1[j]);
+                        u1[j] = static_cast<uint8_t>(d2[j] ^ d3[j]);
+                    }
+                    scalar_mul_gf16_range(r0, r1, u0, u1, tw.k[0], tw.k[1], tw.k[2], cur_q, true);
+                } else {
+                    scalar_mul_gf16_range(q0, q1, d1, d3, tw.k[3], tw.k[4], tw.k[5], cur_q, true);
+                    size_t j = 0u;
+                    for (; j + 8u <= cur_q; j += 8u) {
+                        store_u64(u0 + j, load_u64(d0 + j) ^ load_u64(d1 + j));
+                        store_u64(u1 + j, load_u64(d2 + j) ^ load_u64(d3 + j));
+                    }
+                    for (; j < cur_q; ++j) {
+                        u0[j] = static_cast<uint8_t>(d0[j] ^ d1[j]);
+                        u1[j] = static_cast<uint8_t>(d2[j] ^ d3[j]);
+                    }
+                    scalar_mul_gf16_range(r0, r1, u0, u1, tw.k[6], tw.k[7], tw.k[8], cur_q, true);
                 }
-                for (; j < len; ++j) {
-                    u0[j] = static_cast<uint8_t>(d0[j] ^ d1[j]);
-                    u1[j] = static_cast<uint8_t>(d2[j] ^ d3[j]);
-                }
-                scalar_mul_gf16_range(r0, r1, u0, u1, tw.k[6], tw.k[7], tw.k[8], len, init_acc);
                 init_acc = true;
             }
             if (!init_acc) {
@@ -1475,6 +1722,104 @@ void stream_deinterleave4_scalar(uint8_t* SERVAL_RESTRICT d0,
         d1[k] = src[b + 1u];
         d2[k] = src[b + 2u];
         d3[k] = src[b + 3u];
+    }
+}
+
+
+SERVAL_SCALAR_NO_VEC void stream_uep_xor_1dst_scalar(
+    uint8_t* dst, const uint8_t* const* srcs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+    size_t off = 0u;
+    for (; off + 32u <= nbytes; off += 32u) {
+        uint64_t a0, a1, a2, a3;
+        uint32_t i = 0u;
+        if (accumulate) {
+            a0 = load_u64(dst + off);
+            a1 = load_u64(dst + off + 8u);
+            a2 = load_u64(dst + off + 16u);
+            a3 = load_u64(dst + off + 24u);
+        } else {
+            const uint8_t* const s0 = srcs[0] + off;
+            a0 = load_u64(s0);
+            a1 = load_u64(s0 + 8u);
+            a2 = load_u64(s0 + 16u);
+            a3 = load_u64(s0 + 24u);
+            i = 1u;
+        }
+        for (; i < cnt; ++i) {
+            const uint8_t* const si = srcs[i] + off;
+            a0 ^= load_u64(si);
+            a1 ^= load_u64(si + 8u);
+            a2 ^= load_u64(si + 16u);
+            a3 ^= load_u64(si + 24u);
+        }
+        store_u64(dst + off, a0);
+        store_u64(dst + off + 8u, a1);
+        store_u64(dst + off + 16u, a2);
+        store_u64(dst + off + 24u, a3);
+    }
+    for (; off + 8u <= nbytes; off += 8u) {
+        uint64_t a0 = accumulate ? load_u64(dst + off) : load_u64(srcs[0] + off);
+        for (uint32_t i = accumulate ? 0u : 1u; i < cnt; ++i) {
+            a0 ^= load_u64(srcs[i] + off);
+        }
+        store_u64(dst + off, a0);
+    }
+    for (; off < nbytes; ++off) {
+        uint8_t acc = accumulate ? dst[off] : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) acc ^= srcs[i][off];
+        dst[off] = acc;
+    }
+}
+
+
+SERVAL_SCALAR_NO_VEC void stream_uep_gf8_varlen_dot_1dst_scalar(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (coeffs == nullptr) {
+        bool wrote = accumulate;
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            const size_t qs = src_qsimd8[j];
+            if (qs == 0u) continue;
+            const size_t lim = (qs < nbytes) ? qs : nbytes;
+            const uint8_t* const sp = srcs[j];
+            if (!wrote) {
+                std::memcpy(dst, sp, lim);
+                if (lim < nbytes) std::memset(dst + lim, 0, nbytes - lim);
+                wrote = true;
+            } else {
+                size_t off = 0u;
+                for (; off + 32u <= lim; off += 32u) {
+                    store_u64(dst + off, load_u64(dst + off) ^ load_u64(sp + off));
+                    store_u64(dst + off + 8u, load_u64(dst + off + 8u) ^ load_u64(sp + off + 8u));
+                    store_u64(dst + off + 16u, load_u64(dst + off + 16u) ^ load_u64(sp + off + 16u));
+                    store_u64(dst + off + 24u, load_u64(dst + off + 24u) ^ load_u64(sp + off + 24u));
+                }
+                for (; off + 8u <= lim; off += 8u) {
+                    store_u64(dst + off, load_u64(dst + off) ^ load_u64(sp + off));
+                }
+                for (; off < lim; ++off) dst[off] ^= sp[off];
+            }
+        }
+        if (!wrote) std::memset(dst, 0, nbytes);
+        return;
+    }
+    if (!accumulate) {
+        std::memset(dst, 0, nbytes);
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint8_t c = coeffs[i];
+        const size_t qs = src_qsimd8[i];
+        if (c == 0u || qs == 0u) continue;
+        const size_t lim = (qs < nbytes) ? qs : nbytes;
+        scalar_mul_gf8_range(dst, srcs[i], c, lim, true);
     }
 }
 

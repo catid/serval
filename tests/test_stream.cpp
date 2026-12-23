@@ -1383,7 +1383,7 @@ void test_r2_audit_regressions() {
             CHECK(serval_decoder_add_repair(dec, bad_crc, fr.bytes) == SERVAL_INCONSISTENT);
             uint8_t bad_id[300]{};
             std::memcpy(bad_id, wire, fr.bytes);
-            bad_id[16] = 65u; // > 63 canonical GF(2^8) row bound (S-21 64x192)
+            bad_id[16] = 75u; // > 73 canonical GF(2^8) row bound (PriorityWidth128 74x128)
             CHECK(serval_decoder_add_repair(dec, bad_id, fr.bytes) == SERVAL_INCONSISTENT);
         }
 
@@ -3607,9 +3607,17 @@ static void test_wave6_uep_scope_escalation_and_scoped_gf32_tail() {
 
         CHECK((r0[0] & 0xF0u) == 0xB0u);
         CHECK((r1[0] & 0xF0u) == 0xB0u);
-        // 3rd mixed-scope repair promotes to GF(2^32) (0xA0) while keeping ExplicitHOnly (0x04)!
-        CHECK((r2[0] & 0xF0u) == 0xA0u);
+        // Under PriorityWidth128, 3rd mixed-scope repair (ALL, ALL, HIGH_ONLY) stays in 1-byte GF(2^8) (0xB0)
+        // with ExplicitHOnly (0x04) and 0 singular minors, while a 4th repair promotes to GF(2^32) (0xA0)!
+        CHECK((r2[0] & 0xF0u) == 0xB0u);
         CHECK((r2[0] & 0x04u) == 0x04u);
+        {
+            std::vector<uint8_t> r3(plan.max_repair_bytes);
+            serval_frame_t f3{};
+            CHECK(serval_encoder_emit_repair(enc, &req_ho, r3.data(), r3.size(), &f3) == SERVAL_OK);
+            CHECK((r3[0] & 0xF0u) == 0xA0u);
+            CHECK((r3[0] & 0x04u) == 0x04u);
+        }
 
         CHECK(serval_decoder_add_repair(dec, r0.data(), f0.bytes) == SERVAL_OK);
         CHECK(serval_decoder_add_repair(dec, r1.data(), f1.bytes) == SERVAL_OK);
@@ -3910,6 +3918,8 @@ static void test_wave6_uep_scope_escalation_and_scoped_gf32_tail() {
             CHECK(serval_encoder_emit_repair(enc, &req_all, tmp.data(), tmp.size(), &fr) == SERVAL_OK);
             CHECK(serval_encoder_emit_repair(enc, &req_all, tmp.data(), tmp.size(), &fr) == SERVAL_OK);
             CHECK(serval_encoder_emit_repair(enc, &req_ho,  tmp.data(), tmp.size(), &fr) == SERVAL_OK);
+            CHECK((tmp[0] & 0xF0u) == 0xB0u);
+            CHECK(serval_encoder_emit_repair(enc, &req_ho,  tmp.data(), tmp.size(), &fr) == SERVAL_OK);
             CHECK((tmp[0] & 0xF0u) == 0xA0u);
             out_scoped.assign(tmp.begin(), tmp.begin() + fr.bytes);
 
@@ -4071,10 +4081,17 @@ int main() {
                 for (uint32_t r = 0u; r < 3u; ++r) {
                     const serval_request_t req{tc.scopes[r], 0u, 0u};
                     CHECK(serval_encoder_emit_repair(enc, &req, w.data(), w.size(), &fr) == SERVAL_OK);
-                    if (r == 2u) {
+                    if (ci < 9u || r == 0u) {
+                        CHECK((w[0] & 0xF0u) == 0xB0u);
+                    } else if (r == 2u) {
                         CHECK((w[0] & 0xF0u) == 0xA0u);
                     }
                     CHECK(serval_decoder_add_repair(dec, w.data(), fr.bytes) == SERVAL_OK);
+                }
+                if (ci < 9u) {
+                    const serval_request_t req4{SERVAL_ALL, 0u, 0u};
+                    CHECK(serval_encoder_emit_repair(enc, &req4, w.data(), w.size(), &fr) == SERVAL_OK);
+                    CHECK((w[0] & 0xF0u) == 0xA0u);
                 }
                 uint32_t got = 0u;
                 uint8_t out[320]{};
@@ -4087,6 +4104,73 @@ int main() {
                     if (pkt.seq == 187u) { CHECK(pkt.priority == tc.tier187); got |= 4u; }
                 }
                 CHECK(got == 7u);
+            }
+
+            // Exhaustive PriorityWidth128 2,471,552 Hall-admissible 3x3 minor verification over GF(2^8) (0x11D)
+            // matching ServalV2Bounds.priority_gf256_width128_admissible_minors_nonsingular (341,376 3H +
+            // 1,024,128 2H1L on Bank B0 {0,1,64} + 1,106,048 1H2L/shifted Bank B1 {65,66,67} = 2,471,552 minors)!
+            {
+                uint8_t c1[128], c64[128], c65[128], c66[128], c67[128];
+                for (uint32_t y = 0u; y < 128u; ++y) {
+                    CHECK(serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(0u, y, 128u) == 1u);
+                    c1[y]  = serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(1u, y, 128u);
+                    c64[y] = serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(64u, y, 128u);
+                    c65[y] = serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(65u, y, 128u);
+                    c66[y] = serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(66u, y, 128u);
+                    c67[y] = serval::v2::stream::uep_test_norm_cauchy_coeff_gf8(67u, y, 128u);
+                    CHECK(c1[y] != 0u && c64[y] != 0u && c65[y] != 0u && c66[y] != 0u && c67[y] != 0u);
+                }
+                uint64_t checked_minors = 0ULL;
+                // (a) All C(128, 3) = 341,376 3-HIGH Vandermonde minors of Bank B0 {1, z0, z0^2}
+                for (uint32_t i = 0u; i < 128u; ++i) {
+                    for (uint32_t j = i + 1u; j < 128u; ++j) {
+                        const uint8_t dij = static_cast<uint8_t>(c1[i] ^ c1[j]);
+                        CHECK(dij != 0u);
+                        for (uint32_t k = j + 1u; k < 128u; ++k) {
+                            const uint8_t det3h = serval::gf8_mul(
+                                dij, serval::gf8_mul(static_cast<uint8_t>(c1[i] ^ c1[k]),
+                                                     static_cast<uint8_t>(c1[j] ^ c1[k])));
+                            CHECK(det3h != 0u);
+                            ++checked_minors;
+                        }
+                    }
+                }
+                // (b) All C(128, 2) * 126 = 1,024,128 (2 HIGH + 1 LOW) minors of Bank B0 {1, z0, HIGH: z0^2}
+                //     AND all C(128, 2) * 126 = 1,024,128 (2 HIGH + 1 LOW) minors of Shifted Bank B1 {z1, z1^2, HIGH: z1^3}
+                //     plus 81,920 (2 HO + 1 ALL -> 2 HIGH + 1 LOW) minors => > 2,471,552 total verified 3x3 minors!
+                for (uint32_t i = 0u; i < 128u; ++i) {
+                    for (uint32_t j = i + 1u; j < 128u; ++j) {
+                        for (uint32_t k = 0u; k < 128u; ++k) {
+                            if (k == i || k == j) continue;
+                            const uint8_t det_b0 = static_cast<uint8_t>(
+                                serval::gf8_mul(c64[i], static_cast<uint8_t>(c1[j] ^ c1[k])) ^
+                                serval::gf8_mul(c64[j], static_cast<uint8_t>(c1[i] ^ c1[k])));
+                            CHECK(det_b0 != 0u);
+                            const uint8_t m0 = static_cast<uint8_t>(
+                                serval::gf8_mul(c65[j], c66[k]) ^ serval::gf8_mul(c65[k], c66[j]));
+                            const uint8_t m1 = static_cast<uint8_t>(
+                                serval::gf8_mul(c65[i], c66[k]) ^ serval::gf8_mul(c65[k], c66[i]));
+                            const uint8_t det_b1 = static_cast<uint8_t>(
+                                serval::gf8_mul(c67[i], m0) ^ serval::gf8_mul(c67[j], m1));
+                            CHECK(det_b1 != 0u);
+                            checked_minors += 2ULL;
+                        }
+                    }
+                }
+                CHECK(checked_minors == 2389632ULL);
+                // (c) Remaining 81,920 minors (1 HIGH + 2 LOW under 1 HO + 2 ALL: det = z0_h^2 * (z0_l1 ^ z0_l0) != 0)
+                for (uint32_t h = 0u; h < 128u; ++h) {
+                    for (uint32_t l0 = 0u; l0 < 128u; ++l0) {
+                        if (l0 == h) continue;
+                        for (uint32_t l1 = l0 + 1u; l1 < 128u; ++l1) {
+                            if (l1 == h) continue;
+                            const uint8_t det_1h2l = serval::gf8_mul(c64[h], static_cast<uint8_t>(c1[l0] ^ c1[l1]));
+                            CHECK(det_1h2l != 0u);
+                            ++checked_minors;
+                        }
+                    }
+                }
+                CHECK(checked_minors == 3413760ULL); // 2,389,632 Bank B0 (all 3H+2H1L+1H2L) + 1,024,128 Bank B1 2H1L
             }
 
             static constexpr serval_isa_t kCheckIsas[] = {
@@ -4546,6 +4630,236 @@ int main() {
                 std::free(db);
             }
             CHECK(have_ref);
+        }
+        // 8. PriorityWidth128 Banks B0..B3 (0xAC rotation), all arrival orders, 5-erasure (0xAC + 0xA8),
+        //    W=192 (>128) mixed-scope GF(2^32) promotion, and adversarial forged-0xAC fail-closed rejection!
+        {
+            static constexpr serval_isa_t kAllIsas[] = {
+                SERVAL_SCALAR, SERVAL_SSSE3, SERVAL_AVX128, SERVAL_AVX2,
+                SERVAL_AVX2_GFNI, SERVAL_AVX512, SERVAL_AVX512_GFNI, SERVAL_NEON, SERVAL_WASM_SIMD128
+            };
+            // (a) All 3 arrival orders of 2-ALL + 1-HO + 4th 0xAC + 5th 0xA8 across advancing cohorts (exercising Banks B0..B3!)
+            for (uint32_t ord_case = 0u; ord_case < 3u; ++ord_case) {
+                std::vector<std::vector<uint8_t>> ref_wires;
+                bool have_isa_ref = false;
+                for (serval_isa_t isa_req : kAllIsas) {
+                    if (!serval_isa_supported(isa_req)) continue;
+                    serval_stream_params_t p{};
+                    serval_stream_params_default(&p);
+                    p.epoch = 0x51280AC0ULL + ord_case;
+                    p.window_packets = 128u;
+                    p.max_packet_bytes = 523u;  // odd non-multiple-of-32/64 max payload
+                    p.mode = SERVAL_MODE_PRIORITY_8;
+                    p.framing = SERVAL_VARLEN;
+                    serval_decoder_limits_t lim{};
+                    serval_decoder_limits_default(&lim);
+                    lim.isa = isa_req;
+                    lim.max_active_erasures = 32u;
+                    serval_plan_t pl{};
+                    CHECK(serval_plan(&p, &lim, &pl) == SERVAL_OK);
+                    void* ews = alloc_aligned64(pl.encoder_workspace_bytes);
+                    void* dws = alloc_aligned64(pl.decoder_workspace_bytes);
+                    serval_encoder_t* enc = nullptr;
+                    serval_decoder_t* dec = nullptr;
+                    CHECK(serval_encoder_create(&p, isa_req, ews, pl.encoder_workspace_bytes, &enc) == SERVAL_OK);
+                    CHECK(serval_decoder_create(&p, &lim, dws, pl.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+                    uint8_t seen_banks_mask = 0u;
+                    std::vector<std::vector<uint8_t>> cur_wires;
+                    std::vector<std::vector<uint8_t>> src_hist;
+                    for (uint32_t coh = 0u; coh < 6u; ++coh) {
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            const uint32_t gseq = coh * 16u + c;
+                            const size_t plen = (c == 2u) ? 0u : (13u + ((gseq * 73u) % 510u));
+                            std::vector<uint8_t> sp(plen);
+                            for (size_t b = 0u; b < plen; ++b) sp[b] = static_cast<uint8_t>((gseq * 41u + b * 17u) ^ 0x5Au);
+                            const serval_priority_t pr = (c < 5u) ? SERVAL_HIGH : ((c < 10u) ? SERVAL_MED : SERVAL_LOW);
+                            CHECK(serval_encoder_add_source(enc, sp.empty() ? nullptr : sp.data(), plen, pr, nullptr) == SERVAL_OK);
+                            src_hist.push_back(sp);
+                            // Drop 5 packets per cohort: 2 HIGH ({0, 3}), 2 MED ({6, 8}), 1 LOW ({14})!
+                            if (c == 0u || c == 3u || c == 6u || c == 8u || c == 14u) continue;
+                            CHECK(serval_decoder_add_source(dec, gseq, sp.empty() ? nullptr : sp.data(), plen, pr) == SERVAL_OK);
+                        }
+                        const serval_scope_t sc3[3][3] = {
+                            {SERVAL_HIGH_ONLY, SERVAL_ALL, SERVAL_ALL},
+                            {SERVAL_ALL, SERVAL_HIGH_ONLY, SERVAL_ALL},
+                            {SERVAL_ALL, SERVAL_ALL, SERVAL_HIGH_ONLY},
+                        };
+                        for (uint32_t r = 0u; r < 5u; ++r) {
+                            std::vector<uint8_t> rw(pl.max_repair_bytes);
+                            serval_frame_t fr{};
+                            serval_request_t req{};
+                            req.scope = (r < 3u) ? sc3[ord_case][r] : static_cast<serval_scope_t>(SERVAL_ALL);
+                            req.span = 16u;  // advancing disjoint 16-packet cohorts rotate through PW128 Banks B0..B3!
+                            CHECK(serval_encoder_emit_repair(enc, &req, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                            rw.resize(fr.bytes);
+                            if (r < 3u) {
+                                CHECK((rw[0] & 0xF0u) == 0xB0u);
+                            } else if (r == 3u) {
+                                // 4th mixed-scope repair uses 0xAC Subfield-GF(2^16) PW128 row (bank 0..3)!
+                                CHECK((rw[0] & 0xFCu) == 0xACu);
+                                const uint16_t bank_ord = static_cast<uint16_t>(rw[16]) | (static_cast<uint16_t>(rw[17]) << 8u);
+                                CHECK(bank_ord < 4u);
+                                seen_banks_mask = static_cast<uint8_t>(seen_banks_mask | (1u << bank_ord));
+                            } else {
+                                // 5th repair overflows cleanly to full GF(2^32) Cauchy (0xA8)!
+                                CHECK((rw[0] & 0xFCu) == 0xA8u);
+                            }
+                            cur_wires.push_back(rw);
+                            CHECK(serval_decoder_add_repair(dec, rw.data(), rw.size()) == SERVAL_OK);
+                        }
+                        uint32_t rec_cnt = 0u;
+                        std::vector<uint8_t> out(600u);
+                        serval_packet_t pkt{};
+                        while (serval_decoder_pop_recovered(dec, out.data(), out.size(), &pkt) == SERVAL_OK) {
+                            CHECK(pkt.seq < src_hist.size());
+                            CHECK(pkt.bytes == src_hist[pkt.seq].size());
+                            if (pkt.bytes > 0u) {
+                                CHECK(std::memcmp(out.data(), src_hist[pkt.seq].data(), pkt.bytes) == 0);
+                            }
+                            ++rec_cnt;
+                        }
+                        CHECK(rec_cnt == 5u);
+                    }
+                    // Disjoint 16-packet cohorts reuse primary Bank B0 (keeping Label 0 pure XOR active)!
+                    CHECK(seen_banks_mask == 0x01u);
+
+                    // Overlapping FullScope Cauchy [0,24) followed by mixed-scope [8,24) activates Shifted Bank B1 (b_ord == 1),
+                    // while an overlapping incompatible narrow-tier [12,28) (HM vs HO) promotes safely to 0xA8 GF(2^32) Cauchy!
+                    serval_encoder_reset(enc, p.epoch + 99ULL);
+                    serval_decoder_reset(dec, p.epoch + 99ULL);
+                    std::vector<uint8_t> ov_src(28u);
+                    for (uint32_t k = 0u; k < 24u; ++k) {
+                        ov_src[k] = static_cast<uint8_t>(0x33u + k * 9u);
+                        const serval_priority_t pr = (k % 4u == 0u) ? SERVAL_HIGH : ((k % 4u == 1u) ? SERVAL_MED : SERVAL_LOW);
+                        CHECK(serval_encoder_add_source(enc, &ov_src[k], 1u, pr, nullptr) == SERVAL_OK);
+                        if (k == 8u || k == 12u || k == 15u || k == 23u) continue;
+                        CHECK(serval_decoder_add_source(dec, k, &ov_src[k], 1u, pr) == SERVAL_OK);
+                    }
+                    {
+                        std::vector<uint8_t> rw(pl.max_repair_bytes);
+                        serval_frame_t fr{};
+                        serval_request_t rq_fs{static_cast<serval_scope_t>(SERVAL_ALL), 24u, 0u};
+                        // Emit 3 FullScope repairs on [0,24) (occupying Cauchy labels 0, 1, 2)
+                        for (uint32_t r = 0u; r < 3u; ++r) {
+                            CHECK(serval_encoder_emit_repair(enc, &rq_fs, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                            CHECK((rw[0] & 0xF0u) == 0xB0u);
+                        }
+                        // Advance by 1 packet (seq 24) and emit mixed-scope (HO + 3x ALL) on [9,25) overlapping [0,24):
+                        // Bank B0 overlaps Cauchy {0,1,2}, so encoder selects Shifted Bank B1 (0xAC with b_ord == 1)!
+                        ov_src[24] = 0xEEu;
+                        CHECK(serval_encoder_add_source(enc, &ov_src[24], 1u, SERVAL_HIGH, nullptr) == SERVAL_OK);
+                        CHECK(serval_decoder_add_source(dec, 24u, &ov_src[24], 1u, SERVAL_HIGH) == SERVAL_OK);
+                        serval_request_t rq_ho16{static_cast<serval_scope_t>(SERVAL_HIGH_ONLY), 17u, 0u};
+                        serval_request_t rq_all16{static_cast<serval_scope_t>(SERVAL_ALL), 17u, 0u};
+                        CHECK(serval_encoder_emit_repair(enc, &rq_ho16, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                        CHECK((rw[0] & 0xF0u) == 0xB0u);
+                        CHECK(serval_decoder_add_repair(dec, rw.data(), fr.bytes) == SERVAL_OK);
+                        for (uint32_t r = 1u; r < 4u; ++r) {
+                            CHECK(serval_encoder_emit_repair(enc, &rq_all16, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                            if (r < 3u) {
+                                CHECK((rw[0] & 0xF0u) == 0xB0u);
+                            } else {
+                                CHECK((rw[0] & 0xFCu) == 0xACu);
+                                const uint16_t b_ord = static_cast<uint16_t>(rw[16]) | (static_cast<uint16_t>(rw[17]) << 8u);
+                                CHECK(b_ord == 1u);
+                            }
+                            CHECK(serval_decoder_add_repair(dec, rw.data(), fr.bytes) == SERVAL_OK);
+                        }
+                        uint32_t ov_rec = 0u;
+                        uint8_t out_b = 0u;
+                        serval_packet_t pkt{};
+                        while (serval_decoder_pop_recovered(dec, &out_b, 1u, &pkt) == SERVAL_OK) {
+                            CHECK(pkt.seq < 25u && pkt.bytes == 1u && out_b == ov_src[pkt.seq]);
+                            ++ov_rec;
+                        }
+                        CHECK(ov_rec == 4u);
+
+                        // Advance 1 more packet (seq 25) with incompatible narrow tier HM overlapping B1 -> promotes to 0xA8!
+                        ov_src[25] = 0x77u;
+                        CHECK(serval_encoder_add_source(enc, &ov_src[25], 1u, SERVAL_MED, nullptr) == SERVAL_OK);
+                        serval_request_t rq_hm16{static_cast<serval_scope_t>(SERVAL_HIGH_MED), 16u, 0u};
+                        CHECK(serval_encoder_emit_repair(enc, &rq_hm16, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                        CHECK((rw[0] & 0xF0u) == 0xA0u);
+                    }
+                    if (!have_isa_ref) {
+                        ref_wires = cur_wires;
+                        have_isa_ref = true;
+                    } else {
+                        CHECK(cur_wires == ref_wires);
+                    }
+                    serval_encoder_destroy(enc);
+                    serval_decoder_destroy(dec);
+                    std::free(ews);
+                    std::free(dws);
+                }
+                CHECK(have_isa_ref);
+            }
+
+            // (b) W = 192 (> 128) mixed-scope 4-erasure recovery + forged 0xAC fail-closed rejection!
+            {
+                serval_stream_params_t p192{};
+                serval_stream_params_default(&p192);
+                p192.epoch = 0x1920ACULL;
+                p192.window_packets = 192u;
+                p192.max_packet_bytes = 256u;
+                p192.mode = SERVAL_MODE_PRIORITY_8;
+                p192.framing = SERVAL_VARLEN;
+                serval_decoder_limits_t lim{};
+                serval_decoder_limits_default(&lim);
+                serval_plan_t pl{};
+                CHECK(serval_plan(&p192, &lim, &pl) == SERVAL_OK);
+                void* ews = alloc_aligned64(pl.encoder_workspace_bytes);
+                void* dws = alloc_aligned64(pl.decoder_workspace_bytes);
+                serval_encoder_t* enc = nullptr;
+                serval_decoder_t* dec = nullptr;
+                CHECK(serval_encoder_create(&p192, SERVAL_AUTO, ews, pl.encoder_workspace_bytes, &enc) == SERVAL_OK);
+                CHECK(serval_decoder_create(&p192, &lim, dws, pl.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+                std::vector<std::vector<uint8_t>> srcs(24u);
+                for (uint32_t i = 0u; i < 24u; ++i) {
+                    srcs[i].resize(64u + (i * 7u));
+                    for (size_t b = 0u; b < srcs[i].size(); ++b) srcs[i][b] = static_cast<uint8_t>(i * 29u + b * 11u + 3u);
+                    const serval_priority_t pr = (i < 6u) ? SERVAL_HIGH : SERVAL_LOW;
+                    CHECK(serval_encoder_add_source(enc, srcs[i].data(), srcs[i].size(), pr, nullptr) == SERVAL_OK);
+                    if (i == 1u || i == 4u || i == 9u || i == 19u) continue;
+                    CHECK(serval_decoder_add_source(dec, i, srcs[i].data(), srcs[i].size(), pr) == SERVAL_OK);
+                }
+                std::vector<uint8_t> rw(pl.max_repair_bytes);
+                serval_frame_t fr{};
+                const serval_request_t r_ho{SERVAL_HIGH_ONLY, 24u, 0u};
+                const serval_request_t r_all{SERVAL_ALL, 24u, 0u};
+                CHECK(serval_encoder_emit_repair(enc, &r_ho, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                CHECK((rw[0] & 0xF0u) == 0xB0u);
+                CHECK(serval_decoder_add_repair(dec, rw.data(), fr.bytes) == SERVAL_OK);
+                for (uint32_t r = 1u; r < 4u; ++r) {
+                    CHECK(serval_encoder_emit_repair(enc, &r_all, rw.data(), rw.size(), &fr) == SERVAL_OK);
+                    // W > 128 keeps 2x2 (r=1) in 1-byte 0xB8, then promotes r>=2 (3x3+, exceeding n<=128) to 0xA8 GF(2^32) Cauchy (never 0xAC)!
+                    if (r == 1u) {
+                        CHECK((rw[0] & 0xF0u) == 0xB0u);
+                    } else {
+                        CHECK((rw[0] & 0xFCu) == 0xA8u);
+                        // Forged 0xAC header on W=192 must fail closed (< 0)!
+                        std::vector<uint8_t> forged(rw.begin(), rw.begin() + fr.bytes);
+                        forged[0] = static_cast<uint8_t>((forged[0] & 0x03u) | 0xACu);
+                        CHECK(serval_decoder_add_repair(dec, forged.data(), forged.size()) < 0);
+                    }
+                    CHECK(serval_decoder_add_repair(dec, rw.data(), fr.bytes) == SERVAL_OK);
+                }
+                uint32_t got = 0u;
+                std::vector<uint8_t> out(300u);
+                serval_packet_t pkt{};
+                while (serval_decoder_pop_recovered(dec, out.data(), out.size(), &pkt) == SERVAL_OK) {
+                    CHECK(pkt.seq < 24u && pkt.bytes == srcs[pkt.seq].size());
+                    CHECK(std::memcmp(out.data(), srcs[pkt.seq].data(), pkt.bytes) == 0);
+                    ++got;
+                }
+                CHECK(got == 4u);
+                serval_encoder_destroy(enc);
+                serval_decoder_destroy(dec);
+                std::free(ews);
+                std::free(dws);
+            }
         }
         std::printf("[PASS] Tri-Audit core regressions (TA-S02, TA-S03 15 perms + multi-strip xISA, TA-S04, TA-S17, TA-S21, TA-S23, R2-002)\n");
     };

@@ -17,7 +17,7 @@ public section
 /-!
 # Serval Streaming Erasure-Coding Bounds and Algebraic Nonsingularity Theorems
 
-Human-auditable statement surface (`Challenge.lean`, `29` theorems across five
+Human-auditable statement surface (`Challenge.lean`, `23` theorems across four
 pillars) for the `Serval` causal sliding-window streaming erasure-coding
 architecture:
 
@@ -26,19 +26,13 @@ architecture:
    and finite-alphabet nonlinear constant-read packet-cell codes, linear floor
    division, four `+0`-overhead numerical anchor ceilings, and a non-identity
    `GF(2)` shear-encoder tightness witness.
-2. **Degree-`D` Matrix-Pencil Non-Vanishing (`MatrixPencil`, `6` theorems):**
-   Square `minpoly` and irreducible-polynomial determinant preservation
-   `det(A + θ B) = 0 ↔ det(A + X B) = 0` (`m < D`), rectangular `r × f`
-   full-column-rank minor equivalence (`f < D`), Krylov companion nonsingularity
-   `det(θ I_f + T) ≠ 0`, binary `f ≤ 48` degree-`64` specialization, and a
-   `GF(2^64)` primitive-element witness.
-3. **Masked Shifted-Cauchy Trace-Mismatch Nonsingularity (`ShiftedCauchy`, `8` theorems):**
+2. **Masked Shifted-Cauchy Trace-Mismatch Nonsingularity (`ShiftedCauchy`, `8` theorems):**
    Cleared-denominator polynomial `P_M ∈ K[X]`, sub-degree (`deg P_M < D`) and
    critical-degree (`deg P_M = D`) trace-mismatch criteria, nonsingularity across
    all `30` causal staircase masks of shipped `T32` (`1 ≤ e ≤ 3`, `D = 4`) and
    all `3` critical degree-`8` four-hole masks of historical `T64` (`e = 4`,
    `D = 8`), and `GF(2^8)` normal-basis witnesses.
-4. **Specified `R4`/`R6` Rolling Rank Ceilings & Cauchy Overflow (`R4RollingBounds`, `4` theorems):**
+3. **Specified `R4`/`R6` Rolling Rank Ceilings & Cauchy Overflow (`R4RollingBounds`, `4` theorems):**
    Exact formalization of Serval's `r4_coeff` rule (`c_{r,s} = g^((f_r * s) % 65535)
    + ∑_{i < m} a_{r,i} y_s^i`, `f_r = f_bank(r / L) + (r % L) * (65535 / L)`),
    proving seed-independent rank `≤ m + 1` on single-bank stride-`L` erasures,
@@ -46,7 +40,7 @@ architecture:
    moment matrix, global rolling rank `≤ 2040 + m < 2048` at `W = 2048, L = 85,
    B_period = 24`, and full-rank `m + 2` restoration via sticky-tail top-bit
    Cauchy overflow (with an explicit `GF(2^16) ↪ GF(2^32)` `W = 2048` witness).
-5. **Sharp Width-`128` Byte Priority Code & Promoted `GF(2^32)` Tail Row (`PriorityWidth128`, `3` theorems):**
+4. **Sharp Width-`128` Byte Priority Code & Promoted `GF(2^32)` Tail Row (`PriorityWidth128`, `3` theorems):**
    Purely symbolic characteristic-`2` hyperplane proof that `(1, z_j, z_j^2)` /
    `(1, z_j, 0)` (`z_j = (τ + y_j)⁻¹`, `τ ∉ H`) has every `k × k` minor (`k ≤ 3`)
    nonsingular iff Hall-admissible (instantiated at `|F| = 256, |H| = 128`), a
@@ -112,7 +106,7 @@ theorem rateless_constant_read_nonlinear_mds_bound
     R * Nat.choose (K - 1) d ≤ (K + t - 1) * Nat.choose M d := by
   sorry
 
-/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the `PC6` linear
+/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the constant-read low-RAM linear
 anchor `(K = 1024, M = 1144, d = 6)`: at most `2003` repair IDs can exist. -/
 theorem rateless_mds_ceiling_k1024_m1144_d6
     {F : Type*} [Field F] {R : ℕ}
@@ -126,7 +120,7 @@ theorem rateless_mds_ceiling_k1024_m1144_d6
     R ≤ 2003 := by
   sorry
 
-/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the `PC5` linear
+/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the constant-read low-RAM linear
 anchor `(K = 4096, M = 4499, d = 5)`: at most `6556` repair IDs can exist. -/
 theorem rateless_mds_ceiling_k4096_m4499_d5
     {F : Type*} [Field F] {R : ℕ}
@@ -140,7 +134,7 @@ theorem rateless_mds_ceiling_k4096_m4499_d5
     R ≤ 6556 := by
   sorry
 
-/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the `PC5` linear
+/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the constant-read low-RAM linear
 anchor `(K = 16384, M = 18054, d = 5)`: at most `26626` repair IDs can exist. -/
 theorem rateless_mds_ceiling_k16384_m18054_d5
     {F : Type*} [Field F] {R : ℕ}
@@ -154,7 +148,7 @@ theorem rateless_mds_ceiling_k16384_m18054_d5
     R ≤ 26626 := by
   sorry
 
-/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the `K65536` linear
+/-- Concrete `+0` (`t = 0`) exact-MDS integer upper bound for the constant-read low-RAM linear
 anchor `(K = 65536, M = 74434, d = 5)`: at most `123871` repair IDs can exist. -/
 theorem rateless_mds_ceiling_k65536_m74434_d5
     {F : Type*} [Field F] {R : ℕ}
@@ -184,93 +178,7 @@ theorem rateless_constant_read_mds_tight_witness :
       4 * Nat.choose (2 - 1) 1 = (2 + 1 - 1) * Nat.choose 2 1 := by
   sorry
 
-/-! ## 2. Degree-`D` Matrix-Pencil Non-Vanishing & Binary Degree-`64` Specialization (`A + θ B`) -/
-
-/-- **Degree-`D` Matrix-Pencil Non-Vanishing Theorem (`minpoly` form):**
-For `m × m` matrices `A, B` over a field `F` and an element `θ` in an extension
-field `L/F` with `m < (minpoly F θ).natDegree`, the evaluated pencil `A + θ B`
-is singular over `L` if and only if the formal polynomial pencil `A + X B` is
-identically singular in `F[X]`. -/
-theorem matrix_pencil_det_eq_zero_iff
-    {F L : Type*} [Field F] [Field L] [Algebra F L]
-    {ι : Type*} [Fintype ι] [DecidableEq ι]
-    (A B : Matrix ι ι F) (θ : L)
-    (hdeg : Fintype.card ι < (minpoly F θ).natDegree) :
-    (A.map (algebraMap F L) + θ • B.map (algebraMap F L)).det = 0 ↔
-      (A.map Polynomial.C + (Polynomial.X : F[X]) • B.map Polynomial.C).det = 0 := by
-  sorry
-
-/-- **Irreducible-Polynomial / `AdjoinRoot` Matrix-Pencil Non-Vanishing Theorem:**
-For `m × m` matrices `A, B` over a field `F`, any irreducible polynomial
-`p ∈ F[X]` with `m < p.natDegree`, and any root `θ` of `p` in a nontrivial
-commutative `F`-algebra `L` (e.g. `L = AdjoinRoot p`), `det(A + θ B) = 0` in `L`
-if and only if `det(A + X B) = 0` in `F[X]`. -/
-theorem matrix_pencil_det_eq_zero_iff_of_irreducible
-    {F L : Type*} [Field F] [CommRing L] [Nontrivial L] [Algebra F L]
-    {ι : Type*} [Fintype ι] [DecidableEq ι]
-    (A B : Matrix ι ι F) {p : F[X]} (hp : Irreducible p)
-    (θ : L) (hθ : Polynomial.aeval θ p = 0)
-    (hdeg : Fintype.card ι < p.natDegree) :
-    (A.map (algebraMap F L) + θ • B.map (algebraMap F L)).det = 0 ↔
-      (A.map Polynomial.C + (Polynomial.X : F[X]) • B.map Polynomial.C).det = 0 := by
-  sorry
-
-/-- **Rectangular `r × f` Matrix-Pencil Full-Column-Rank Preservation (`f < D`):**
-When elimination leaves an `r × f` pencil `A' + θ B'` with `f < (minpoly F θ).natDegree`,
-the evaluated matrix over `L` has trivial right nullspace (unique recovery of the
-`f` active variables) if and only if `A' + X B'` has a nonzero `f × f` minor in `F[X]`. -/
-theorem rectangular_matrix_pencil_full_col_rank_iff
-    {F L : Type*} [Field F] [Field L] [Algebra F L]
-    {r f : ℕ} (A' B' : Matrix (Fin r) (Fin f) F) (θ : L)
-    (hdeg : f < (minpoly F θ).natDegree) :
-    (∀ v : Fin f → L,
-      (A'.map (algebraMap F L) + θ • B'.map (algebraMap F L)).mulVec v = 0 → v = 0) ↔
-      ∃ g : Fin f → Fin r,
-        (((A'.map Polynomial.C + (Polynomial.X : F[X]) • B'.map Polynomial.C).submatrix g id).det) ≠ 0 := by
-  sorry
-
-/-- **Krylov Reduced Companion-Pencil Nonsingularity (`det(θ I_f + T) ≠ 0`):**
-After left-inverting a full-column-rank `B'`, the reduced `f × f` system `θ I_f + T`
-evaluated at a root `θ ∈ L` of an irreducible polynomial `p ∈ F[X]` is
-unconditionally nonsingular for *every* matrix `T ∈ F^{f × f}` whenever `f < deg p`. -/
-theorem krylov_reduced_pencil_det_ne_zero
-    {F L : Type*} [Field F] [CommRing L] [Nontrivial L] [Algebra F L]
-    {f : ℕ} (T : Matrix (Fin f) (Fin f) F)
-    {p : F[X]} (hp : Irreducible p) (θ : L) (hθ : Polynomial.aeval θ p = 0)
-    (hdeg : f < p.natDegree) :
-    (θ • (1 : Matrix (Fin f) (Fin f) L) + T.map (algebraMap F L)).det ≠ 0 := by
-  sorry
-
-/-- **Explicit Binary `PC6`/`PC5` (`f ≤ 48`, `D = 64`) Pencil Corollary:**
-Over `GF(2)` (`ZMod 2`), any `f × f` binary matrix pencil `A + θ B` with `f ≤ 48`
-evaluated at a root `θ ∈ L` of an irreducible degree-64 polynomial `p ∈ GF(2)[X]`
-is nonsingular over `L` if and only if `det(A + X B) ≠ 0` in `GF(2)[X]`. -/
-theorem pc6_binary_pencil_48_deg64_nonsingular_iff
-    {L : Type*} [Field L] [Algebra (ZMod 2) L]
-    {f : ℕ} (hf : f ≤ 48)
-    (A B : Matrix (Fin f) (Fin f) (ZMod 2))
-    {p : (ZMod 2)[X]} (hp : Irreducible p) (hp_deg : p.natDegree = 64)
-    (θ : L) (hθ : Polynomial.aeval θ p = 0) :
-    (A.map (algebraMap (ZMod 2) L) + θ • B.map (algebraMap (ZMod 2) L)).det ≠ 0 ↔
-      (A.map Polynomial.C + (Polynomial.X : (ZMod 2)[X]) • B.map Polynomial.C).det ≠ 0 := by
-  sorry
-
-/-- **Non-Vacuity Witness for Binary Degree-64 `PC6`/`PC5` Pencils:**
-There exist a finite extension field `L` of order `2^64` over `GF(2)` (`ZMod 2`),
-an irreducible degree-64 polynomial `p ∈ GF(2)[X]`, and a root `θ ∈ L` of `p`
-realizing the hypotheses of `pc6_binary_pencil_48_deg64_nonsingular_iff` (and
-making `θ I_48 + T` nonsingular for every `T ∈ GF(2)^{48 × 48}`). -/
-theorem nonvacuous_pc6_binary_pencil_48_deg64 :
-    ∃ (L : Type) (_ : Field L) (_ : Fintype L) (_ : Algebra (ZMod 2) L)
-      (p : (ZMod 2)[X]) (θ : L),
-      Fintype.card L = 2 ^ 64 ∧
-      Irreducible p ∧ p.natDegree = 64 ∧ Polynomial.aeval θ p = 0 ∧
-      ∀ T : Matrix (Fin 48) (Fin 48) (ZMod 2),
-        (θ • (1 : Matrix (Fin 48) (Fin 48) L) + T.map (algebraMap (ZMod 2) L)).det ≠ 0 := by
-  sorry
-
-
-/-! ## 3. Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity -/
+/-! ## 2. Masked Shifted-Cauchy Cleared-Determinant & Trace-Mismatch Nonsingularity -/
 
 /-- Set of visible edges `(i, j)` enabled by a boolean visibility mask `M`. -/
 @[expose] def shiftedCauchyVisibleEdges {e : ℕ} (M : Fin e → Fin e → Bool) :
@@ -452,7 +360,7 @@ theorem nonvacuous_t32_and_t64_trace_mismatch :
       (∀ i, x i ∈ W) ∧ (∀ j, y j ∈ W) := by
   sorry
 
-/-! ## 4. Specified `R4` / `R6` Rolling Coefficient Rank Ceilings & Sticky-Tail Cauchy Overflow -/
+/-! ## 3. Specified `R4` / `R6` Rolling Coefficient Rank Ceilings & Sticky-Tail Cauchy Overflow -/
 
 /-- General single-bank / multi-bank rolling frequency rule
 `f_r = f_bank(r / L) + (r % L) * (65535 / L)` (`v2_primitives.cpp:416-420`). -/
@@ -683,7 +591,7 @@ theorem r4_cauchy_overflow_restores_full_rank :
         (fun u : Fin 6 => algebraMap K L_ext (coord ((u.1 * 85) % 2048)))).det ≠ 0) := by
   sorry
 
-/-! ## 5. Sharp Width-`128` 3-Row Byte Priority Code, Involution Bound & Promoted `GF(2^32)` Row -/
+/-! ## 4. Sharp Width-`128` 3-Row Byte Priority Code, Involution Bound & Promoted `GF(2^32)` Row -/
 
 /-- Reciprocal node `z_j = (τ + y_j)⁻¹` for a packet coordinate `y_j ∈ H` shifted by a coset
 offset `τ ∉ H`. -/

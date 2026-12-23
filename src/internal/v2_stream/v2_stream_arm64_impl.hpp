@@ -620,6 +620,14 @@ static SERVAL_NOINLINE void arm64_stream_uep_gf8_to_gf32_dot_1dst(
         return;
     }
 
+    uint16_t qs_or_all = 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) qs_or_all |= src_qsimd8[i];
+    if (SERVAL_UNLIKELY((qs_or_all & 63u) != 0u)) {
+        ::serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_scalar(
+            dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+        return;
+    }
+
     struct alignas(16) Arm64PromTerm {
         uint8_t k[16];
         const uint8_t* sp;
@@ -668,21 +676,10 @@ static SERVAL_NOINLINE void arm64_stream_uep_gf8_to_gf32_dot_1dst(
                 if (qs_k <= s_off) continue;
                 any_hit = true;
                 const uint8_t* const sp = terms[k].sp + s_off;
-                const size_t rem_s = qs_k - s_off;
-                uint8x16_t a, b, c_v, d;
-                if (SERVAL_LIKELY(rem_s >= 64u)) {
-                    a = vld1q_u8(sp + 0u);
-                    b = vld1q_u8(sp + 16u);
-                    c_v = vld1q_u8(sp + 32u);
-                    d = vld1q_u8(sp + 48u);
-                } else {
-                    alignas(16) uint8_t pad[64]{};
-                    std::memcpy(pad, sp, rem_s);
-                    a = vld1q_u8(pad + 0u);
-                    b = vld1q_u8(pad + 16u);
-                    c_v = vld1q_u8(pad + 32u);
-                    d = vld1q_u8(pad + 48u);
-                }
+                const uint8x16_t a = vld1q_u8(sp + 0u);
+                const uint8x16_t b = vld1q_u8(sp + 16u);
+                const uint8x16_t c_v = vld1q_u8(sp + 32u);
+                const uint8x16_t d = vld1q_u8(sp + 48u);
                 const uint8x16_t ev01 = vuzp1q_u8(a, b);
                 const uint8x16_t od01 = vuzp2q_u8(a, b);
                 const uint8x16_t ev23 = vuzp1q_u8(c_v, d);
@@ -692,9 +689,34 @@ static SERVAL_NOINLINE void arm64_stream_uep_gf8_to_gf32_dot_1dst(
                 const uint8x16_t v1 = vuzp2q_u8(ev01, ev23);
                 const uint8x16_t v3 = vuzp2q_u8(od01, od23);
                 const uint8x16_t tw_v = vld1q_u8(terms[k].k);
-                arm64_gf32_mac16_pmull_vec(y0_lo, y0_hi, y1_lo, y1_hi,
-                                           y2_lo, y2_hi, y3_lo, y3_hi,
-                                           v0, v1, v2, v3, tw_v);
+                if ((terms[k].k[3] | terms[k].k[4] | terms[k].k[5]) == 0u) {
+                    {
+                        uint8x16_t m_lo, m_hi, t_lo, t_hi;
+                        arm64_pmull16_lane<0>(v0, tw_v, m_lo, m_hi);
+                        arm64_pmull16_lane<1>(v1, tw_v, t_lo, t_hi);
+                        y0_lo = arm64_xor3(y0_lo, m_lo, t_lo);
+                        y0_hi = arm64_xor3(y0_hi, m_hi, t_hi);
+                        arm64_pmull16_lane<2>(veorq_u8(v0, v1), tw_v, t_lo, t_hi);
+                        y1_lo = arm64_xor3(y1_lo, m_lo, t_lo);
+                        y1_hi = arm64_xor3(y1_hi, m_hi, t_hi);
+                    }
+                    ARM64_PIN_VEC4(y0_lo, y0_hi, y1_lo, y1_hi);
+                    {
+                        uint8x16_t m_lo, m_hi, t_lo, t_hi;
+                        arm64_pmull16_lane<0>(v2, tw_v, m_lo, m_hi);
+                        arm64_pmull16_lane<1>(v3, tw_v, t_lo, t_hi);
+                        y2_lo = arm64_xor3(y2_lo, m_lo, t_lo);
+                        y2_hi = arm64_xor3(y2_hi, m_hi, t_hi);
+                        arm64_pmull16_lane<2>(veorq_u8(v2, v3), tw_v, t_lo, t_hi);
+                        y3_lo = arm64_xor3(y3_lo, m_lo, t_lo);
+                        y3_hi = arm64_xor3(y3_hi, m_hi, t_hi);
+                    }
+                    ARM64_PIN_VEC4(y2_lo, y2_hi, y3_lo, y3_hi);
+                } else {
+                    arm64_gf32_mac16_pmull_vec(y0_lo, y0_hi, y1_lo, y1_hi,
+                                               y2_lo, y2_hi, y3_lo, y3_hi,
+                                               v0, v1, v2, v3, tw_v);
+                }
             }
 
             uint8x16_t x0, x2, x1, x3;

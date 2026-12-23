@@ -57,6 +57,21 @@ struct Avx512NibbleOps {
         v3 = _mm512_permutexvar_epi32(perm512, _mm512_unpackhi_epi64(t01_hi, t23_hi));
     }
 
+    static SERVAL_FORCE_INLINE void deinterleave_u02_w13_pair(const uint8_t* s128, Vec& u02, Vec& w13) noexcept {
+        const __m128i sh16 = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m512i shuf = _mm512_broadcast_i32x4(sh16);
+        const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s128 + 0u), shuf);
+        const __m512i s1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s128 + 64u), shuf);
+        u02 = _mm512_unpacklo_epi64(s0, s1);
+        w13 = _mm512_unpackhi_epi64(s0, s1);
+    }
+    static SERVAL_FORCE_INLINE void unscramble_02(Vec acc_a, Vec acc_b, Vec& y0, Vec& y2) noexcept {
+        const __m512i k0 = _mm512_setr_epi32(0, 4, 8, 12, 2, 6, 10, 14, 16, 20, 24, 28, 18, 22, 26, 30);
+        const __m512i k2 = _mm512_setr_epi32(1, 5, 9, 13, 3, 7, 11, 15, 17, 21, 25, 29, 19, 23, 27, 31);
+        y0 = _mm512_permutex2var_epi32(acc_a, k0, acc_b);
+        y2 = _mm512_permutex2var_epi32(acc_a, k2, acc_b);
+    }
+
     struct Lut {
         __m512i lo;
         __m512i hi;
@@ -323,6 +338,21 @@ void stream_deinterleave4_avx512(uint8_t* SERVAL_RESTRICT d0,
         d2[k] = src[b + 2u];
         d3[k] = src[b + 3u];
     }
+}
+
+
+void stream_uep_xor_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs,
+                               uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_xor_1dst<Avx512NibbleOps>(dst, srcs, cnt, nbytes, accumulate);
+}
+
+
+void stream_uep_gf8_varlen_dot_1dst_avx512(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_gf8_varlen_dot_1dst<Avx512NibbleOps>(
+        dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
 }
 
 }  // namespace serval::v2::stream

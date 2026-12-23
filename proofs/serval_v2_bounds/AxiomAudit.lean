@@ -13,20 +13,20 @@ and all `ServalV2Bounds` modules:
 1. `Challenge` (`<= 950` physical lines, well below Palomar's `1,000`-line hard cap, `<= 102,400` B)
    imports only `Init` / `Mathlib.*` and contains `0` definition `sorry`s, custom axioms, opaques,
    unsafe declarations, or compiler-trust reductions.
-2. Every one of the `29` advertised public theorems exists as `ConstantInfo.thmInfo` in both
+2. Every one of the `23` advertised public theorems exists as `ConstantInfo.thmInfo` in both
    `Challenge` and `Solution` with identical universe parameters and kernel/meta definitionally
    equal types (`isDefEq`), synchronized with both `comparator.json` and `formalization.yaml`, and
    every `Challenge` domain definition is definitionally equal to its `Solution` counterpart.
-3. Transitive axioms (`Lean.collectAxioms`) of all `29` `Solution` theorems lie strictly within
+3. Transitive axioms (`Lean.collectAxioms`) of all `23` `Solution` theorems lie strictly within
    `{propext, Quot.sound, Classical.choice}`.
 4. Full project-module scan across `ServalV2Bounds*`, `Solution`, and `AxiomAudit` — inspecting
    every constant type **and** every definition/theorem body via `ci.value? (allowOpaque := true)`
    (with a compile-time negative self-test on an unadvertised theorem body) — finds `0` custom
    axioms, `0` opaques, `0` unsafe declarations, `0` `sorryAx`, `0` `Lean.ofReduceBool`,
    `0` `Lean.trustCompiler`, and `0` vacuous `True` theorems.
-5. Witness declaration and syntactic structure validation across **all 5 pillars** (`5 / 5`):
+5. Witness declaration and syntactic structure validation across **all 4 pillars** (`4 / 4`):
    confirms that `rateless_constant_read_mds_tight_witness`,
-   `nonvacuous_pc6_binary_pencil_48_deg64`, `nonvacuous_t32_and_t64_trace_mismatch`,
+   `nonvacuous_t32_and_t64_trace_mismatch`,
    `r4_cauchy_overflow_restores_full_rank`, and
    `priority_gf256_width128_admissible_minors_nonsingular` carry proved existential non-vacuity
    propositions referencing their expected domain symbols.
@@ -45,12 +45,6 @@ private def advertisedTheorems : List Name := [
   `ServalV2Bounds.rateless_mds_ceiling_k16384_m18054_d5,
   `ServalV2Bounds.rateless_mds_ceiling_k65536_m74434_d5,
   `ServalV2Bounds.rateless_constant_read_mds_tight_witness,
-  `ServalV2Bounds.matrix_pencil_det_eq_zero_iff,
-  `ServalV2Bounds.matrix_pencil_det_eq_zero_iff_of_irreducible,
-  `ServalV2Bounds.rectangular_matrix_pencil_full_col_rank_iff,
-  `ServalV2Bounds.krylov_reduced_pencil_det_ne_zero,
-  `ServalV2Bounds.pc6_binary_pencil_48_deg64_nonsingular_iff,
-  `ServalV2Bounds.nonvacuous_pc6_binary_pencil_48_deg64,
   `ServalV2Bounds.masked_shifted_cauchy_clearing_identity,
   `ServalV2Bounds.masked_shifted_cauchy_det_ne_zero_of_lt_natDegree,
   `ServalV2Bounds.masked_shifted_cauchy_det_ne_zero_of_trace_mismatch,
@@ -71,8 +65,6 @@ private def advertisedTheorems : List Name := [
 private def nonVacuityWitnesses : List (Name × List Name) := [
   (`ServalV2Bounds.rateless_constant_read_mds_tight_witness,
    [`LinearMap.id, `Function.Injective, `Nat.choose]),
-  (`ServalV2Bounds.nonvacuous_pc6_binary_pencil_48_deg64,
-   [`Irreducible, `Matrix.det]),
   (`ServalV2Bounds.nonvacuous_t32_and_t64_trace_mismatch,
    [`minpoly, `Function.Injective]),
   (`ServalV2Bounds.r4_cauchy_overflow_restores_full_rank,
@@ -151,8 +143,8 @@ private def auditConstantClean (modName : Name) (ci : ConstantInfo) : CommandEla
     return false
 
 elab "#run_serval_streaming_axiom_audit" : command => do
-  if advertisedTheorems.length != 29 || advertisedTheorems.eraseDups.length != 29 then
-    throwError "AxiomAudit: expected 29 unique advertised theorems"
+  if advertisedTheorems.length != 23 || advertisedTheorems.eraseDups.length != 23 then
+    throwError "AxiomAudit: expected 23 unique advertised theorems"
 
   -- Self-test: ensure `auditConstantClean` rejects forbidden refs inside an unadvertised `.thmInfo` body
   let fakeBadThm : ConstantInfo := .thmInfo {
@@ -284,12 +276,12 @@ elab "#run_serval_streaming_axiom_audit" : command => do
   for (_, ci) in envSelf.constants.map₂.toList do
     if (← auditConstantClean `AxiomAudit ci) then
       scannedThmBodies := scannedThmBodies + 1
-  if scannedMods < 7 then
-    throwError "AxiomAudit: expected >= 7 project modules scanned, got {scannedMods}"
+  if scannedMods < 6 then
+    throwError "AxiomAudit: expected >= 6 project modules scanned, got {scannedMods}"
   if scannedThmBodies < 300 then
     throwError "AxiomAudit: expected >= 300 theorem bodies scanned with allowOpaque := true, got {scannedThmBodies}"
 
-  logInfo m!"AxiomAudit PASS: 29/29 theorems isDefEq (Challenge == Solution, JSON/YAML synced), {chalDefsChecked} Challenge defs sorry-free & isDefEq, 5/5 witness declarations structurally validated, {scannedMods} project modules & {scannedThmBodies} theorem bodies scanned (axioms <= \{propext, Quot.sound, Classical.choice}, 0 sorryAx/ofReduceBool/trustCompiler)."
+  logInfo m!"AxiomAudit PASS: 23/23 theorems isDefEq (Challenge == Solution, JSON/YAML synced), {chalDefsChecked} Challenge defs sorry-free & isDefEq, 4/4 witness declarations structurally validated, {scannedMods} project modules & {scannedThmBodies} theorem bodies scanned (axioms <= \{propext, Quot.sound, Classical.choice}, 0 sorryAx/ofReduceBool/trustCompiler)."
 
 #run_serval_streaming_axiom_audit
 

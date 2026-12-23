@@ -126,6 +126,197 @@ void stream_deinterleave4_neon(uint8_t* SERVAL_RESTRICT d0,
     }
 }
 
+
+void stream_uep_xor_1dst_neon(uint8_t* dst, const uint8_t* const* srcs,
+                              uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+    size_t off = 0u;
+    for (; off + 64u <= nbytes; off += 64u) {
+        uint8x16_t a0, a1, a2, a3;
+        uint32_t i = 0u;
+        if (accumulate) {
+            a0 = vld1q_u8(dst + off);
+            a1 = vld1q_u8(dst + off + 16u);
+            a2 = vld1q_u8(dst + off + 32u);
+            a3 = vld1q_u8(dst + off + 48u);
+        } else {
+            const uint8_t* const s0 = srcs[0] + off;
+            a0 = vld1q_u8(s0);
+            a1 = vld1q_u8(s0 + 16u);
+            a2 = vld1q_u8(s0 + 32u);
+            a3 = vld1q_u8(s0 + 48u);
+            i = 1u;
+        }
+        for (; i < cnt; ++i) {
+            const uint8_t* const si = srcs[i] + off;
+            a0 = veorq_u8(a0, vld1q_u8(si));
+            a1 = veorq_u8(a1, vld1q_u8(si + 16u));
+            a2 = veorq_u8(a2, vld1q_u8(si + 32u));
+            a3 = veorq_u8(a3, vld1q_u8(si + 48u));
+        }
+        vst1q_u8(dst + off, a0);
+        vst1q_u8(dst + off + 16u, a1);
+        vst1q_u8(dst + off + 32u, a2);
+        vst1q_u8(dst + off + 48u, a3);
+    }
+    for (; off + 16u <= nbytes; off += 16u) {
+        uint8x16_t a0 = accumulate ? vld1q_u8(dst + off) : vld1q_u8(srcs[0] + off);
+        for (uint32_t i = accumulate ? 0u : 1u; i < cnt; ++i) {
+            a0 = veorq_u8(a0, vld1q_u8(srcs[i] + off));
+        }
+        vst1q_u8(dst + off, a0);
+    }
+    for (; off < nbytes; ++off) {
+        uint8_t acc = accumulate ? dst[off] : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) acc ^= srcs[i][off];
+        dst[off] = acc;
+    }
+}
+
+
+void stream_uep_gf8_varlen_dot_1dst_neon(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+
+    uint16_t qs_or_all = 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) qs_or_all |= src_qsimd8[i];
+    if (SERVAL_UNLIKELY((qs_or_all & 63u) != 0u)) {
+        stream_uep_gf8_varlen_dot_1dst_scalar(dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
+        return;
+    }
+
+    if (coeffs == nullptr) {
+        const uint8x16_t z = vdupq_n_u8(0u);
+        size_t off = 0u;
+        for (; off + 64u <= nbytes; off += 64u) {
+            uint8x16_t a0 = accumulate ? vld1q_u8(dst + off) : z;
+            uint8x16_t a1 = accumulate ? vld1q_u8(dst + off + 16u) : z;
+            uint8x16_t a2 = accumulate ? vld1q_u8(dst + off + 32u) : z;
+            uint8x16_t a3 = accumulate ? vld1q_u8(dst + off + 48u) : z;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (src_qsimd8[i] <= off) continue;
+                const uint8_t* const sp = srcs[i] + off;
+                a0 = veorq_u8(a0, vld1q_u8(sp));
+                a1 = veorq_u8(a1, vld1q_u8(sp + 16u));
+                a2 = veorq_u8(a2, vld1q_u8(sp + 32u));
+                a3 = veorq_u8(a3, vld1q_u8(sp + 48u));
+            }
+            vst1q_u8(dst + off, a0);
+            vst1q_u8(dst + off + 16u, a1);
+            vst1q_u8(dst + off + 32u, a2);
+            vst1q_u8(dst + off + 48u, a3);
+        }
+        for (; off + 16u <= nbytes; off += 16u) {
+            uint8x16_t a0 = accumulate ? vld1q_u8(dst + off) : z;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (src_qsimd8[i] <= off) continue;
+                a0 = veorq_u8(a0, vld1q_u8(srcs[i] + off));
+            }
+            vst1q_u8(dst + off, a0);
+        }
+        for (; off < nbytes; ++off) {
+            uint8_t acc = accumulate ? dst[off] : 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (src_qsimd8[i] > off) acc ^= srcs[i][off];
+            }
+            dst[off] = acc;
+        }
+        return;
+    }
+
+    const uint8_t* sp_act[16];
+    uint16_t qs_act[16];
+    uint8_t c_act[16];
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    bool any_written = accumulate;
+    for (uint32_t base = 0u; base < cnt; base += 16u) {
+        const uint32_t n_raw = (cnt - base > 16u) ? 16u : (cnt - base);
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < n_raw; ++i) {
+            const uint8_t c = coeffs[base + i];
+            const uint16_t qs = src_qsimd8[base + i];
+            if (c == 0u || qs == 0u) continue;
+            sp_act[n] = srcs[base + i];
+            qs_act[n] = qs;
+            c_act[n] = c;
+            ++n;
+        }
+        if (n == 0u) continue;
+        const bool acc_sub = any_written;
+        any_written = true;
+        size_t off = 0u;
+        for (; off + 64u <= nbytes; off += 64u) {
+            const uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16_t a0 = acc_sub ? vld1q_u8(dst + off) : z;
+            uint8x16_t a1 = acc_sub ? vld1q_u8(dst + off + 16u) : z;
+            uint8x16_t a2 = acc_sub ? vld1q_u8(dst + off + 32u) : z;
+            uint8x16_t a3 = acc_sub ? vld1q_u8(dst + off + 48u) : z;
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (qs_act[i] <= off) continue;
+                const uint8_t* const sp = sp_act[i] + off;
+                const uint8_t ci = c_act[i];
+                const uint8x16_t llo = vld1q_u8(kNibble.entry[ci].lo);
+                const uint8x16_t lhi = vld1q_u8(kNibble.entry[ci].hi);
+                const uint8x16_t v0 = vld1q_u8(sp);
+                const uint8x16_t v1 = vld1q_u8(sp + 16u);
+                const uint8x16_t v2 = vld1q_u8(sp + 32u);
+                const uint8x16_t v3 = vld1q_u8(sp + 48u);
+                a0 = veorq_u8(a0, veorq_u8(vqtbl1q_u8(llo, vandq_u8(v0, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v0, 4))));
+                a1 = veorq_u8(a1, veorq_u8(vqtbl1q_u8(llo, vandq_u8(v1, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v1, 4))));
+                a2 = veorq_u8(a2, veorq_u8(vqtbl1q_u8(llo, vandq_u8(v2, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v2, 4))));
+                a3 = veorq_u8(a3, veorq_u8(vqtbl1q_u8(llo, vandq_u8(v3, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v3, 4))));
+            }
+            vst1q_u8(dst + off, a0);
+            vst1q_u8(dst + off + 16u, a1);
+            vst1q_u8(dst + off + 32u, a2);
+            vst1q_u8(dst + off + 48u, a3);
+        }
+        for (; off + 16u <= nbytes; off += 16u) {
+            const uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16_t a0 = acc_sub ? vld1q_u8(dst + off) : z;
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (qs_act[i] <= off) continue;
+                const uint8_t ci = c_act[i];
+                const uint8x16_t llo = vld1q_u8(kNibble.entry[ci].lo);
+                const uint8x16_t lhi = vld1q_u8(kNibble.entry[ci].hi);
+                const uint8x16_t v0 = vld1q_u8(sp_act[i] + off);
+                a0 = veorq_u8(a0, veorq_u8(vqtbl1q_u8(llo, vandq_u8(v0, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v0, 4))));
+            }
+            vst1q_u8(dst + off, a0);
+        }
+        if (off < nbytes) {
+            const size_t rem = nbytes - off;
+            uint8x16_t a0 = vdupq_n_u8(0u);
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (qs_act[i] <= off) continue;
+                const uint8_t ci = c_act[i];
+                const uint8x16_t llo = vld1q_u8(kNibble.entry[ci].lo);
+                const uint8x16_t lhi = vld1q_u8(kNibble.entry[ci].hi);
+                const uint8x16_t v0 = vld1q_u8(sp_act[i] + off);
+                a0 = veorq_u8(a0, veorq_u8(vqtbl1q_u8(llo, vandq_u8(v0, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v0, 4))));
+            }
+            alignas(16) uint8_t td[16];
+            vst1q_u8(td, a0);
+            if (acc_sub) {
+                for (size_t j = 0u; j < rem; ++j) dst[off + j] ^= td[j];
+            } else {
+                std::memcpy(dst + off, td, rem);
+            }
+        }
+    }
+    if (!any_written) std::memset(dst, 0, nbytes);
+}
+
 }  // namespace serval::v2::stream
 
 #endif

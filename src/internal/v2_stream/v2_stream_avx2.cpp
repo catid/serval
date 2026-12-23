@@ -48,6 +48,23 @@ struct Avx2NibbleOps {
         }
     }
 
+    static SERVAL_FORCE_INLINE void deinterleave_u02_w13_pair(const uint8_t* s64, Vec& u02, Vec& w13) noexcept {
+        const __m256i shuf = _mm256_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s64 + 0u)), shuf);
+        const __m256i s1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s64 + 32u)), shuf);
+        u02 = _mm256_unpacklo_epi64(s0, s1);
+        w13 = _mm256_unpackhi_epi64(s0, s1);
+    }
+    static SERVAL_FORCE_INLINE void unscramble_02(Vec acc_a, Vec acc_b, Vec& y0, Vec& y2) noexcept {
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        const __m256i a = _mm256_shuffle_epi32(acc_a, _MM_SHUFFLE(3, 1, 2, 0));
+        const __m256i b = _mm256_shuffle_epi32(acc_b, _MM_SHUFFLE(3, 1, 2, 0));
+        y0 = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(a, b), perm);
+        y2 = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(a, b), perm);
+    }
+
     struct Lut {
         __m256i lo;
         __m256i hi;
@@ -280,6 +297,21 @@ void stream_deinterleave4_avx2(uint8_t* SERVAL_RESTRICT d0,
         d2[k] = src[b + 2u];
         d3[k] = src[b + 3u];
     }
+}
+
+
+void stream_uep_xor_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs,
+                               uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_xor_1dst<Avx2NibbleOps>(dst, srcs, cnt, nbytes, accumulate);
+}
+
+
+void stream_uep_gf8_varlen_dot_1dst_avx2(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    nibble_stream_uep_gf8_varlen_dot_1dst<Avx2NibbleOps>(
+        dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
 }
 
 }  // namespace serval::v2::stream
