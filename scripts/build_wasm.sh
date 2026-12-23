@@ -11,34 +11,52 @@ JOBS="${JOBS:-4}"
 
 WASI_SYSROOT="${WASI_SYSROOT:-}"
 if [[ -z "${WASI_SYSROOT}" ]]; then
-    for cand in "/home/catid/wasm_simd128/carbon_tools/wasi-sysroot" "/opt/wasi-sdk/share/wasi-sysroot"; do
-        if [[ -d "${cand}" ]]; then
+    for cand in "${WASI_SDK_PATH:+${WASI_SDK_PATH}/share/wasi-sysroot}" "/opt/wasi-sdk/share/wasi-sysroot" "/usr/share/wasi-sysroot"; do
+        if [[ -n "${cand}" && -d "${cand}" ]]; then
             WASI_SYSROOT="${cand}"
             break
         fi
     done
 fi
 if [[ -z "${WASI_SYSROOT}" || ! -d "${WASI_SYSROOT}" ]]; then
-    echo "ERROR: WASI_SYSROOT not found; set WASI_SYSROOT=/path/to/wasi-sysroot" >&2
+    echo "ERROR: WASI_SYSROOT not found; set WASI_SYSROOT=/path/to/wasi-sysroot or WASI_SDK_PATH=/path/to/wasi-sdk" >&2
     exit 1
 fi
 
 WASM_CLANG_RESOURCE_DIR="${WASM_CLANG_RESOURCE_DIR:-}"
-if [[ -z "${WASM_CLANG_RESOURCE_DIR}" && -d "/home/catid/wasm_simd128/carbon_tools/clang-resource" ]]; then
-    WASM_CLANG_RESOURCE_DIR="/home/catid/wasm_simd128/carbon_tools/clang-resource"
-fi
 
 CC_BIN="${CC:-}"
 if [[ -z "${CC_BIN}" ]]; then
-    for c in clang-20 clang-19 clang-18 clang; do
-        if command -v "${c}" >/dev/null 2>&1; then CC_BIN="${c}"; break; fi
-    done
+    if [[ -n "${WASI_SDK_PATH:-}" && -x "${WASI_SDK_PATH}/bin/clang" ]]; then
+        CC_BIN="${WASI_SDK_PATH}/bin/clang"
+    else
+        for c in clang-20 clang-19 clang-18 clang; do
+            if command -v "${c}" >/dev/null 2>&1; then CC_BIN="$(command -v "${c}")"; break; fi
+        done
+    fi
+elif command -v "${CC_BIN}" >/dev/null 2>&1; then
+    CC_BIN="$(command -v "${CC_BIN}")"
 fi
+if [[ -z "${CC_BIN}" || ! -x "${CC_BIN}" ]]; then
+    echo "ERROR: No wasm32-capable C compiler (clang) found; set CC=/path/to/clang" >&2
+    exit 1
+fi
+
 CXX_BIN="${CXX:-}"
 if [[ -z "${CXX_BIN}" ]]; then
-    for c in clang++-20 clang++-19 clang++-18 clang++; do
-        if command -v "${c}" >/dev/null 2>&1; then CXX_BIN="${c}"; break; fi
-    done
+    if [[ -n "${WASI_SDK_PATH:-}" && -x "${WASI_SDK_PATH}/bin/clang++" ]]; then
+        CXX_BIN="${WASI_SDK_PATH}/bin/clang++"
+    else
+        for c in clang++-20 clang++-19 clang++-18 clang++; do
+            if command -v "${c}" >/dev/null 2>&1; then CXX_BIN="$(command -v "${c}")"; break; fi
+        done
+    fi
+elif command -v "${CXX_BIN}" >/dev/null 2>&1; then
+    CXX_BIN="$(command -v "${CXX_BIN}")"
+fi
+if [[ -z "${CXX_BIN}" || ! -x "${CXX_BIN}" ]]; then
+    echo "ERROR: No wasm32-capable C++ compiler (clang++) found; set CXX=/path/to/clang++" >&2
+    exit 1
 fi
 
 RES_ARGS=()
@@ -89,8 +107,11 @@ build_variant() {
     local bdir="${BUILD_ROOT}/${name}"
     local out_wasm="${OUT_DIR}/serval_${name}.wasm"
 
+    rm -rf "${bdir}"
     cmake -S "${REPO_ROOT}" -B "${bdir}" \
         -DCMAKE_TOOLCHAIN_FILE="${REPO_ROOT}/cmake/wasm32.toolchain.cmake" \
+        -DCMAKE_C_COMPILER="${CC_BIN}" \
+        -DCMAKE_CXX_COMPILER="${CXX_BIN}" \
         -DWASI_SYSROOT="${WASI_SYSROOT}" \
         -DWASM_CLANG_RESOURCE_DIR="${WASM_CLANG_RESOURCE_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \

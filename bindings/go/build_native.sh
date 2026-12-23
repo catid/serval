@@ -20,8 +20,26 @@ fi
 
 CXX="${CXX:-c++}"
 AR="${AR:-ar}"
-ARCH="$(uname -m)"
-OS="$(uname -s)"
+GO_TARGET_ARCH="${GOARCH:-}"
+if [[ -z "${GO_TARGET_ARCH}" ]] && command -v go >/dev/null 2>&1; then
+    GO_TARGET_ARCH="$(go env GOARCH 2>/dev/null || true)"
+fi
+case "${GO_TARGET_ARCH}" in
+    amd64) ARCH="x86_64" ;;
+    arm64) ARCH="arm64" ;;
+    "")    ARCH="$(uname -m)" ;;
+    *)     ARCH="${GO_TARGET_ARCH}" ;;
+esac
+GO_TARGET_OS="${GOOS:-}"
+if [[ -z "${GO_TARGET_OS}" ]] && command -v go >/dev/null 2>&1; then
+    GO_TARGET_OS="$(go env GOOS 2>/dev/null || true)"
+fi
+case "${GO_TARGET_OS}" in
+    darwin) OS="Darwin" ;;
+    linux)  OS="Linux" ;;
+    "")     OS="$(uname -s)" ;;
+    *)      OS="${GO_TARGET_OS}" ;;
+esac
 MAX_JOBS="${MAX_JOBS:-8}"
 
 OUT_DIR="$SCRIPT_DIR/native"
@@ -164,6 +182,19 @@ elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
         BASELINE_FLAGS+=(-march=armv8-a)
     fi
     CORE_DEFS+=(-DSERVAL_HAS_NEON=1 -DSERVAL_HAS_NEON_KERNELS=1)
+    if "$CXX" -std=c++20 -x c++ -fsyntax-only "${BASELINE_FLAGS[@]}" - >/dev/null 2>&1 <<'EOF'
+#include <arm_neon.h>
+#if defined(__clang__)
+__attribute__((target("aes,pmull")))
+#else
+__attribute__((target("+crypto")))
+#endif
+poly128_t f(poly64_t a, poly64_t b) { return vmull_p64(a, b); }
+int main() { return (int)f(1, 2); }
+EOF
+    then
+        CORE_DEFS+=(-DSERVAL_HAS_NEON_PMULL_KERNELS=1)
+    fi
     add_tier_jobs "NEON" "-DSERVAL_TU_NEON=1 ${ARM64_BASE_STR}"
     if supports_flags "${ARM64_SHA3_FL[@]}"; then
         CORE_DEFS+=(-DSERVAL_HAS_NEON_SHA3_KERNELS=1)

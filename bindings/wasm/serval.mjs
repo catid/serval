@@ -13,8 +13,8 @@ export const SERVAL_STATUS = Object.freeze({
   EXPIRED: 4,
   INVALID: -1,
   SIZE: -2,
-  OVERFLOW: -3,
-  MODE: -4,
+  ALIGNMENT: -3,
+  CAPACITY: -4,
   INCONSISTENT: -5,
   UNSUPPORTED: -6,
   EXHAUSTED: -7,
@@ -67,37 +67,128 @@ export const SERVAL_SCOPE = Object.freeze({
 export const SERVAL_NONE = 0xffffffff;
 export const SERVAL_ALIGNMENT_BYTES = 64;
 
+const MAX_ALLOC_BYTES = 0x7fffff00;
+const MAX_BATCH_CAP = 65536;
 const TEXT_DEC = new TextDecoder("utf-8");
+
+function assertU32(val, name) {
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > 0xffffffff) {
+    throw new RangeError(`${name} must be an integer in [0, 0xffffffff]`);
+  }
+  return val >>> 0;
+}
+
+function assertI32(val, name) {
+  if (typeof val !== "number" || !Number.isInteger(val) || val < -0x80000000 || val > 0x7fffffff) {
+    throw new RangeError(`${name} must be a 32-bit signed integer`);
+  }
+  return val | 0;
+}
+
+function assertBoundedInt(val, min, max, name) {
+  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < min || val > max) {
+    throw new RangeError(`${name} (${val}) must be an integer in [${min}, ${max}]`);
+  }
+  return val;
+}
+
+function assertU64(val, name) {
+  if (typeof val === "bigint") {
+    if (val < 0n || val > 0xffffffffffffffffn) {
+      throw new RangeError(`${name} must be in [0, 2^64 - 1]`);
+    }
+    return val;
+  }
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0) {
+      throw new RangeError(`${name} must be a non-negative safe integer or BigInt`);
+    }
+    return BigInt(val);
+  }
+  throw new TypeError(`${name} must be a number or BigInt`);
+}
+
+function isDetachedArrayBuffer(ab) {
+  if (typeof ab.detached === "boolean") return ab.detached;
+  try {
+    new DataView(ab);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function assertLiveU8(buf, name) {
+  if (!(buf instanceof Uint8Array)) {
+    throw new TypeError(`${name} must be a Uint8Array`);
+  }
+  if (isDetachedArrayBuffer(buf.buffer)) {
+    throw new TypeError(`${name} is backed by a detached ArrayBuffer`);
+  }
+  return buf;
+}
 
 function readCString(u8, ptr) {
   if (!ptr) return "";
   let end = ptr;
-  while (u8[end] !== 0) end++;
+  const lim = u8.byteLength;
+  while (end < lim && u8[end] !== 0) end++;
   return TEXT_DEC.decode(u8.subarray(ptr, end));
 }
 
-function writeStreamParams(dv, u8, ptr, params = {}) {
-  u8.fill(0, ptr, ptr + 56);
-  const epoch = BigInt(params.epoch ?? 0);
-  dv.setBigUint64(ptr + 0, epoch, true);
-  dv.setUint32(ptr + 8, params.windowPackets ?? 128, true);
-  dv.setUint32(ptr + 12, params.maxPacketBytes ?? 1408, true);
-  dv.setUint32(ptr + 16, params.mode ?? SERVAL_MODE.AUTO, true);
-  dv.setUint32(ptr + 20, params.framing ?? SERVAL_FRAMING.VARLEN, true);
-  if (params.codeSeed) {
-    if (params.codeSeed.length !== 32) {
+function normalizeStreamParams(params, wasmBuf) {
+  if (params === undefined) params = {};
+  if (params === null || typeof params !== "object") {
+    throw new TypeError("params must be an object");
+  }
+  const epoch = assertU64(params.epoch ?? 0n, "params.epoch");
+  const windowPackets = assertU32(params.windowPackets ?? 128, "params.windowPackets");
+  const maxPacketBytes = assertU32(params.maxPacketBytes ?? 1408, "params.maxPacketBytes");
+  const mode = assertU32(params.mode ?? SERVAL_MODE.AUTO, "params.mode");
+  const framing = assertU32(params.framing ?? SERVAL_FRAMING.VARLEN, "params.framing");
+  let codeSeed = null;
+  if (params.codeSeed !== undefined && params.codeSeed !== null) {
+    const seed = assertLiveU8(params.codeSeed, "params.codeSeed");
+    if (seed.byteLength !== 32) {
       throw new RangeError("codeSeed must be a 32-byte Uint8Array");
     }
-    u8.set(params.codeSeed, ptr + 24);
+    // Snapshot WASM-backed views before any allocAligned() call can trigger memory.grow!
+    codeSeed = seed.buffer === wasmBuf ? seed.slice() : seed;
+  }
+  return { epoch, windowPackets, maxPacketBytes, mode, framing, codeSeed };
+}
+
+function normalizeDecoderLimits(limits) {
+  if (limits === undefined) limits = {};
+  if (limits === null || typeof limits !== "object") {
+    throw new TypeError("limits must be an object");
+  }
+  return {
+    maxActiveErasures: assertU32(limits.maxActiveErasures ?? 0, "limits.maxActiveErasures"),
+    reorderPackets: assertU32(limits.reorderPackets ?? 0, "limits.reorderPackets"),
+    pendingRepairs: assertU32(limits.pendingRepairs ?? 0, "limits.pendingRepairs"),
+    isa: assertU32(limits.isa ?? SERVAL_ISA.AUTO, "limits.isa"),
+  };
+}
+
+function writeNormalizedParams(dv, u8, ptr, norm) {
+  u8.fill(0, ptr, ptr + 56);
+  dv.setBigUint64(ptr + 0, norm.epoch, true);
+  dv.setUint32(ptr + 8, norm.windowPackets, true);
+  dv.setUint32(ptr + 12, norm.maxPacketBytes, true);
+  dv.setUint32(ptr + 16, norm.mode, true);
+  dv.setUint32(ptr + 20, norm.framing, true);
+  if (norm.codeSeed) {
+    u8.set(norm.codeSeed, ptr + 24);
   }
 }
 
-function writeDecoderLimits(dv, u8, ptr, limits = {}) {
+function writeNormalizedLimits(dv, u8, ptr, norm) {
   u8.fill(0, ptr, ptr + 24);
-  dv.setUint32(ptr + 0, limits.maxActiveErasures ?? 0, true);
-  dv.setUint32(ptr + 4, limits.reorderPackets ?? 0, true);
-  dv.setUint32(ptr + 8, limits.pendingRepairs ?? 0, true);
-  dv.setUint32(ptr + 12, limits.isa ?? SERVAL_ISA.AUTO, true);
+  dv.setUint32(ptr + 0, norm.maxActiveErasures, true);
+  dv.setUint32(ptr + 4, norm.reorderPackets, true);
+  dv.setUint32(ptr + 8, norm.pendingRepairs, true);
+  dv.setUint32(ptr + 12, norm.isa, true);
   dv.setUint32(ptr + 16, 0, true); // on_recovered = NULL
   dv.setUint32(ptr + 20, 0, true); // user_context = NULL
 }
@@ -157,17 +248,40 @@ export class ServalWasmModule {
   }
 
   view(ptr, len) {
+    assertBoundedInt(ptr, 0, 0xffffffff, "ptr");
+    assertBoundedInt(len, 0, 0xffffffff, "len");
     this._refreshViews();
+    if (ptr + len > this._u8.byteLength) {
+      throw new RangeError(`view(${ptr}, ${len}) exceeds WASM memory (${this._u8.byteLength})`);
+    }
     return this._u8.subarray(ptr, ptr + len);
   }
 
   allocAligned(bytes, align = SERVAL_ALIGNMENT_BYTES) {
-    const extra = align - 1;
-    const raw = this.exports.malloc(bytes + extra) >>> 0;
-    if (raw === 0) {
-      throw new Error(`Serval WASM malloc(${bytes + extra}) failed`);
+    assertBoundedInt(bytes, 0, MAX_ALLOC_BYTES, "bytes");
+    if (
+      typeof align !== "number" ||
+      !Number.isSafeInteger(align) ||
+      align < 8 ||
+      align > 4096 ||
+      (align & (align - 1)) !== 0
+    ) {
+      throw new RangeError(`align (${align}) must be a power of 2 in [8, 4096]`);
     }
-    const aligned = (raw + extra) & ~extra;
+    const extra = align - 1;
+    if (bytes + extra > 0x7fffffff) {
+      throw new RangeError(`allocAligned(${bytes}, ${align}) exceeds 2 GiB limit`);
+    }
+    const total = Math.max(1, bytes + extra);
+    const raw = this.exports.malloc(total) >>> 0;
+    if (raw === 0) {
+      throw new Error(`Serval WASM malloc(${total}) failed`);
+    }
+    if (raw > 0xffffffff - extra) {
+      this.exports.free(raw);
+      throw new Error("Serval WASM malloc pointer alignment overflow");
+    }
+    const aligned = ((raw + extra) & ~extra) >>> 0;
     return { raw, aligned, bytes };
   }
 
@@ -185,7 +299,8 @@ export class ServalWasmModule {
   }
 
   statusString(status) {
-    const ptr = this.exports.serval_status_string(status | 0) >>> 0;
+    const code = assertI32(status, "status");
+    const ptr = this.exports.serval_status_string(code) >>> 0;
     return readCString(this.heapU8, ptr);
   }
 
@@ -194,19 +309,22 @@ export class ServalWasmModule {
   }
 
   isaSupported(isa) {
-    return this.exports.serval_isa_supported(isa >>> 0) === 1;
+    const code = assertU32(isa, "isa");
+    return this.exports.serval_isa_supported(code) === 1;
   }
 
   plan(params = {}, limits = null) {
+    const normParams = normalizeStreamParams(params, this.memoryBuffer);
+    const normLimits = limits === null || limits === undefined ? null : normalizeDecoderLimits(limits);
     // 56 (params) + 24 (limits) + 48 (plan) = 128 B scratch
     const blk = this.allocAligned(128, 8);
     try {
       const pPtr = blk.aligned;
-      const lPtr = limits ? pPtr + 56 : 0;
+      const lPtr = normLimits ? pPtr + 56 : 0;
       const outPtr = pPtr + 80;
-      writeStreamParams(this.dataView, this.heapU8, pPtr, params);
-      if (limits) {
-        writeDecoderLimits(this.dataView, this.heapU8, lPtr, limits);
+      writeNormalizedParams(this.dataView, this.heapU8, pPtr, normParams);
+      if (normLimits) {
+        writeNormalizedLimits(this.dataView, this.heapU8, lPtr, normLimits);
       }
       const st = this.exports.serval_plan(pPtr, lPtr, outPtr) | 0;
       if (st !== SERVAL_STATUS.OK) {
@@ -252,73 +370,99 @@ export async function loadServalWasm(source) {
 
 export class ServalEncoder {
   constructor(wasm, params = {}, isa = SERVAL_ISA.AUTO, maxBatch = 32) {
+    if (!(wasm instanceof ServalWasmModule)) {
+      throw new TypeError("wasm must be a ServalWasmModule");
+    }
     this.wasm = wasm;
-    this.plan = wasm.plan(params, { isa });
-    this.maxBatch = Math.max(1, maxBatch | 0);
+    this.ptr = 0;
+    this._wsBlk = null;
+    this._arenaBlk = null;
+    this._srcCap = 0;
+    this._repCap = 0;
+    this._srcPtr = 0;
+    this._repPtr = 0;
 
-    // Pre-allocate workspace + zero-hot-alloc staging arena once!
-    // Scratch layout:
-    //   [0..56)     serval_stream_params_t
-    //   [56..64)    serval_encoder_t* out_enc + pad
-    //   [64..72)    uint64_t out_seq
-    //   [72..88)    serval_frame_t out_frame (16 B, 8-aligned)
-    //   [88..100)   serval_request_t req (12 B)
-    //   [100..104)  size_t out_emitted (4 B)
-    //   [104..104 + 8*B)   serval_mut_span_t[B]
-    //   [.. + 16*B)        serval_frame_t[B]
+    const isaCode = assertU32(isa, "isa");
+    this.maxBatch = assertBoundedInt(maxBatch, 1, MAX_BATCH_CAP, "maxBatch");
+    const normParams = normalizeStreamParams(params, wasm.memoryBuffer);
+    this.plan = wasm.plan(normParams, { isa: isaCode });
+
     const metaBytes = 112 + this.maxBatch * (8 + 16);
     const srcCap = Math.max(64, this.plan.maxPacketBytes);
     const repCap = Math.max(64, this.plan.maxRepairBytes);
-    const arenaBytes = metaBytes + srcCap + repCap * this.maxBatch;
-
-    this._wsBlk = wasm.allocAligned(this.plan.encoderWorkspaceBytes, SERVAL_ALIGNMENT_BYTES);
-    this._arenaBlk = wasm.allocAligned(arenaBytes, SERVAL_ALIGNMENT_BYTES);
-
-    const base = this._arenaBlk.aligned;
-    this._paramsPtr = base;
-    this._handleSlotPtr = base + 56;
-    this._seqPtr = base + 64;
-    this._framePtr = base + 72;
-    this._reqPtr = base + 88;
-    this._emittedPtr = base + 100;
-    this._spansPtr = base + 112;
-    this._framesPtr = this._spansPtr + this.maxBatch * 8;
-    this._srcPtr = this._framesPtr + this.maxBatch * 16;
-    this._repPtr = this._srcPtr + srcCap;
-    this._srcCap = srcCap;
-    this._repCap = repCap;
-
-    writeStreamParams(wasm.dataView, wasm.heapU8, this._paramsPtr, params);
-    const st =
-      wasm.exports.serval_encoder_create(
-        this._paramsPtr,
-        isa >>> 0,
-        this._wsBlk.aligned,
-        this.plan.encoderWorkspaceBytes,
-        this._handleSlotPtr
-      ) | 0;
-    if (st !== SERVAL_STATUS.OK) {
-      const msg = wasm.statusString(st);
-      this.destroy();
-      throw new Error(`serval_encoder_create failed: ${msg} (${st})`);
+    const batchRepBytes = repCap * this.maxBatch;
+    const arenaBytes = metaBytes + srcCap + batchRepBytes;
+    if (
+      !Number.isSafeInteger(batchRepBytes) ||
+      batchRepBytes > 0x3fffffff ||
+      !Number.isSafeInteger(arenaBytes) ||
+      arenaBytes > MAX_ALLOC_BYTES
+    ) {
+      throw new RangeError(`ServalEncoder staging arena (${arenaBytes} B) exceeds limit`);
     }
-    this.ptr = wasm.dataView.getUint32(this._handleSlotPtr, true);
+
+    try {
+      this._wsBlk = wasm.allocAligned(this.plan.encoderWorkspaceBytes, SERVAL_ALIGNMENT_BYTES);
+      this._arenaBlk = wasm.allocAligned(arenaBytes, SERVAL_ALIGNMENT_BYTES);
+
+      const base = this._arenaBlk.aligned;
+      this._paramsPtr = base;
+      this._handleSlotPtr = base + 56;
+      this._seqPtr = base + 64;
+      this._framePtr = base + 72;
+      this._reqPtr = base + 88;
+      this._emittedPtr = base + 100;
+      this._spansPtr = base + 112;
+      this._framesPtr = this._spansPtr + this.maxBatch * 8;
+      this._srcPtr = this._framesPtr + this.maxBatch * 16;
+      this._repPtr = this._srcPtr + srcCap;
+      this._srcCap = this.plan.maxPacketBytes;
+      this._repCap = this.plan.maxRepairBytes;
+      this._repSlotStride = repCap;
+
+      writeNormalizedParams(wasm.dataView, wasm.heapU8, this._paramsPtr, normParams);
+      const st =
+        wasm.exports.serval_encoder_create(
+          this._paramsPtr,
+          isaCode,
+          this._wsBlk.aligned,
+          this.plan.encoderWorkspaceBytes,
+          this._handleSlotPtr
+        ) | 0;
+      if (st !== SERVAL_STATUS.OK) {
+        throw new Error(`serval_encoder_create failed: ${wasm.statusString(st)} (${st})`);
+      }
+      this.ptr = wasm.dataView.getUint32(this._handleSlotPtr, true);
+    } catch (err) {
+      this.destroy();
+      throw err;
+    }
+  }
+
+  _ensureLive() {
+    if (!this.ptr) {
+      throw new Error("ServalEncoder has already been destroyed");
+    }
   }
 
   /** Zero-copy writable view into WASM linear memory for staging the next source payload. */
   sourceView(bytes = this._srcCap) {
-    if (bytes > this._srcCap) throw new RangeError("bytes exceeds maxPacketBytes");
-    return this.wasm.view(this._srcPtr, bytes);
+    this._ensureLive();
+    const len = assertBoundedInt(bytes, 0, this._srcCap, "bytes");
+    return this.wasm.view(this._srcPtr, len);
   }
 
   /** Add source already written into `sourceView(bytes)`. Zero JS/WASM copy! */
   addSourceInPlace(bytes, priority = SERVAL_PRIORITY.HIGH) {
+    this._ensureLive();
+    const len = assertBoundedInt(bytes, 0, this._srcCap, "bytes");
+    const prio = assertU32(priority, "priority");
     const st =
       this.wasm.exports.serval_encoder_add_source(
         this.ptr,
         this._srcPtr,
-        bytes >>> 0,
-        priority >>> 0,
+        len,
+        prio,
         this._seqPtr
       ) | 0;
     if (st < 0) {
@@ -328,20 +472,31 @@ export class ServalEncoder {
   }
 
   addSource(payload, priority = SERVAL_PRIORITY.HIGH) {
-    const len = payload.byteLength;
-    if (len > this._srcCap) throw new RangeError("payload exceeds maxPacketBytes");
-    if (len > 0) {
-      this.wasm.heapU8.set(payload, this._srcPtr);
+    this._ensureLive();
+    const buf = assertLiveU8(payload, "payload");
+    const len = buf.byteLength;
+    if (len > this._srcCap) {
+      throw new RangeError(`payload (${len} B) exceeds maxPacketBytes (${this._srcCap} B)`);
     }
-    return this.addSourceInPlace(len, priority);
+    const prio = assertU32(priority, "priority");
+    if (len > 0) {
+      this.wasm.heapU8.set(buf, this._srcPtr);
+    }
+    return this.addSourceInPlace(len, prio);
   }
 
   _prepareRequest(request) {
-    if (!request) return 0;
+    if (request === null || request === undefined) return 0;
+    if (typeof request !== "object") {
+      throw new TypeError("request must be an object or null");
+    }
+    const scope = assertU32(request.scope ?? SERVAL_SCOPE.NORMAL, "request.scope");
+    const span = assertU32(request.span ?? 0, "request.span");
+    const maxSourceBytes = assertU32(request.maxSourceBytes ?? 0, "request.maxSourceBytes");
     const dv = this.wasm.dataView;
-    dv.setUint32(this._reqPtr + 0, request.scope ?? SERVAL_SCOPE.NORMAL, true);
-    dv.setUint32(this._reqPtr + 4, request.span ?? 0, true);
-    dv.setUint32(this._reqPtr + 8, request.maxSourceBytes ?? 0, true);
+    dv.setUint32(this._reqPtr + 0, scope, true);
+    dv.setUint32(this._reqPtr + 4, span, true);
+    dv.setUint32(this._reqPtr + 8, maxSourceBytes, true);
     return this._reqPtr;
   }
 
@@ -350,6 +505,7 @@ export class ServalEncoder {
    * `Uint8Array` view (`wire`) + `{end, bytes, flags}` without copying out of WASM memory.
    */
   emitRepairView(request = null) {
+    this._ensureLive();
     const reqPtr = this._prepareRequest(request);
     const st =
       this.wasm.exports.serval_encoder_emit_repair(
@@ -375,6 +531,7 @@ export class ServalEncoder {
   }
 
   emitRepairCopy(request = null) {
+    this._ensureLive();
     const res = this.emitRepairView(request);
     return {
       wire: res.wire.slice(),
@@ -385,45 +542,54 @@ export class ServalEncoder {
   }
 
   emitRepairBatchViews(count, request = null) {
-    if (count < 0 || count > this.maxBatch) {
-      throw new RangeError(`count (${count}) exceeds maxBatch (${this.maxBatch})`);
-    }
+    this._ensureLive();
+    const n = assertBoundedInt(count, 0, this.maxBatch, "count");
+    const reqPtr = this._prepareRequest(request);
     const dv = this.wasm.dataView;
-    for (let i = 0; i < count; i++) {
-      dv.setUint32(this._spansPtr + i * 8 + 0, this._repPtr + i * this._repCap, true);
+    dv.setUint32(this._emittedPtr, 0, true);
+    for (let i = 0; i < n; i++) {
+      dv.setUint32(this._spansPtr + i * 8 + 0, this._repPtr + i * this._repSlotStride, true);
       dv.setUint32(this._spansPtr + i * 8 + 4, this._repCap, true);
     }
-    const reqPtr = this._prepareRequest(request);
     const st =
       this.wasm.exports.serval_encoder_emit_repair_batch(
         this.ptr,
         reqPtr,
         this._spansPtr,
-        count >>> 0,
+        n,
         this._framesPtr,
         this._emittedPtr
       ) | 0;
-    if (st < 0) {
-      throw new Error(`serval_encoder_emit_repair_batch failed: ${this.wasm.statusString(st)} (${st})`);
-    }
-    const emitted = this.wasm.dataView.getUint32(this._emittedPtr, true);
-    const out = new Array(emitted);
     const dv2 = this.wasm.dataView;
+    const rawEmitted = dv2.getUint32(this._emittedPtr, true);
+    const emitted = Math.min(rawEmitted, n);
+    const out = new Array(emitted);
     for (let i = 0; i < emitted; i++) {
       const fOff = this._framesPtr + i * 16;
       const bytes = dv2.getUint32(fOff + 8, true);
       out[i] = {
-        wire: this.wasm.view(this._repPtr + i * this._repCap, bytes),
+        wire: this.wasm.view(this._repPtr + i * this._repSlotStride, bytes),
         end: dv2.getBigUint64(fOff + 0, true),
         bytes,
         flags: dv2.getUint32(fOff + 12, true),
       };
     }
+    if (st < 0) {
+      const err = new Error(
+        `serval_encoder_emit_repair_batch failed: ${this.wasm.statusString(st)} (${st})`
+      );
+      err.status = st;
+      err.emitted = emitted;
+      err.frames = out;
+      throw err;
+    }
     return out;
   }
 
   reset(epoch = 0n) {
-    const st = this.wasm.exports.serval_encoder_reset(this.ptr, BigInt(epoch)) | 0;
+    this._ensureLive();
+    const ep = assertU64(epoch, "epoch");
+    const st = this.wasm.exports.serval_encoder_reset(this.ptr, ep) | 0;
     if (st !== SERVAL_STATUS.OK) {
       throw new Error(`serval_encoder_reset failed: ${this.wasm.statusString(st)} (${st})`);
     }
@@ -436,132 +602,233 @@ export class ServalEncoder {
     }
     this.wasm.freeAligned(this._arenaBlk);
     this.wasm.freeAligned(this._wsBlk);
+    this._arenaBlk = null;
+    this._wsBlk = null;
+    this._paramsPtr = 0;
+    this._handleSlotPtr = 0;
+    this._seqPtr = 0;
+    this._framePtr = 0;
+    this._reqPtr = 0;
+    this._emittedPtr = 0;
+    this._spansPtr = 0;
+    this._framesPtr = 0;
+    this._srcPtr = 0;
+    this._repPtr = 0;
+    this._srcCap = 0;
+    this._repCap = 0;
+    this._repSlotStride = 0;
   }
 }
 
 export class ServalDecoder {
   constructor(wasm, params = {}, limits = {}, maxBatch = 32) {
-    this.wasm = wasm;
-    this.plan = wasm.plan(params, limits);
-    this.maxBatch = Math.max(1, maxBatch | 0);
-
-    // Scratch layout:
-    //   [0..56)     serval_stream_params_t
-    //   [56..80)    serval_decoder_limits_t
-    //   [80..88)    serval_decoder_t* out_dec + pad
-    //   [88..104)   serval_packet_t out_pkt (16 B, 8-aligned)
-    //   [104..160)  serval_stats_t out_stats (56 B, 8-aligned)
-    //   [160..168)  size_t out_consumed + pad
-    //   [168..168 + 8*B)   serval_span_t[B]
-    //   [.. + 4*B)         serval_status_t[B]
-    const metaBytes = 176 + this.maxBatch * 12;
-    const srcCap = Math.max(64, this.plan.maxPacketBytes);
-    const repCap = Math.max(64, this.plan.maxRepairBytes);
-    const arenaBytes = metaBytes + srcCap * 2 + repCap * this.maxBatch;
-
-    this._wsBlk = wasm.allocAligned(this.plan.decoderWorkspaceBytes, SERVAL_ALIGNMENT_BYTES);
-    this._arenaBlk = wasm.allocAligned(arenaBytes, SERVAL_ALIGNMENT_BYTES);
-
-    const base = this._arenaBlk.aligned;
-    this._paramsPtr = base;
-    this._limitsPtr = base + 56;
-    this._handleSlotPtr = base + 80;
-    this._pktPtr = base + 88;
-    this._statsPtr = base + 104;
-    this._consumedPtr = base + 160;
-    this._spansPtr = base + 168;
-    this._statusesPtr = this._spansPtr + this.maxBatch * 8;
-    this._srcPtr = this._statusesPtr + this.maxBatch * 4;
-    this._popPtr = this._srcPtr + srcCap;
-    this._repPtr = this._popPtr + srcCap;
-    this._srcCap = srcCap;
-    this._repCap = repCap;
-
-    writeStreamParams(wasm.dataView, wasm.heapU8, this._paramsPtr, params);
-    writeDecoderLimits(wasm.dataView, wasm.heapU8, this._limitsPtr, limits);
-    const st =
-      wasm.exports.serval_decoder_create(
-        this._paramsPtr,
-        this._limitsPtr,
-        this._wsBlk.aligned,
-        this.plan.decoderWorkspaceBytes,
-        this._handleSlotPtr
-      ) | 0;
-    if (st !== SERVAL_STATUS.OK) {
-      const msg = wasm.statusString(st);
-      this.destroy();
-      throw new Error(`serval_decoder_create failed: ${msg} (${st})`);
+    if (!(wasm instanceof ServalWasmModule)) {
+      throw new TypeError("wasm must be a ServalWasmModule");
     }
-    this.ptr = wasm.dataView.getUint32(this._handleSlotPtr, true);
+    this.wasm = wasm;
+    this.ptr = 0;
+    this._wsBlk = null;
+    this._arenaBlk = null;
+    this._srcCap = 0;
+    this._repCap = 0;
+    this._srcPtr = 0;
+    this._popPtr = 0;
+    this._repPtr = 0;
+
+    this.maxBatch = assertBoundedInt(maxBatch, 1, MAX_BATCH_CAP, "maxBatch");
+    const normParams = normalizeStreamParams(params, wasm.memoryBuffer);
+    const normLimits = normalizeDecoderLimits(limits);
+    this.plan = wasm.plan(normParams, normLimits);
+
+    const metaBytes = 176 + this.maxBatch * 12;
+    const srcStride = Math.max(64, this.plan.maxPacketBytes);
+    const repStride = Math.max(64, this.plan.maxRepairBytes);
+    const batchRepBytes = repStride * this.maxBatch;
+    const arenaBytes = metaBytes + srcStride * 2 + batchRepBytes;
+    if (
+      !Number.isSafeInteger(batchRepBytes) ||
+      batchRepBytes > 0x3fffffff ||
+      !Number.isSafeInteger(arenaBytes) ||
+      arenaBytes > MAX_ALLOC_BYTES
+    ) {
+      throw new RangeError(`ServalDecoder staging arena (${arenaBytes} B) exceeds limit`);
+    }
+
+    try {
+      this._wsBlk = wasm.allocAligned(this.plan.decoderWorkspaceBytes, SERVAL_ALIGNMENT_BYTES);
+      this._arenaBlk = wasm.allocAligned(arenaBytes, SERVAL_ALIGNMENT_BYTES);
+
+      const base = this._arenaBlk.aligned;
+      this._paramsPtr = base;
+      this._limitsPtr = base + 56;
+      this._handleSlotPtr = base + 80;
+      this._pktPtr = base + 88;
+      this._statsPtr = base + 104;
+      this._consumedPtr = base + 160;
+      this._spansPtr = base + 168;
+      this._statusesPtr = this._spansPtr + this.maxBatch * 8;
+      this._srcPtr = this._statusesPtr + this.maxBatch * 4;
+      this._popPtr = this._srcPtr + srcStride;
+      this._repPtr = this._popPtr + srcStride;
+      this._srcCap = this.plan.maxPacketBytes;
+      this._repCap = this.plan.maxRepairBytes;
+      this._repSlotStride = repStride;
+
+      writeNormalizedParams(wasm.dataView, wasm.heapU8, this._paramsPtr, normParams);
+      writeNormalizedLimits(wasm.dataView, wasm.heapU8, this._limitsPtr, normLimits);
+      const st =
+        wasm.exports.serval_decoder_create(
+          this._paramsPtr,
+          this._limitsPtr,
+          this._wsBlk.aligned,
+          this.plan.decoderWorkspaceBytes,
+          this._handleSlotPtr
+        ) | 0;
+      if (st !== SERVAL_STATUS.OK) {
+        throw new Error(`serval_decoder_create failed: ${wasm.statusString(st)} (${st})`);
+      }
+      this.ptr = wasm.dataView.getUint32(this._handleSlotPtr, true);
+    } catch (err) {
+      this.destroy();
+      throw err;
+    }
+  }
+
+  _ensureLive() {
+    if (!this.ptr) {
+      throw new Error("ServalDecoder has already been destroyed");
+    }
   }
 
   sourceView(bytes = this._srcCap) {
-    if (bytes > this._srcCap) throw new RangeError("bytes exceeds maxPacketBytes");
-    return this.wasm.view(this._srcPtr, bytes);
+    this._ensureLive();
+    const len = assertBoundedInt(bytes, 0, this._srcCap, "bytes");
+    return this.wasm.view(this._srcPtr, len);
   }
 
   repairView(bytes = this._repCap, slot = 0) {
-    if (slot < 0 || slot >= this.maxBatch) throw new RangeError("invalid batch slot");
-    if (bytes > this._repCap) throw new RangeError("bytes exceeds maxRepairBytes");
-    return this.wasm.view(this._repPtr + slot * this._repCap, bytes);
+    this._ensureLive();
+    const slotIdx = assertBoundedInt(slot, 0, this.maxBatch - 1, "slot");
+    const len = assertBoundedInt(bytes, 0, this._repCap, "bytes");
+    return this.wasm.view(this._repPtr + slotIdx * this._repSlotStride, len);
   }
 
   addSourceInPlace(seq, bytes, priority = SERVAL_PRIORITY.HIGH) {
+    this._ensureLive();
+    const seqBig = assertU64(seq, "seq");
+    const len = assertBoundedInt(bytes, 0, this._srcCap, "bytes");
+    const prio = assertU32(priority, "priority");
     return (
       this.wasm.exports.serval_decoder_add_source(
         this.ptr,
-        BigInt(seq),
+        seqBig,
         this._srcPtr,
-        bytes >>> 0,
-        priority >>> 0
+        len,
+        prio
       ) | 0
     );
   }
 
   addSource(seq, payload, priority = SERVAL_PRIORITY.HIGH) {
-    const len = payload.byteLength;
-    if (len > this._srcCap) throw new RangeError("payload exceeds maxPacketBytes");
-    if (len > 0) {
-      this.wasm.heapU8.set(payload, this._srcPtr);
+    this._ensureLive();
+    const seqBig = assertU64(seq, "seq");
+    const buf = assertLiveU8(payload, "payload");
+    const len = buf.byteLength;
+    if (len > this._srcCap) {
+      throw new RangeError(`payload (${len} B) exceeds maxPacketBytes (${this._srcCap} B)`);
     }
-    return this.addSourceInPlace(seq, len, priority);
+    const prio = assertU32(priority, "priority");
+    if (len > 0) {
+      this.wasm.heapU8.set(buf, this._srcPtr);
+    }
+    return this.addSourceInPlace(seqBig, len, prio);
   }
 
   addRepairInPlace(bytes, slot = 0) {
+    this._ensureLive();
+    const slotIdx = assertBoundedInt(slot, 0, this.maxBatch - 1, "slot");
+    const len = assertBoundedInt(bytes, 0, this._repCap, "bytes");
     return (
       this.wasm.exports.serval_decoder_add_repair(
         this.ptr,
-        this._repPtr + slot * this._repCap,
-        bytes >>> 0
+        this._repPtr + slotIdx * this._repSlotStride,
+        len
       ) | 0
     );
   }
 
   addRepair(wire) {
-    const len = wire.byteLength;
-    if (len > this._repCap) throw new RangeError("wire exceeds maxRepairBytes");
-    this.wasm.heapU8.set(wire, this._repPtr);
+    this._ensureLive();
+    const buf = assertLiveU8(wire, "wire");
+    const len = buf.byteLength;
+    if (len > this._repCap) {
+      throw new RangeError(`wire (${len} B) exceeds maxRepairBytes (${this._repCap} B)`);
+    }
+    if (len > 0) {
+      this.wasm.heapU8.set(buf, this._repPtr);
+    }
     return this.addRepairInPlace(len, 0);
   }
 
   addRepairBatch(wires) {
+    this._ensureLive();
+    if (!Array.isArray(wires)) {
+      throw new TypeError("wires must be an Array of Uint8Array");
+    }
     const count = wires.length;
-    if (count > this.maxBatch) throw new RangeError("wires.length exceeds maxBatch");
+    if (count > this.maxBatch) {
+      throw new RangeError(`wires.length (${count}) exceeds maxBatch (${this.maxBatch})`);
+    }
     const u8 = this.wasm.heapU8;
-    const dv = this.wasm.dataView;
+    const wasmBuf = u8.buffer;
+    const repRegionStart = this._repPtr;
+    const repRegionEnd = repRegionStart + count * this._repSlotStride;
+
+    // 1. Validate every element before touching WASM staging memory, and snapshot any
+    //    view overlapping the batch staging region at a different slot offset (TA-S11).
+    let stagedWires = wires;
+    let cloned = false;
     for (let i = 0; i < count; i++) {
-      const w = wires[i];
-      if (w.byteLength > this._repCap) throw new RangeError("wire exceeds maxRepairBytes");
-      const dst = this._repPtr + i * this._repCap;
-      u8.set(w, dst);
+      const w = assertLiveU8(wires[i], `wires[${i}]`);
+      if (w.byteLength > this._repCap) {
+        throw new RangeError(
+          `wires[${i}] (${w.byteLength} B) exceeds maxRepairBytes (${this._repCap} B)`
+        );
+      }
+      const dst = repRegionStart + i * this._repSlotStride;
+      if (
+        w.buffer === wasmBuf &&
+        w.byteLength > 0 &&
+        w.byteOffset !== dst &&
+        w.byteOffset < repRegionEnd &&
+        w.byteOffset + w.byteLength > repRegionStart
+      ) {
+        if (!cloned) {
+          stagedWires = wires.slice();
+          cloned = true;
+        }
+        stagedWires[i] = w.slice();
+      }
+    }
+
+    const dv = this.wasm.dataView;
+    dv.setUint32(this._consumedPtr, 0, true);
+    for (let i = 0; i < count; i++) {
+      const w = stagedWires[i];
+      const dst = repRegionStart + i * this._repSlotStride;
+      if (w.byteLength > 0 && !(w.buffer === wasmBuf && w.byteOffset === dst)) {
+        u8.set(w, dst);
+      }
       dv.setUint32(this._spansPtr + i * 8 + 0, dst, true);
       dv.setUint32(this._spansPtr + i * 8 + 4, w.byteLength, true);
+      dv.setInt32(this._statusesPtr + i * 4, SERVAL_STATUS.INVALID, true);
     }
+
     const status =
       this.wasm.exports.serval_decoder_add_repair_batch(
         this.ptr,
         this._spansPtr,
-        count >>> 0,
+        count,
         this._statusesPtr,
         this._consumedPtr
       ) | 0;
@@ -575,6 +842,7 @@ export class ServalDecoder {
   }
 
   peekRecovered() {
+    this._ensureLive();
     const st = this.wasm.exports.serval_decoder_peek_recovered(this.ptr, this._pktPtr) | 0;
     if (st === SERVAL_STATUS.EMPTY) return null;
     if (st !== SERVAL_STATUS.OK) {
@@ -590,6 +858,7 @@ export class ServalDecoder {
 
   /** Pop next recovered packet into internal WASM buffer and return a zero-copy `Uint8Array` view. */
   popRecoveredView() {
+    this._ensureLive();
     const st =
       this.wasm.exports.serval_decoder_pop_recovered(
         this.ptr,
@@ -614,6 +883,7 @@ export class ServalDecoder {
   }
 
   popRecoveredCopy() {
+    this._ensureLive();
     const rec = this.popRecoveredView();
     if (!rec) return null;
     return {
@@ -625,10 +895,12 @@ export class ServalDecoder {
   }
 
   flush() {
+    this._ensureLive();
     return this.wasm.exports.serval_decoder_flush(this.ptr) | 0;
   }
 
   stats() {
+    this._ensureLive();
     const st = this.wasm.exports.serval_decoder_stats(this.ptr, this._statsPtr) | 0;
     if (st !== SERVAL_STATUS.OK) {
       throw new Error(`serval_decoder_stats failed: ${this.wasm.statusString(st)} (${st})`);
@@ -649,7 +921,9 @@ export class ServalDecoder {
   }
 
   reset(epoch = 0n) {
-    const st = this.wasm.exports.serval_decoder_reset(this.ptr, BigInt(epoch)) | 0;
+    this._ensureLive();
+    const ep = assertU64(epoch, "epoch");
+    const st = this.wasm.exports.serval_decoder_reset(this.ptr, ep) | 0;
     if (st !== SERVAL_STATUS.OK) {
       throw new Error(`serval_decoder_reset failed: ${this.wasm.statusString(st)} (${st})`);
     }
@@ -662,5 +936,21 @@ export class ServalDecoder {
     }
     this.wasm.freeAligned(this._arenaBlk);
     this.wasm.freeAligned(this._wsBlk);
+    this._arenaBlk = null;
+    this._wsBlk = null;
+    this._paramsPtr = 0;
+    this._limitsPtr = 0;
+    this._handleSlotPtr = 0;
+    this._pktPtr = 0;
+    this._statsPtr = 0;
+    this._consumedPtr = 0;
+    this._spansPtr = 0;
+    this._statusesPtr = 0;
+    this._srcPtr = 0;
+    this._popPtr = 0;
+    this._repPtr = 0;
+    this._srcCap = 0;
+    this._repCap = 0;
+    this._repSlotStride = 0;
   }
 }

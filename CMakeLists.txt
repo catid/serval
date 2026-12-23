@@ -559,6 +559,11 @@ elseif(SERVAL_ARCH_ARM64)
                 set(SERVAL_NEON_SHA3_FLAGS
                     /clang:-march=armv8-a+sha3 -Wno-error=unused-command-line-argument)
             endif()
+            set(CMAKE_REQUIRED_FLAGS "/clang:-march=armv8-a -Wno-error=unused-command-line-argument")
+            check_cxx_source_compiles("${_sv_pmull_attr_test_src}" _sv_has_arm64_pmull)
+            if(_sv_has_arm64_pmull)
+                set(_sv_enable_arm64_pmull TRUE)
+            endif()
         endif()
     elseif(APPLE)
         set(CMAKE_REQUIRED_FLAGS "-mcpu=generic -march=armv8-a+sha3")
@@ -1169,6 +1174,10 @@ if(SERVAL_INSTALL)
     if(SERVAL_ARCH_WASM32)
         set(_serval_pc_private "")
     endif()
+    set(_serval_pc_libname "serval")
+    if(WIN32 AND NOT SERVAL_BUILD_SHARED)
+        set(_serval_pc_libname "serval_static")
+    endif()
     file(WRITE "${_serval_pc}"
 "prefix=${_serval_pc_prefix}
 exec_prefix=\${prefix}
@@ -1178,7 +1187,7 @@ includedir=${_serval_pc_includedir}
 Name: serval
 Description: ${PROJECT_DESCRIPTION}
 Version: ${PROJECT_VERSION}
-Libs: -L\${libdir} -lserval
+Libs: -L\${libdir} -l${_serval_pc_libname}
 Libs.private: ${_serval_pc_private}
 Cflags: -I\${includedir}
 ")

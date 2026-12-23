@@ -575,6 +575,9 @@ SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* de
             continue;
         }
         if (pst == SERVAL_EMPTY) {
+            if (dec->kind == BackendKind::General) {
+                return m2_decoder_take_pending_error(dec->m2, dec->m2_fast_empty);
+            }
             return SERVAL_OK;
         }
         return pst;
@@ -865,7 +868,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
         if (SERVAL_UNLIKELY(priority != SERVAL_HIGH)) {
             return (priority > SERVAL_LOW) ? SERVAL_INVALID : SERVAL_UNSUPPORTED;
         }
-        if (SERVAL_UNLIKELY(data == nullptr || bad_or_ws_overlap(enc->ws_addr, enc->ws_end, data, bytes))) {
+        if (SERVAL_UNLIKELY(bytes > 0u &&
+                            (data == nullptr || bad_or_ws_overlap(enc->ws_addr, enc->ws_end, data, bytes)))) {
             return SERVAL_INVALID;
         }
         if (SERVAL_UNLIKELY(bytes != enc->coded_bytes)) {
@@ -1534,7 +1538,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
         if (SERVAL_UNLIKELY(priority != SERVAL_HIGH)) {
             return (priority > SERVAL_LOW) ? SERVAL_INVALID : SERVAL_UNSUPPORTED;
         }
-        if (SERVAL_UNLIKELY(data == nullptr || bad_or_ws_overlap(dec->ws_addr, dec->ws_end, data, bytes))) {
+        if (SERVAL_UNLIKELY(bytes > 0u &&
+                            (data == nullptr || bad_or_ws_overlap(dec->ws_addr, dec->ws_end, data, bytes)))) {
             return SERVAL_INVALID;
         }
         if (SERVAL_UNLIKELY(bytes != dec->coded_bytes)) {

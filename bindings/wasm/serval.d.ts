@@ -9,8 +9,8 @@ export declare const SERVAL_STATUS: {
   readonly EXPIRED: 4;
   readonly INVALID: -1;
   readonly SIZE: -2;
-  readonly OVERFLOW: -3;
-  readonly MODE: -4;
+  readonly ALIGNMENT: -3;
+  readonly CAPACITY: -4;
   readonly INCONSISTENT: -5;
   readonly UNSUPPORTED: -6;
   readonly EXHAUSTED: -7;
@@ -63,6 +63,12 @@ export declare const SERVAL_SCOPE: {
 export declare const SERVAL_NONE = 0xffffffff;
 export declare const SERVAL_ALIGNMENT_BYTES = 64;
 
+export interface ServalAlignedBlock {
+  raw: number;
+  aligned: number;
+  bytes: number;
+}
+
 export interface ServalStreamParams {
   epoch?: bigint | number;
   windowPackets?: number;
@@ -106,6 +112,12 @@ export interface ServalEmittedRepair {
   flags: number;
 }
 
+export interface ServalBatchEmitError extends Error {
+  status: number;
+  emitted: number;
+  frames: ServalEmittedRepair[];
+}
+
 export interface ServalRecoveredPacket {
   seq: bigint;
   bytes: number;
@@ -132,7 +144,10 @@ export declare class ServalWasmModule {
   readonly memoryBuffer: ArrayBuffer;
   readonly heapU8: Uint8Array;
   readonly dataView: DataView;
+  constructor(instance: WebAssembly.Instance, module: WebAssembly.Module);
   view(ptr: number, len: number): Uint8Array;
+  allocAligned(bytes: number, align?: number): ServalAlignedBlock;
+  freeAligned(block: ServalAlignedBlock | null | undefined): void;
   version(): string;
   statusString(status: number): string;
   activeIsa(): number;
@@ -149,6 +164,7 @@ export declare function loadServalWasm(
 export declare class ServalEncoder {
   readonly wasm: ServalWasmModule;
   readonly plan: ServalPlan;
+  readonly maxBatch: number;
   ptr: number;
   constructor(wasm: ServalWasmModule, params?: ServalStreamParams, isa?: number, maxBatch?: number);
   sourceView(bytes?: number): Uint8Array;
@@ -164,6 +180,7 @@ export declare class ServalEncoder {
 export declare class ServalDecoder {
   readonly wasm: ServalWasmModule;
   readonly plan: ServalPlan;
+  readonly maxBatch: number;
   ptr: number;
   constructor(wasm: ServalWasmModule, params?: ServalStreamParams, limits?: ServalDecoderLimits, maxBatch?: number);
   sourceView(bytes?: number): Uint8Array;

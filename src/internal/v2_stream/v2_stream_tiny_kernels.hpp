@@ -105,6 +105,15 @@ namespace serval::v2::stream {
 #if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx512_gfni)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(avx512_gfni)
+void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
+    uint8_t* dst,
+    const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8,
+    const uint32_t* coeffs,
+    uint32_t cnt,
+    size_t dst_plane_stride,
+    size_t dst_qwire,
+    bool accumulate) noexcept;
 #endif
 
 #if defined(SERVAL_HAS_AVX512_KERNELS)

@@ -242,6 +242,7 @@ class ISA(IntEnum):
     AVX2_GFNI = 6
     AVX512 = 7
     AVX512_GFNI = 8
+    WASM_SIMD128 = 9
 
 
 class Mode(IntEnum):

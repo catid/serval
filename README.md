@@ -12,7 +12,7 @@ Naive sliding-window codes avoid block delay, but re-scan hundreds or thousands 
 
 - **General streaming (Rolling polynomial + Cauchy overflow):** Maintains compact moving-origin polynomial summaries over `GF(2⁸)` stacked to `GF(2³²)` across sliding windows up to `16,384` packets (`0..65,536 B` payloads). Routine repair emission takes under a microsecond, while deeper loss bursts or `SERVAL_TAIL` flushes seamlessly switch to `GF(2³²)` Cauchy equations. In rolling `GF(2³²)` mode, a rare rank collision (~`1` in `4` billion on random loss) simply requires one extra repair packet, whereas `SERVAL_TAIL` flushes and `SERVAL_MODE_TINY` bursts up to `3` erasures are exact.
 - **3-tier priority video (`SERVAL_MODE_PRIORITY`):** Lets live media senders tag variable-length packets (`0..16,383 B`) as `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` with zero padding. Under heavy congestion, the decoder solves `SERVAL_HIGH` keyframes before lower-tier traffic so video keeps playing instead of freezing on a broken reference frame.
-- **Tiny real-time packets (`SERVAL_MODE_TINY`):** Auto-selected for small VoIP, control, and game streams (`1..64 B` payloads, `W <= 128`). Packs variable-length recovery into self-describing `67`-byte frames inside a **`30.6 KiB`** total encoder + decoder workspace at `W = 64`.
+- **Tiny real-time packets (`SERVAL_MODE_TINY`):** Auto-selected for small VoIP, control, and game streams (`1..64 B` payloads, `W <= 128`). Packs variable-length recovery into self-describing `67`-byte frames inside a **`30.56 KiB`** (`31,296 B`) total encoder + decoder workspace at `W = 64`.
 
 ## Performance at a Glance
 
@@ -20,9 +20,9 @@ Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`; single core unles
 
 | Workload | Stream Goodput & Latency | Output Throughput & Impact |
 | :--- | :--- | :--- |
-| **Rolling Repair Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) · **`4.99–6.87 GB/s`** stream | **`4.01 GB/s`** (`W = 128`) · **`2.23 GB/s`** (`W = 1,024`) repair emit · **`4.9×–12.1×` faster** than [`Siamese`](https://github.com/catid/siamese) |
+| **Rolling Repair Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) · **`1.05 µs`** (`W = 4,096`) | **`4.01 GB/s`** (`W = 128`) · **`2.23 GB/s`** (`W = 1,024`) repair emit · **`2.9×–12.1×` faster** than [`Siamese`](https://github.com/catid/siamese) (`W = 128..4,096`) |
 | **Incremental Decode** (`1,408 B`, `W = 128`) | **`10.10 GB/s`** (`1T`, `5%`) · **`48.63 GB/s`** (`8T`, `10%`) | **`0.49 GB/s`** (`1T`, `5%`) · **`4.69 GB/s`** (`8T`, `10%`) rebuilt · **`18.73 GB/s`** (`8T`, `99%` loss) |
-| **3-Tier Priority Media & SFU** (`16T`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay | **`261.4 GB/s`** encode wire · **`6.23 GB/s`** SFU rebuilt + **`51.4 GB/s`** relayed wire · `512` cold streams |
+| **3-Tier Priority Media & SFU** (`16T`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay (`16` warm streams) | **`261.4 GB/s`** warm wire · **`6.23 GB/s`** warm rebuilt · **`35.6` / `17.9 GB/s`** across `512` cold streams |
 | **`1080p60` Live Video Traces** (`<= 1.25×` wire) | **`8.55 s/min`** freeze vs. `13.52 s/min` equal FEC | **`37%` fewer freeze seconds** across `24` H.264/HEVC/AV1 traces with paid RTCP NACK |
 | **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | **`0.61–0.67 GB/s`** `67 B` emit · `1`–`3` packet bursts in **`30.56 KiB`** workspace |
 

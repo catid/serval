@@ -13,7 +13,8 @@
  *     and `SERVAL_EMPTY` guarantee no consumption/emission (`SERVAL_DRAIN`: drain via `pop_recovered()`
  *     and retry, or set `DecoderLimits::on_recovered` for synchronous callback-scratch delivery). Other
  *     negative errors leave the input unconsumed except General `add_source` / `add_repair` deferred-replay
- *     `SERVAL_INCONSISTENT`, where the newly arrived input was already committed before replay failed.
+ *     `SERVAL_INCONSISTENT`, which may fire either pre-commit (retry succeeds or returns `SERVAL_DEFERRED`)
+ *     or post-commit (retry returns `SERVAL_DUPLICATE` / `SERVAL_DEPENDENT`; see `serval.h`).
  *   - Self-Describing Frames & Transport Security: `Encoder::add_source()` auto-assigns monotonic
  *     0-based sequence numbers, and `Decoder::add_repair(wire)` decodes self-describing repair frames.
  *     Header tags and Priority CRC-16/CCITT guard against accidental misframing/bitrot only — run
@@ -396,6 +397,11 @@ public:
     [[nodiscard]] std::optional<Frame> try_emit_repair(std::span<uint8_t> dst,
                                                        const Request* request = nullptr,
                                                        Status* out_status = nullptr) noexcept {
+        if (out_status != nullptr && !dst.empty() &&
+            detail::raw_overlaps_obj(dst.data(), dst.size(), out_status, sizeof(Status))) {
+            *out_status = SERVAL_INVALID;
+            return std::nullopt;
+        }
         Frame fr{};
         const Status st = serval_encoder_emit_repair(handle_, request, dst.data(), dst.size(), &fr);
         if (out_status != nullptr) {
@@ -622,6 +628,11 @@ public:
 
     [[nodiscard]] std::optional<Packet> pop(std::span<uint8_t> dst,
                                             Status* out_status = nullptr) noexcept {
+        if (out_status != nullptr && !dst.empty() &&
+            detail::raw_overlaps_obj(dst.data(), dst.size(), out_status, sizeof(Status))) {
+            *out_status = SERVAL_INVALID;
+            return std::nullopt;
+        }
         Packet pkt{};
         const Status st = serval_decoder_pop_recovered(handle_, dst.data(), dst.size(), &pkt);
         if (out_status != nullptr) {

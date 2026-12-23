@@ -886,6 +886,128 @@ int main() {
     test_batch_counts_and_partial_drain_resume();
     test_r2_c_api_reentrancy_aliasing_and_horizons();
     test_r4_m2_transactional_expiry_late_source_and_overflow();
+    auto test_tri_audit_c_api_regressions = []() {
+        // 1. TA-S20: Fixed-size (data = nullptr, bytes = 0) consistently returns SERVAL_SIZE
+        {
+            serval_stream_params_t params{};
+            serval_stream_params_default(&params);
+            params.mode = SERVAL_MODE_GENERAL;
+            params.framing = SERVAL_FIXED_SIZE;
+            params.window_packets = 64u;
+            params.max_packet_bytes = 128u;
+
+            serval_decoder_limits_t lim_cb{};
+            serval_decoder_limits_default(&lim_cb);
+            lim_cb.on_recovered = [](void*, serval_packet_t, const uint8_t*) noexcept {};
+
+            serval_plan_t plan_poll{}, plan_cb{};
+            CHECK(serval_plan(&params, nullptr, &plan_poll) == SERVAL_OK);
+            CHECK(serval_plan(&params, &lim_cb, &plan_cb) == SERVAL_OK);
+            void* eb = alloc_aligned64_raw(plan_poll.encoder_workspace_bytes);
+            void* db_poll = alloc_aligned64_raw(plan_poll.decoder_workspace_bytes);
+            void* db_cb = alloc_aligned64_raw(plan_cb.decoder_workspace_bytes);
+            serval_encoder_t* enc = nullptr;
+            serval_decoder_t* dec_poll = nullptr;
+            serval_decoder_t* dec_cb = nullptr;
+            CHECK(serval_encoder_create(&params, SERVAL_AUTO, eb, plan_poll.encoder_workspace_bytes, &enc) == SERVAL_OK);
+            CHECK(serval_decoder_create(&params, nullptr, db_poll, plan_poll.decoder_workspace_bytes, &dec_poll) == SERVAL_OK);
+            CHECK(serval_decoder_create(&params, &lim_cb, db_cb, plan_cb.decoder_workspace_bytes, &dec_cb) == SERVAL_OK);
+
+            CHECK(serval_encoder_add_source(enc, nullptr, 0u, SERVAL_HIGH, nullptr) == SERVAL_SIZE);
+            CHECK(serval_decoder_add_source(dec_poll, 0u, nullptr, 0u, SERVAL_HIGH) == SERVAL_SIZE);
+            CHECK(serval_decoder_add_source(dec_cb, 0u, nullptr, 0u, SERVAL_HIGH) == SERVAL_SIZE);
+            CHECK(serval_encoder_add_source(enc, nullptr, 128u, SERVAL_HIGH, nullptr) == SERVAL_INVALID);
+            CHECK(serval_decoder_add_source(dec_poll, 0u, nullptr, 128u, SERVAL_HIGH) == SERVAL_INVALID);
+            CHECK(serval_decoder_add_source(dec_cb, 0u, nullptr, 128u, SERVAL_HIGH) == SERVAL_INVALID);
+
+            serval_encoder_destroy(enc);
+            serval_decoder_destroy(dec_poll);
+            serval_decoder_destroy(dec_cb);
+            std::free(eb);
+            std::free(db_poll);
+            std::free(db_cb);
+        }
+
+        // 2. TA-S19: General M2-DEC empty-queue pop_recovered returns SERVAL_EMPTY (matching peek_recovered)
+        //    when post-pop deferred replay latches pending_replay_inconsistent, surfacing SERVAL_INCONSISTENT
+        //    on the next flush()/add_source() (and immediately in callback mode)!
+        for (int cb_mode = 0; cb_mode < 2; ++cb_mode) {
+            serval_stream_params_t params{};
+            serval_stream_params_default(&params);
+            params.mode = SERVAL_MODE_GENERAL;
+            params.framing = SERVAL_VARLEN;
+            params.window_packets = 64u;
+            params.max_packet_bytes = 64u;
+
+            uint32_t cb_hits = 0u;
+            serval_decoder_limits_t lim{};
+            serval_decoder_limits_default(&lim);
+            lim.max_active_erasures = 1u;  // U = 1, V = 2
+            lim.reorder_packets = 2u;
+            lim.pending_repairs = 8u;
+            if (cb_mode == 1) {
+                lim.user_context = &cb_hits;
+                lim.on_recovered = [](void* ctx, serval_packet_t, const uint8_t*) noexcept {
+                    *static_cast<uint32_t*>(ctx) += 1u;
+                };
+            }
+
+            serval_plan_t plan{};
+            CHECK(serval_plan(&params, &lim, &plan) == SERVAL_OK);
+            void* eb = alloc_aligned64_raw(plan.encoder_workspace_bytes);
+            void* db = alloc_aligned64_raw(plan.decoder_workspace_bytes);
+            serval_encoder_t* enc = nullptr;
+            serval_decoder_t* dec = nullptr;
+            CHECK(serval_encoder_create(&params, SERVAL_AUTO, eb, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+            CHECK(serval_decoder_create(&params, &lim, db, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+            uint8_t p[3][16]{};
+            for (uint32_t i = 0u; i < 3u; ++i) std::memset(p[i], static_cast<int>(0x10u + i), 16u);
+            std::vector<uint8_t> r01_a(plan.max_repair_bytes), r01_b(plan.max_repair_bytes), r_bad(plan.max_repair_bytes);
+            serval_frame_t fa{}, fb{}, fc{};
+            const serval_request_t tail_req{SERVAL_TAIL, 0u, 0u};
+
+            CHECK(serval_encoder_add_source(enc, p[0], 16u, SERVAL_HIGH, nullptr) == SERVAL_OK);
+            CHECK(serval_encoder_add_source(enc, p[1], 16u, SERVAL_HIGH, nullptr) == SERVAL_OK);
+            CHECK(serval_encoder_emit_repair(enc, &tail_req, r01_a.data(), r01_a.size(), &fa) == SERVAL_OK);
+            CHECK(serval_encoder_emit_repair(enc, &tail_req, r01_b.data(), r01_b.size(), &fb) == SERVAL_OK);
+            CHECK(serval_encoder_add_source(enc, p[2], 16u, SERVAL_HIGH, nullptr) == SERVAL_OK);
+            CHECK(serval_encoder_emit_repair(enc, &tail_req, r_bad.data(), r_bad.size(), &fc) == SERVAL_OK);
+            r_bad[8] ^= 0xFFu;  // corrupt le32 varlen payload length header!
+
+            // 1. Occupy both V=2 variable slots with {0, 1} (U=1 pivot)
+            CHECK(serval_decoder_add_repair(dec, r01_a.data(), fa.bytes) == SERVAL_OK);
+            // 2. Defer r_bad ({0, 1, 2} needs seq=2 > V=2 -> SERVAL_DEFERRED)
+            CHECK(serval_decoder_add_repair(dec, r_bad.data(), fc.bytes) == SERVAL_DEFERRED);
+
+            if (cb_mode == 0) {
+                // 3. Solve {0, 1} in one call -> queues 2 items; popping 2nd item replays r_bad (1 unknown seq=2, corrupt)!
+                CHECK(serval_decoder_add_repair(dec, r01_b.data(), fb.bytes) == SERVAL_OK);
+                uint8_t out[64]{};
+                serval_packet_t pkt{};
+                CHECK(serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_OK);
+                CHECK(serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_OK);
+                pkt.seq = 99u;
+                pkt.bytes = 99u;
+                CHECK(serval_decoder_peek_recovered(dec, &pkt) == SERVAL_EMPTY);
+                pkt.seq = 99u;
+                pkt.bytes = 99u;
+                CHECK(serval_decoder_pop_recovered(dec, out, sizeof(out), &pkt) == SERVAL_EMPTY);
+                CHECK(pkt.seq == 0u && pkt.bytes == 0u);
+                CHECK(serval_decoder_flush(dec) == SERVAL_INCONSISTENT);
+            } else {
+                CHECK(serval_decoder_add_repair(dec, r01_b.data(), fb.bytes) == SERVAL_INCONSISTENT);
+                CHECK(cb_hits == 2u);
+            }
+
+            serval_encoder_destroy(enc);
+            serval_decoder_destroy(dec);
+            std::free(eb);
+            std::free(db);
+        }
+        std::printf("[PASS] Tri-Audit C API regressions (TA-S19 empty-pop parity & TA-S20 fixed-size NULL/0)\n");
+    };
+    test_tri_audit_c_api_regressions();
     std::printf("ALL C API TESTS PASSED!\n");
     return 0;
 }

@@ -104,8 +104,26 @@ class ServalBuildExt(build_ext):
 
         cxx = os.environ.get("CXX", "c++")
         arch = platform.machine().lower()
+        darwin_arch_flags: list[str] = []
+        archflags_env = os.environ.get("ARCHFLAGS", "")
+        arch_matches = re.findall(r"-arch\s+(\S+)", archflags_env)
+        host_plat = os.environ.get("_PYTHON_HOST_PLATFORM", "").lower()
+        if len(set(arch_matches)) == 1:
+            arch = arch_matches[0].lower()
+            if sys.platform == "darwin":
+                darwin_arch_flags = ["-arch", arch_matches[0]]
+        elif host_plat:
+            if "arm64" in host_plat or "aarch64" in host_plat:
+                arch = "arm64"
+                if sys.platform == "darwin":
+                    darwin_arch_flags = ["-arch", "arm64"]
+            elif "x86_64" in host_plat or "amd64" in host_plat:
+                arch = "x86_64"
+                if sys.platform == "darwin":
+                    darwin_arch_flags = ["-arch", "x86_64"]
 
         common_flags = [
+            *darwin_arch_flags,
             "-std=c++20",
             "-O3",
             "-fPIC",
@@ -377,6 +395,18 @@ class ServalBuildExt(build_ext):
             arm64_prefix = ["-mcpu=generic"] if sys.platform == "darwin" else []
             baseline_flags = filter_supported(cxx, [*arm64_prefix, "-march=armv8-a"])
             core_defs.extend(["-DSERVAL_HAS_NEON=1", "-DSERVAL_HAS_NEON_KERNELS=1"])
+            pmull_probe = (
+                "#include <arm_neon.h>\n"
+                "#if defined(__clang__)\n"
+                "__attribute__((target(\"aes,pmull\")))\n"
+                "#else\n"
+                "__attribute__((target(\"+crypto\")))\n"
+                "#endif\n"
+                "poly128_t f(poly64_t a, poly64_t b) { return vmull_p64(a, b); }\n"
+                "int main() { return (int)f(1, 2); }\n"
+            )
+            if supports_flags(cxx, [*darwin_arch_flags, *baseline_flags], code=pmull_probe):
+                core_defs.append("-DSERVAL_HAS_NEON_PMULL_KERNELS=1")
             fl = ["-DSERVAL_TU_NEON=1", *baseline_flags]
             for idx, src in enumerate(manifest_by_tier.get("NEON", [])):
                 leaf_jobs.append((f"neon_{idx}_{src.stem}", src, fl))
@@ -412,7 +442,7 @@ class ServalBuildExt(build_ext):
             objs = list(ex.map(run_compile, compile_jobs))
 
         exported_syms = parse_exported_c_symbols(src_root / "include/serval/serval.h")
-        link_cmd = [cxx, "-shared", "-fno-lto", "-o", str(out_path), *[str(o) for o in objs]]
+        link_cmd = [cxx, *darwin_arch_flags, "-shared", "-fno-lto", "-o", str(out_path), *[str(o) for o in objs]]
         if sys.platform.startswith("linux"):
             ver_file = obj_dir / "serval_py.ver"
             ver_lines = (

@@ -361,6 +361,147 @@ void stream_uep_dot_gf32_1dst_avx512_gfni(uint8_t* dst,
     }
 }
 
+void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
+    uint8_t* dst,
+    const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8,
+    const uint32_t* coeffs,
+    uint32_t cnt,
+    size_t dst_plane_stride,
+    size_t dst_qwire,
+    bool accumulate) noexcept {
+    if (dst_qwire == 0u) return;
+    const size_t ps = dst_plane_stride;
+    const size_t ps2 = ps * 2u;
+    const size_t ps3 = ps * 3u;
+    if (cnt == 0u) {
+        if (!accumulate) {
+            std::memset(dst, 0, dst_qwire);
+            std::memset(dst + ps, 0, dst_qwire);
+            std::memset(dst + ps2, 0, dst_qwire);
+            std::memset(dst + ps3, 0, dst_qwire);
+        }
+        return;
+    }
+
+    const __m128i shuf128 = _mm_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    const __m512i kShuf = _mm512_broadcast_i32x4(shuf128);
+    const __m512i kPerm02 = _mm512_setr_epi32(
+        0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29);
+    const __m512i kPerm13 = _mm512_setr_epi32(
+        2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15, 19, 23, 27, 31);
+
+    struct Tw32MatEntry {
+        long long m[9]{};
+    };
+    Tw32MatEntry tw_buf[32];
+    uint32_t chunk_c[32];
+    uint16_t chunk_qs[32];
+    for (uint32_t base = 0u; base < cnt; base += 32u) {
+        const uint32_t n = (cnt - base > 32u) ? 32u : (cnt - base);
+        const bool acc_chunk = accumulate || (base > 0u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t c = coeffs[base + i];
+            chunk_c[i] = c;
+            chunk_qs[i] = src_qsimd8[base + i];
+            if (c != 0u) {
+                const Tw32Entry e = avx512_gfni_make_tw32(c);
+                for (uint32_t k = 0u; k < 9u; ++k) {
+                    tw_buf[i].m[k] = static_cast<long long>(kAlpha.mul_mat[e.k[k]]);
+                }
+            }
+        }
+
+        for (size_t p_off = 0u; p_off < dst_qwire; p_off += 64u) {
+            const size_t s_off = p_off << 2u;
+            const __m512i z = _mm512_setzero_si512();
+            __m512i p0 = z, p1 = z, q0 = z, q1 = z, r0 = z, r1 = z;
+
+            for (uint32_t i = 0u; i < n; ++i) {
+                const size_t qs_i = chunk_qs[i];
+                if (chunk_c[i] == 0u || qs_i <= s_off) continue;
+                const uint8_t* const sp = srcs[base + i] + s_off;
+                const size_t rem_s = qs_i - s_off;
+                __m512i z0, z1, z2, z3;
+                if (SERVAL_LIKELY(rem_s >= 256u)) {
+                    z0 = _mm512_loadu_si512(sp);
+                    z1 = _mm512_loadu_si512(sp + 64u);
+                    z2 = _mm512_loadu_si512(sp + 128u);
+                    z3 = _mm512_loadu_si512(sp + 192u);
+                } else {
+                    z0 = _mm512_loadu_si512(sp);
+                    z1 = (rem_s > 64u) ? _mm512_loadu_si512(sp + 64u) : z;
+                    z2 = (rem_s > 128u) ? _mm512_loadu_si512(sp + 128u) : z;
+                    z3 = z;
+                }
+                const __m512i s0 = _mm512_shuffle_epi8(z0, kShuf);
+                const __m512i s1 = _mm512_shuffle_epi8(z1, kShuf);
+                const __m512i s2 = _mm512_shuffle_epi8(z2, kShuf);
+                const __m512i s3 = _mm512_shuffle_epi8(z3, kShuf);
+                const __m512i t02 = _mm512_permutex2var_epi32(s0, kPerm02, s1);
+                const __m512i u02 = _mm512_permutex2var_epi32(s2, kPerm02, s3);
+                const __m512i v0 = _mm512_shuffle_i64x2(t02, u02, 0x44);
+                const __m512i v2 = _mm512_shuffle_i64x2(t02, u02, 0xEE);
+                const __m512i t13 = _mm512_permutex2var_epi32(s0, kPerm13, s1);
+                const __m512i u13 = _mm512_permutex2var_epi32(s2, kPerm13, s3);
+                const __m512i v1 = _mm512_shuffle_i64x2(t13, u13, 0x44);
+                const __m512i v3 = _mm512_shuffle_i64x2(t13, u13, 0xEE);
+
+                const Tw32MatEntry& tw = tw_buf[i];
+                {
+                    const __m512i m = gfmul512(v0, _mm512_set1_epi64(tw.m[0]));
+                    p0 = avx512_gfni_zmm_xor3(p0, m, gfmul512(v1, _mm512_set1_epi64(tw.m[1])));
+                    p1 = avx512_gfni_zmm_xor3(p1, m, gfmul512(_mm512_xor_si512(v0, v1), _mm512_set1_epi64(tw.m[2])));
+                }
+                {
+                    const __m512i m = gfmul512(v2, _mm512_set1_epi64(tw.m[3]));
+                    q0 = avx512_gfni_zmm_xor3(q0, m, gfmul512(v3, _mm512_set1_epi64(tw.m[4])));
+                    q1 = avx512_gfni_zmm_xor3(q1, m, gfmul512(_mm512_xor_si512(v2, v3), _mm512_set1_epi64(tw.m[5])));
+                }
+                {
+                    const __m512i u0 = _mm512_xor_si512(v0, v2);
+                    const __m512i u1 = _mm512_xor_si512(v1, v3);
+                    const __m512i m = gfmul512(u0, _mm512_set1_epi64(tw.m[6]));
+                    r0 = avx512_gfni_zmm_xor3(r0, m, gfmul512(u1, _mm512_set1_epi64(tw.m[7])));
+                    r1 = avx512_gfni_zmm_xor3(r1, m, gfmul512(_mm512_xor_si512(u0, u1), _mm512_set1_epi64(tw.m[8])));
+                }
+            }
+
+            uint8_t* d_cur = dst + p_off;
+#if defined(__GNUC__) && !defined(__clang__)
+            asm volatile("" : "+r"(d_cur), "+v"(p0));
+#endif
+            if (SERVAL_LIKELY(p_off + 64u <= dst_qwire)) {
+                if (acc_chunk) {
+                    _mm512_storeu_si512(d_cur, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur), p0, q0));
+                    _mm512_storeu_si512(d_cur + ps, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps), p0, r0));
+                    _mm512_storeu_si512(d_cur + ps2, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps2), p1, q1));
+                    _mm512_storeu_si512(d_cur + ps3, avx512_gfni_zmm_xor3(_mm512_loadu_si512(d_cur + ps3), p1, r1));
+                } else {
+                    _mm512_storeu_si512(d_cur, _mm512_xor_si512(p0, q0));
+                    _mm512_storeu_si512(d_cur + ps, _mm512_xor_si512(p0, r0));
+                    _mm512_storeu_si512(d_cur + ps2, _mm512_xor_si512(p1, q1));
+                    _mm512_storeu_si512(d_cur + ps3, _mm512_xor_si512(p1, r1));
+                }
+            } else {
+                const __mmask64 mk = avx512_gfni_tail_mask(dst_qwire - p_off);
+                if (acc_chunk) {
+                    _mm512_mask_storeu_epi8(d_cur, mk, avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, d_cur), p0, q0));
+                    _mm512_mask_storeu_epi8(d_cur + ps, mk, avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, d_cur + ps), p0, r0));
+                    _mm512_mask_storeu_epi8(d_cur + ps2, mk, avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, d_cur + ps2), p1, q1));
+                    _mm512_mask_storeu_epi8(d_cur + ps3, mk, avx512_gfni_zmm_xor3(_mm512_maskz_loadu_epi8(mk, d_cur + ps3), p1, r1));
+                } else {
+                    _mm512_mask_storeu_epi8(d_cur, mk, _mm512_xor_si512(p0, q0));
+                    _mm512_mask_storeu_epi8(d_cur + ps, mk, _mm512_xor_si512(p0, r0));
+                    _mm512_mask_storeu_epi8(d_cur + ps2, mk, _mm512_xor_si512(p1, q1));
+                    _mm512_mask_storeu_epi8(d_cur + ps3, mk, _mm512_xor_si512(p1, r1));
+                }
+            }
+        }
+    }
+}
+
 }  // namespace serval::v2::stream
 
 #endif

@@ -194,6 +194,36 @@ fn msvc_is_clang_cl(root: &Path, compiler: &cc::Tool) -> bool {
     msvc_probe_compiles(root, &[], "msvc_clang_cl_probe", probe_src)
 }
 
+fn compiler_supports_arm64_pmull(compiler: &cc::Tool, is_msvc: bool, extra_flags: &[String]) -> bool {
+    let probe_src = "#include <arm_neon.h>\n#if defined(__clang__)\n__attribute__((target(\"aes,pmull\")))\n#else\n__attribute__((target(\"+crypto\")))\n#endif\npoly128_t f(poly64_t a, poly64_t b) { return vmull_p64(a, b); }\nint main() { return (int)f(1, 2); }\n";
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        return false;
+    };
+    let probe_file = PathBuf::from(&out_dir).join("arm64_pmull_probe.cpp");
+    let probe_obj = PathBuf::from(&out_dir).join("arm64_pmull_probe.o");
+    if fs::write(&probe_file, probe_src).is_err() {
+        return false;
+    }
+    let mut cmd = compiler.to_command();
+    if is_msvc {
+        cmd.args(["/nologo", "/c", "/std:c++20"]);
+        for f in extra_flags {
+            cmd.arg(f);
+        }
+        cmd.arg(&probe_file).arg(format!("/Fo{}", probe_obj.display()));
+    } else {
+        cmd.args(["-std=c++20", "-c"]);
+        for f in extra_flags {
+            cmd.arg(f);
+        }
+        cmd.arg(&probe_file).arg("-o").arg(&probe_obj);
+    }
+    let status = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = fs::remove_file(&probe_file);
+    let _ = fs::remove_file(&probe_obj);
+    status.map(|s| s.success()).unwrap_or(false)
+}
+
 fn msvc_clang_cl_lt19(root: &Path) -> bool {
     let probe_src = "#if defined(__clang__) && (__clang_major__ < 19)\nint main(){return 0;}\n#else\n#error not clang_lt19\n#endif\n";
     msvc_probe_compiles(root, &[], "msvc_clang_lt19_probe", probe_src)
@@ -597,6 +627,11 @@ fn main() {
             arm64_baseline_flags = filter_supported(&root, is_msvc, &["/arch:armv8.0"]);
         }
         core_global_defs.push("SERVAL_HAS_NEON");
+        if (!is_msvc || is_clang_cl)
+            && compiler_supports_arm64_pmull(&compiler, is_msvc, &arm64_baseline_flags)
+        {
+            core_global_defs.push("SERVAL_HAS_NEON_PMULL_KERNELS");
+        }
         leaves.push(LeafGroup {
             lib_name: "serval_isa_neon",
             tier: "NEON",
@@ -618,6 +653,27 @@ fn main() {
                 tu_defs: &["SERVAL_TU_NEON_SHA3"],
                 req_flags: wrap_clang_flags(sha3_raw),
                 extra_flags: Vec::new(),
+            });
+        }
+    } else if target_arch == "wasm32" {
+        println!("cargo:rerun-if-env-changed=SERVAL_ENABLE_WASM_SIMD128");
+        arm64_baseline_flags = filter_wrapped(&["-mno-simd128", "-mno-relaxed-simd"]);
+        let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let has_simd128_feat = target_features.split(',').any(|f| f.trim() == "simd128");
+        let simd_env = env::var("SERVAL_ENABLE_WASM_SIMD128").ok();
+        let enable_wasm_simd = match simd_env.as_deref() {
+            Some("0") | Some("OFF") | Some("false") => false,
+            Some("1") | Some("ON") | Some("true") => true,
+            _ => has_simd128_feat,
+        };
+        if enable_wasm_simd && all_wrapped_supported(&["-msimd128"]) {
+            leaves.push(LeafGroup {
+                lib_name: "serval_isa_wasm_simd128",
+                tier: "WASM_SIMD128",
+                core_defs: &["SERVAL_HAS_WASM_SIMD128_KERNELS"],
+                tu_defs: &["SERVAL_TU_WASM_SIMD128"],
+                req_flags: wrap_clang_flags(&["-msimd128"]),
+                extra_flags: filter_wrapped(&["-mno-relaxed-simd"]),
             });
         }
     }

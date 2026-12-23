@@ -15,6 +15,7 @@ pub enum Isa {
     Avx2Gfni,
     Avx512,
     Avx512Gfni,
+    WasmSimd128,
 }
 
 impl Isa {
@@ -28,6 +29,7 @@ impl Isa {
             Self::Avx2Gfni => ffi::SERVAL_AVX2_GFNI,
             Self::Avx512 => ffi::SERVAL_AVX512,
             Self::Avx512Gfni => ffi::SERVAL_AVX512_GFNI,
+            Self::WasmSimd128 => ffi::SERVAL_WASM_SIMD128,
         }
     }
 
@@ -41,6 +43,7 @@ impl Isa {
             ffi::SERVAL_AVX2_GFNI => Ok(Self::Avx2Gfni),
             ffi::SERVAL_AVX512 => Ok(Self::Avx512),
             ffi::SERVAL_AVX512_GFNI => Ok(Self::Avx512Gfni),
+            ffi::SERVAL_WASM_SIMD128 => Ok(Self::WasmSimd128),
             _ => Err(Error::new(ErrorKind::Invalid, None)),
         }
     }

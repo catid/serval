@@ -562,6 +562,42 @@ int main() {
     test_cpp_raii_reentrancy_self_move_and_zero_byte_priority();
     test_r4_borrowed_decoder_reentrancy_and_self_destroy();
 
+    // TA-S22: Encoder::try_emit_repair and Decoder::pop reject out_status aliasing dst before mutating state!
+    {
+        serval::StreamParams params;
+        params.mode = SERVAL_MODE_GENERAL;
+        params.framing = SERVAL_FIXED_SIZE;
+        params.window_packets = 64u;
+        params.max_packet_bytes = 64u;
+
+        serval::Encoder enc(params);
+        serval::Decoder dec(params);
+        CHECK(enc && dec);
+
+        uint8_t src[64]{};
+        for (size_t i = 0u; i < sizeof(src); ++i) src[i] = static_cast<uint8_t>(0x31u + i);
+        CHECK(enc.add_source(src) == SERVAL_OK);
+
+        alignas(serval::Status) uint8_t wire_buf[128]{};
+        auto* aliased_enc_st = reinterpret_cast<serval::Status*>(wire_buf);
+        CHECK(!enc.try_emit_repair(wire_buf, nullptr, aliased_enc_st).has_value());
+        CHECK(*aliased_enc_st == SERVAL_INVALID);
+
+        serval::Status clean_st = SERVAL_INVALID;
+        auto fr = enc.try_emit_repair(wire_buf, nullptr, &clean_st);
+        CHECK(fr.has_value() && clean_st == SERVAL_OK && fr->end == 1u && fr->bytes > 0u);
+
+        CHECK(dec.add_repair({wire_buf, fr->bytes}) == SERVAL_OK);
+        alignas(serval::Status) uint8_t pop_buf[64]{};
+        auto* aliased_dec_st = reinterpret_cast<serval::Status*>(pop_buf + 16u);
+        CHECK(!dec.pop(pop_buf, aliased_dec_st).has_value());
+        CHECK(*aliased_dec_st == SERVAL_INVALID);
+
+        auto pkt = dec.pop(pop_buf, &clean_st);
+        CHECK(pkt.has_value() && clean_st == SERVAL_OK && pkt->seq == 0u && pkt->bytes == 64u);
+        CHECK(std::memcmp(pop_buf, src, 64u) == 0);
+    }
+
     std::printf("ALL HEADER & C++20 RAII TESTS PASSED!\n");
     return 0;
 }

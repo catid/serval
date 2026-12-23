@@ -127,8 +127,8 @@ combined).
 The five constructions are implemented across the open-source Serval
 C/C++ library (\url{https://github.com/catid/serval}) and its archived
 reference implementations, with the active unified runtime exposing a
-22-function C99 interface and accompanied by an
-inventory of 31 Lean~4 theorems (\texttt{ServalV2Bounds}) distinguishing
+21-function \texttt{SERVAL\_1.0} C99 interface and accompanied by an
+inventory of 29 mainline Lean~4 theorems (\texttt{ServalV2Bounds}, plus the 31-declaration archived \texttt{82254713} snapshot) distinguishing
 formal algebraic guarantees from implementation tests and empirical
 measurements alongside explicit rank conditions, counterexamples, wire
 encodings and hardware schedules separating active unified-runtime
@@ -183,7 +183,7 @@ low-latency packet recovery, and are implemented across the
 open-source Serval C/C++ streaming erasure-coding library
 (\url{https://github.com/catid/serval}) and its archived reference
 implementations, with the active unified runtime exposed behind a
-22-function C99 interface.
+21-function \texttt{SERVAL\_1.0} C99 interface.
 
 \subsection{Historical Context -- Patent Encumbrances in Error-Correction Coding}
 \label{sec:history}
@@ -257,10 +257,10 @@ pre-unification subspace-Cauchy, self-reciprocal RS, and experimental
 \texttt{b1f857710eea0ffa8084c59398c610ad38960eeb} \cite{v1csv,archivedfixtures}.
 Its authoritative public interface is \texttt{include/serval/serval.h}
 (paired with the header-only C++20 wrapper \texttt{include/serval/serval.hpp}),
-exposing a unified 22-function \texttt{serval\_*} C99 surface
-(4 introspection, 3 workspace/sizing, 6 encoder, and 9 decoder
-functions) configured through a 72-byte \texttt{serval\_options\_t}
-structure, a 12-byte \texttt{serval\_request\_t} repair directive,
+exposing a unified 21-function \texttt{serval\_*} C99 surface
+(4 introspection, 1 planning \texttt{serval\_plan}, 6 encoder, and 10 decoder
+functions; 22 functions in archived revision \texttt{2ab155c0}) configured through \texttt{serval\_stream\_params\_t}
+and \texttt{serval\_decoder\_limits\_t} structures, a 12-byte \texttt{serval\_request\_t} repair directive,
 and a 56-byte \texttt{serval\_stats\_t} diagnostic block inside a
 single 64-byte-aligned caller-owned workspace with zero separate scratch
 allocation and zero steady-state heap allocation.
@@ -288,7 +288,7 @@ INV-S4 & Three-tier priority UEP & $\Fb{8}$, $\Fb{16}$, $\Fb{32}$ &
 20-B CRC-16 header, $\Phi_{8\to 32}$ promotion/rollback, reciprocal RS and Schur recovery &
 Layered video and priority media\\
 INV-S5 & Compact tiny-packet burst & $\Fb{32}$ (archived $\Fb{64}$) + flags &
-Compact 67-B framing, continuous 7-bit label renewal and 31 Lean~4 theorems &
+Compact 67-B framing, continuous 7-bit label renewal and 29 mainline Lean~4 theorems &
 Voice, game state and control datagrams\\
 \bottomrule
 \end{tabularx}
@@ -2511,9 +2511,9 @@ to execute.
 The standalone Palomar proof snapshot
 \texttt{palomar/serval-streaming-mds}
 (commit \texttt{8225471385678874cebea06271baf2159ea874a7} \cite{lean},
-synchronized with mainline \texttt{proofs/serval\_v2\_bounds/} and
-Chapter~4 \cite{formalchapter})
-contains the \texttt{ServalV2Bounds} namespace and advertises 31
+whose mainline successor \texttt{proofs/serval\_v2\_bounds/} and
+Chapter~4 \cite{formalchapter} advertise 29 theorems across five pillars \texttt{8+6+8+4+3})
+contains the archived \texttt{82254713} \texttt{ServalV2Bounds} snapshot of 31
 machine-checked theorem declarations across four source modules:
 eight constant-read rateless bounds (\texttt{RatelessMdsBound.lean}),
 eleven matrix-pencil and historical \texttt{PC6}/\texttt{PC5}
@@ -3405,7 +3405,7 @@ C.~A.~Taylor.
 
 \bibitem{abi}
 C.~A.~Taylor.
-Serval unified 22-function C99 interface and ISA audit.
+Serval unified 21-function \texttt{SERVAL\_1.0} C99 interface (22-function pre-plan snapshot \texttt{2ab155c0}) and ISA audit.
 \texttt{include/serval/serval.h},
 \texttt{include/serval/serval.hpp},
 \texttt{src/serval\_c.cpp} and \texttt{tests/audit\_isa.py}.
@@ -3476,9 +3476,9 @@ Standalone Palomar Registry branch \texttt{palomar/serval-streaming-mds} snapsho
 \bibitem{formalchapter}
 C.~A.~Taylor.
 Serval mathematical foundations, Chapter~4,
-\emph{Machine-Checked Lean 4 Formalization (31 Proved Theorems)}
+\emph{Machine-Checked Lean 4 Formalization (29 Proved Theorems on mainline; 31 in archived snapshot \texttt{2ab155c0})}
 (\texttt{docs/math/10-serval-v2-formal-proofs.md} and
-\texttt{proofs/serval\_v2\_bounds/}, revision \texttt{2ab155c0}).
+\texttt{proofs/serval\_v2\_bounds/}).
 \href{https://github.com/catid/serval/blob/2ab155c054eaaef731dd6adcfbc5b7103fdace39/docs/math/10-serval-v2-formal-proofs.md}{Formal results and scope boundaries}.
 
 \bibitem{benchmarks}

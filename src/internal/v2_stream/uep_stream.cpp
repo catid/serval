@@ -459,7 +459,8 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
                                             bool check_prefix_tier,
                                             uint8_t* out_data,
                                             size_t out_cap,
-                                            size_t& out_actual_len) noexcept {
+                                            size_t& out_actual_len,
+                                            serval::IsaLevel isa = serval::IsaLevel::Scalar) noexcept {
     if (fk == UepFieldKind::Gf32) {
         const uint8_t* p0 = slot_base;
         const uint8_t* p2 = slot_base + plane_stride;
@@ -531,21 +532,25 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
         size_t i = 0u;
         size_t k = 1u;
 #if defined(__x86_64__) || defined(_M_X64)
-        for (; i + 32u <= actual_len; i += 32u, k += 16u) {
-            const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + k));
-            const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + k));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_data + i), _mm_unpacklo_epi8(a, b));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_data + i + 16u), _mm_unpackhi_epi8(a, b));
+        if (isa != serval::IsaLevel::Scalar) {
+            for (; i + 32u <= actual_len; i += 32u, k += 16u) {
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + k));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + k));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_data + i), _mm_unpacklo_epi8(a, b));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_data + i + 16u), _mm_unpackhi_epi8(a, b));
+            }
         }
-#elif defined(__aarch64__) || defined(_M_ARM64)
-        for (; i + 32u <= actual_len; i += 32u, k += 16u) {
-            uint8x16x2_t pair;
-            pair.val[0] = vld1q_u8(p0 + k);
-            pair.val[1] = vld1q_u8(p1 + k);
-            vst2q_u8(out_data + i, pair);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
+        if (isa != serval::IsaLevel::Scalar) {
+            for (; i + 32u <= actual_len; i += 32u, k += 16u) {
+                uint8x16x2_t pair;
+                pair.val[0] = vld1q_u8(p0 + k);
+                pair.val[1] = vld1q_u8(p1 + k);
+                vst2q_u8(out_data + i, pair);
+            }
         }
 #elif defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
-        {
+        if (isa == serval::IsaLevel::WasmSimd128) {
             const size_t n_blocks16 = actual_len >> 5u;
             if (n_blocks16 > 0u) {
                 stream_interleave2_wasm_simd128(out_data, p0 + 1u, p1 + 1u, n_blocks16);
@@ -553,6 +558,8 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
                 k = 1u + (n_blocks16 << 4u);
             }
         }
+#else
+        (void)isa;
 #endif
         for (; i + 2u <= actual_len; i += 2u, ++k) {
             out_data[i] = p0[k];
@@ -1235,6 +1242,8 @@ struct UepEncoder {
     uint64_t gf8_ctx_newest = 0u;
     uint8_t gf8_ctx_mode = 0u;
     uint16_t gf8_ctx_span = 0u;
+    uint8_t endpoint_gf8_prev_lbl[2]{};
+    uint8_t endpoint_gf8_prev_tier[2]{};
     uint64_t gf8_ctx_mask = 0u;
     uint64_t gf8_used_rows_mask = 0ULL;
 
@@ -1254,6 +1263,9 @@ struct UepEncoder {
     uint16_t gf8_label_rel[64]{};
     uint8_t gf8_lru[64]{};
     uint8_t endpoint_gf8_tier_cnt[3]{};
+    uint8_t endpoint_gf8_subspan = 0u;
+    uint8_t endpoint_gf8_prev_span[2]{};
+    uint8_t endpoint_gf8_prev_cnt = 0u;
 };
 
 struct UepDecoder {
@@ -1703,6 +1715,8 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     enc->sched_turn = 0u;
     enc->endpoint_gf8_used = 0u;
     std::memset(enc->endpoint_gf8_tier_cnt, 0, sizeof(enc->endpoint_gf8_tier_cnt));
+    enc->endpoint_gf8_subspan = 0u;
+    enc->endpoint_gf8_prev_cnt = 0u;
     enc->gf8_label_base = 0u;
     std::memset(enc->gf8_label_rel, 0, sizeof(enc->gf8_label_rel));
     for (uint32_t i = 0u; i < 64u; ++i) enc->gf8_lru[i] = static_cast<uint8_t>(i);
@@ -1748,62 +1762,60 @@ namespace {
 //    so det != 0 holds across 100% of admissible erasure triples (including all 4,029 mixed-scope
 //    byte-Cauchy singularities).
 // -----------------------------------------------------------------------------
-SERVAL_NOINLINE void emit_promoted_gf32_striped(UepEncoder* enc,
-                                                uint64_t win_start,
-                                                const uint32_t* active_rel,
-                                                uint32_t active_cnt,
-                                                uint32_t wire_ord16,
-                                                uint16_t wire_qwire,
-                                                uint8_t* body) noexcept {
-    if (wire_qwire == 0u) return;
+SERVAL_NOINLINE void fused_dot_1dst_gf8_slots_to_gf32(const serval::KernelTable& kt,
+                                                      uint8_t* dst,
+                                                      const uint8_t* const* srcs,
+                                                      const uint16_t* src_qsimd8,
+                                                      const uint32_t* coeffs,
+                                                      uint32_t cnt,
+                                                      size_t dst_plane_stride,
+                                                      size_t dst_qwire,
+                                                      bool accumulate,
+                                                      uint8_t* ws_scratch,
+                                                      size_t ws_scratch_bytes,
+                                                      uint8_t* dst_bounce) noexcept {
+    if (dst_qwire == 0u) return;
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
+    if (kt.isa == serval::IsaLevel::Avx512Gfni) {
+        stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
+            dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+        return;
+    }
+#endif
     static constexpr uint32_t kMinStackBatch = 4u;
     static constexpr uint32_t kMaxBatch = 16u;
-    static constexpr size_t kStagePlane = 64u;
-    static constexpr size_t kStageSlotBytes = 4u * kStagePlane;  // 256 B per staged source
+    static constexpr size_t kStagePlane = 128u;
+    static constexpr size_t kStageSlotBytes = 4u * kStagePlane;  // 512 B per staged source
     alignas(64) uint8_t tiny_stack_stage[kMinStackBatch * kStageSlotBytes];
-    uint32_t c32_all[256];
-    uint16_t qw_all[256];
-    uint16_t qs_all[256];
+    alignas(64) uint8_t local_bounce[kStageSlotBytes];
 
-    const size_t ws_slots = (enc->pack_scratch != nullptr) ? (enc->layout.work_bytes / kStageSlotBytes) : 0u;
+    const size_t ws_slots = (ws_scratch != nullptr) ? (ws_scratch_bytes / kStageSlotBytes) : 0u;
     const bool use_ws_stage = (ws_slots >= kMinStackBatch);
-    uint8_t* const stage_base = use_ws_stage ? enc->pack_scratch : tiny_stack_stage;
+    uint8_t* const stage_base = use_ws_stage ? ws_scratch : tiny_stack_stage;
     const uint32_t batch_cap = use_ws_stage
                                    ? static_cast<uint32_t>(std::min<size_t>(kMaxBatch, ws_slots))
                                    : kMinStackBatch;
+    uint8_t* const bounce = (dst_bounce != nullptr) ? dst_bounce : local_bounce;
+    const serval::IsaLevel isa = kt.isa;
 
-    const uint32_t rmask = enc->layout.ring_mask;
-    for (uint32_t i = 0u; i < active_cnt; ++i) {
-        const uint64_t s_seq = win_start + active_rel[i];
-        const uint32_t sl = static_cast<uint32_t>(s_seq) & rmask;
-        c32_all[i] = uep_cauchy_coeff_gf32(enc->session_epoch, wire_ord16, s_seq);
-        qw_all[i] = enc->ring_qwire[sl];
-        qs_all[i] = enc->ring_qsimd[sl];
-    }
-
-    uint8_t* const dst_stage = enc->work_planar;  // >= 256 B, 64B-aligned in workspace
-    const serval::IsaLevel isa = enc->kt->isa;
-
-    for (size_t p_off = 0u; p_off < wire_qwire; p_off += kStagePlane) {
-        const size_t s_off = p_off << 2u;  // multiple of 256 B
-        const size_t copy_len = std::min<size_t>(kStagePlane, static_cast<size_t>(wire_qwire) - p_off);
+    for (size_t p_off = 0u; p_off < dst_qwire; p_off += kStagePlane) {
+        const size_t s_off = p_off << 2u;
+        const size_t copy_len = std::min<size_t>(kStagePlane, dst_qwire - p_off);
         const uint8_t* batch_ptrs[kMaxBatch];
         uint32_t batch_c32[kMaxBatch];
         uint32_t b_cnt = 0u;
         bool has_accum = false;
 
-        for (uint32_t i = 0u; i < active_cnt; ++i) {
-            if (qw_all[i] <= s_off) continue;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (coeffs[i] == 0u || src_qsimd8[i] <= s_off) continue;
             uint8_t* const st_dst = stage_base + static_cast<size_t>(b_cnt) * kStageSlotBytes;
-            // `enc->src_ptrs[i]` is zero-padded from `qw_all[i]` through `qs_all[i]` (multiple of 64 B),
-            // so `(qs_all[i] - s_off) >> 2` is an exact multiple of 16 quads (16, 32, 48, or 64).
-            const size_t avail_b = std::min<size_t>(kStageSlotBytes, static_cast<size_t>(qs_all[i]) - s_off);
+            const size_t avail_b = std::min<size_t>(kStageSlotBytes, static_cast<size_t>(src_qsimd8[i]) - s_off);
             const size_t avail_q = avail_b >> 2u;
             uint8_t* const d0 = st_dst + 0u * kStagePlane;
             uint8_t* const d1 = st_dst + 1u * kStagePlane;
             uint8_t* const d2 = st_dst + 2u * kStagePlane;
             uint8_t* const d3 = st_dst + 3u * kStagePlane;
-            uep_deinterleave4_planes(isa, d0, d1, d2, d3, enc->src_ptrs[i] + s_off, avail_q);
+            uep_deinterleave4_planes(isa, d0, d1, d2, d3, srcs[i] + s_off, avail_q);
             if (avail_q < kStagePlane) {
                 const size_t zlen = kStagePlane - avail_q;
                 std::memset(d0 + avail_q, 0, zlen);
@@ -1812,32 +1824,59 @@ SERVAL_NOINLINE void emit_promoted_gf32_striped(UepEncoder* enc,
                 std::memset(d3 + avail_q, 0, zlen);
             }
             batch_ptrs[b_cnt] = st_dst;
-            batch_c32[b_cnt] = c32_all[i];
+            batch_c32[b_cnt] = coeffs[i];
             ++b_cnt;
             if (b_cnt == batch_cap) {
-                fused_dot_1dst_gf32(*enc->kt, dst_stage, batch_ptrs, batch_c32,
+                fused_dot_1dst_gf32(kt, bounce, batch_ptrs, batch_c32,
                                     b_cnt, kStagePlane, kStagePlane, has_accum);
                 has_accum = true;
                 b_cnt = 0u;
             }
         }
         if (b_cnt > 0u) {
-            fused_dot_1dst_gf32(*enc->kt, dst_stage, batch_ptrs, batch_c32,
+            fused_dot_1dst_gf32(kt, bounce, batch_ptrs, batch_c32,
                                 b_cnt, kStagePlane, kStagePlane, has_accum);
             has_accum = true;
         }
-        if (SERVAL_LIKELY(has_accum)) {
-            std::memcpy(body + 0u * wire_qwire + p_off, dst_stage + 0u * kStagePlane, copy_len);
-            std::memcpy(body + 1u * wire_qwire + p_off, dst_stage + 1u * kStagePlane, copy_len);
-            std::memcpy(body + 2u * wire_qwire + p_off, dst_stage + 2u * kStagePlane, copy_len);
-            std::memcpy(body + 3u * wire_qwire + p_off, dst_stage + 3u * kStagePlane, copy_len);
-        } else {
-            std::memset(body + 0u * wire_qwire + p_off, 0, copy_len);
-            std::memset(body + 1u * wire_qwire + p_off, 0, copy_len);
-            std::memset(body + 2u * wire_qwire + p_off, 0, copy_len);
-            std::memset(body + 3u * wire_qwire + p_off, 0, copy_len);
+        if (has_accum) {
+            for (uint32_t pl = 0u; pl < 4u; ++pl) {
+                uint8_t* dp = dst + static_cast<size_t>(pl) * dst_plane_stride + p_off;
+                const uint8_t* sp = bounce + static_cast<size_t>(pl) * kStagePlane;
+                if (accumulate) {
+                    kt.xor_buf(dp, sp, copy_len);
+                } else {
+                    std::memcpy(dp, sp, copy_len);
+                }
+            }
+        } else if (!accumulate) {
+            for (uint32_t pl = 0u; pl < 4u; ++pl) {
+                std::memset(dst + static_cast<size_t>(pl) * dst_plane_stride + p_off, 0, copy_len);
+            }
         }
     }
+}
+
+SERVAL_NOINLINE void emit_promoted_gf32_striped(UepEncoder* enc,
+                                                uint64_t win_start,
+                                                const uint32_t* active_rel,
+                                                uint32_t active_cnt,
+                                                uint32_t wire_ord16,
+                                                uint16_t wire_qwire,
+                                                uint8_t* body) noexcept {
+    if (wire_qwire == 0u) return;
+    uint32_t c32_all[256];
+    uint16_t qs_all[256];
+    const uint32_t rmask = enc->layout.ring_mask;
+    const uint32_t x_r = uep_cauchy_x_r_impl(enc->session_epoch, wire_ord16);
+    for (uint32_t i = 0u; i < active_cnt; ++i) {
+        const uint64_t s_seq = win_start + active_rel[i];
+        const uint32_t sl = static_cast<uint32_t>(s_seq) & rmask;
+        c32_all[i] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+        qs_all[i] = enc->ring_qsimd[sl];
+    }
+    fused_dot_1dst_gf8_slots_to_gf32(*enc->kt, body, enc->src_ptrs, qs_all, c32_all,
+                                     active_cnt, wire_qwire, wire_qwire, /*accumulate=*/false,
+                                     enc->pack_scratch, enc->layout.work_bytes, enc->work_planar);
 }
 
 [[nodiscard]] SERVAL_NOINLINE bool uep_encoder_emit_spans_ok(const UepEncoder* enc,
@@ -2136,7 +2175,7 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
                     }
                 }
             }
-            if (SERVAL_LIKELY(all_len_ok)) {
+            if (allow_tier_fallback && SERVAL_LIKELY(all_len_ok)) {
                 sub_mode = kUepSubAll;
                 mask_or_runs = 0u;
                 fell_back_tier = true;
@@ -2248,8 +2287,10 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
     if (promote_emit_gf32) {
         emit_promoted_gf32_striped(enc, win_start, active_rel, active_cnt, wire_ord16, wire_qwire, body);
     } else if (fk == UepFieldKind::Gf32) {
+        const uint32_t x_r = uep_cauchy_x_r_impl(enc->session_epoch, wire_ord16);
         for (uint32_t i = 0u; i < active_cnt; ++i) {
-            enc->coeffs32[i] = uep_cauchy_coeff_gf32(enc->session_epoch, wire_ord16, win_start + active_rel[i]);
+            const uint64_t s_seq = win_start + active_rel[i];
+            enc->coeffs32[i] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
         }
         fused_dot_1dst_gf32(*enc->kt, enc->work_planar, enc->src_ptrs, enc->coeffs32,
                             active_cnt, P, q_simd, /*accumulate=*/false);
@@ -2344,6 +2385,23 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
             explicit_h_only_enc ? 0u : ((sub_mode == kUepSubAll) ? 2u : 1u);
         if (enc->endpoint_gf8_tier_cnt[actual_wire_tier] < 255u) {
             ++enc->endpoint_gf8_tier_cnt[actual_wire_tier];
+        }
+        const uint64_t full_avail_emit = std::min<uint64_t>(enc->opts.w, enc->next_seq);
+        if (sub_mode != kUepSubAll || static_cast<uint64_t>(avail) < full_avail_emit) {
+            enc->endpoint_gf8_subspan |= 1u;
+        }
+        if (use_exact_raw_cap) {
+            enc->endpoint_gf8_subspan |= 2u;
+        }
+        if (enc->endpoint_gf8_prev_cnt < 2u) {
+            const uint32_t pi = enc->endpoint_gf8_prev_cnt;
+            enc->endpoint_gf8_prev_lbl[pi] = static_cast<uint8_t>(gf8_row_label);
+            enc->endpoint_gf8_prev_tier[pi] = actual_wire_tier;
+            enc->endpoint_gf8_prev_span[pi] =
+                (!use_exact_raw_cap && avail <= 254u) ? static_cast<uint8_t>(avail) : 255u;
+        }
+        if (enc->endpoint_gf8_prev_cnt < 3u) {
+            ++enc->endpoint_gf8_prev_cnt;
         }
         const uint64_t excl_end = newest_seq + 1u;
         if (SERVAL_LIKELY(excl_end > enc->gf8_label_base)) {
@@ -2506,6 +2564,7 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
         const uint64_t gf8_full_mask =
             (gf8_lim >= 64u) ? ~uint64_t{0u} : ((uint64_t{1u} << gf8_lim) - 1ULL);
         const uint64_t gf8_nz_mask = gf8_full_mask & ~uint64_t{1u};
+        uint64_t gf8_valid_row_mask = gf8_full_mask;
         // Promote cleanly to GF(2^32) when:
         //   (a) All R_max GF(2^8) labels are used at this endpoint, or all (R_max - 1) nonzero labels
         //       are used and Row 0 overlaps an earlier Row-0 window; OR
@@ -2528,16 +2587,21 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
             if (req_tier == 0u) {
                 mixed_scope_tail = ((c_hm + c_all) >= 2u);
             } else if (req_tier == 1u) {
-                mixed_scope_tail = (c_all >= 2u) || (c_all >= 1u && c_ho >= 1u);
+                mixed_scope_tail = (c_all >= 2u) || (c_ho >= 1u && (c_hm + c_all) >= 1u);
             } else {
-                mixed_scope_tail = (c_ho >= 1u && c_hm >= 1u);
+                mixed_scope_tail =
+                    (c_ho >= 1u && (c_hm + c_all) >= 1u) || (c_hm >= 1u && (c_ho + c_all) >= 1u);
             }
             if (mixed_scope_tail) {
-                bool window_has_tier_split = (req_tier == 2u);
+                const uint32_t full_avail =
+                    static_cast<uint32_t>(std::min<uint64_t>(enc->opts.w, enc->next_seq));
+                bool window_has_tier_split =
+                    (enc->endpoint_gf8_subspan != 0u) || (avail < full_avail);
                 if (!window_has_tier_split) {
+                    const uint8_t narrow_tier = (req_tier == 0u || c_ho > 0u) ? 0u : 1u;
                     for (uint32_t i = 0u; i < avail; ++i) {
                         const uint32_t sl = static_cast<uint32_t>(win_start + i) & enc->layout.ring_mask;
-                        if (enc->ring_tier[sl] > req_tier ||
+                        if (enc->ring_tier[sl] > narrow_tier ||
                             (use_exact_raw_cap && enc->ring_raw_len[sl] > exact_max_raw_bytes)) {
                             window_has_tier_split = true;
                             break;
@@ -2545,7 +2609,148 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
                     }
                 }
                 if (window_has_tier_split) {
-                    force_gf32_tail = true;
+                    bool found_safe_gf8_3rd = false;
+                    // Exact collision-free GF(2^8) 3rd-row selector for 2-scope (1 narrower +
+                    // 2 wider) cohorts with avail <= 48, h <= 16, W <= 128:
+                    // Eliminates 100% of 3x3 mixed-scope byte-Cauchy singular minors via the
+                    // closed-form linear quotient P(b)/(b ^ a2) over GF(2^8) (0x11D), keeping
+                    // 3-erasure decode strictly in 1-byte GF(2^8) while 4th+ repairs promote to GF(2^32).
+                    if (gf8_lim == 64u && !enc->endpoint_has_explicit_ord &&
+                        !use_exact_raw_cap && (enc->endpoint_gf8_subspan & 2u) == 0u &&
+                        enc->endpoint_gf8_prev_cnt == 2u && avail <= 48u &&
+                        enc->endpoint_gf8_prev_span[0] == avail &&
+                        enc->endpoint_gf8_prev_span[1] == avail) {
+                        const uint8_t pt0 = enc->endpoint_gf8_prev_tier[0];
+                        const uint8_t pt1 = enc->endpoint_gf8_prev_tier[1];
+                        const uint8_t t_nar = (pt0 < pt1) ? pt0 : pt1;
+                        const uint8_t t_wid = (pt0 < pt1) ? pt1 : pt0;
+                        if (t_nar < t_wid && req_tier == t_wid) {
+                            const uint8_t a1 = (pt0 < pt1) ? enc->endpoint_gf8_prev_lbl[0]
+                                                           : enc->endpoint_gf8_prev_lbl[1];
+                            const uint8_t a2 = (pt0 < pt1) ? enc->endpoint_gf8_prev_lbl[1]
+                                                           : enc->endpoint_gf8_prev_lbl[0];
+                            uint8_t u_nar[16];
+                            uint8_t u_dif[48];
+                            uint32_t n_nar = 0u;
+                            uint32_t n_dif = 0u;
+                            bool nar_overflow = false;
+                            const uint32_t base_col = static_cast<uint32_t>(win_start % 192ULL);
+                            for (uint32_t i = 0u; i < avail; ++i) {
+                                const uint32_t sl =
+                                    static_cast<uint32_t>(win_start + i) & enc->layout.ring_mask;
+                                const uint8_t tr = enc->ring_tier[sl];
+                                if (tr > t_wid) continue;
+                                uint32_t col = base_col + i;
+                                if (col >= 192u) col -= 192u;
+                                const uint8_t u_coord = static_cast<uint8_t>(192u ^ col);
+                                if (tr <= t_nar) {
+                                    if (n_nar >= 16u) {
+                                        nar_overflow = true;
+                                        break;
+                                    }
+                                    u_nar[n_nar++] = u_coord;
+                                } else {
+                                    u_dif[n_dif++] = u_coord;
+                                }
+                            }
+                            if (!nar_overflow) {
+                                uint64_t forb_mask = 0ULL;
+                                bool forb_all = false;
+                                if (n_nar >= 2u && n_dif >= 1u) {
+                                    if (a2 == 0u) {
+                                        for (uint32_t p = 0u; p < n_nar && !forb_all; ++p) {
+                                            const uint8_t u1 = u_nar[p];
+                                            for (uint32_t q = p + 1u; q < n_nar; ++q) {
+                                                const uint8_t u2 = u_nar[q];
+                                                const uint8_t u12 = gf8_mul_fast_const(u1, u2);
+                                                const uint8_t au12 = gf8_mul_fast_const(a1, u12);
+                                                const uint8_t t12 =
+                                                    u12 ^ gf8_mul_fast_const(a1, static_cast<uint8_t>(u1 ^ u2));
+                                                for (uint32_t r = 0u; r < n_dif; ++r) {
+                                                    const uint8_t u3 = u_dif[r];
+                                                    const uint8_t cb2 = gf8_mul_fast_const(a1, u3) ^ u12;
+                                                    const uint8_t q0 = gf8_mul_fast_const(u3, t12) ^ au12;
+                                                    if (SERVAL_UNLIKELY(cb2 == 0u)) {
+                                                        if (q0 == 0u) {
+                                                            forb_all = true;
+                                                            break;
+                                                        }
+                                                    } else {
+                                                        const uint8_t bf =
+                                                            gf8_mul_fast_const(q0, kGf8Inv.inv[cb2]);
+                                                        if (bf < 64u) {
+                                                            forb_mask |= (uint64_t{1u} << bf);
+                                                        }
+                                                    }
+                                                }
+                                                if (forb_all) break;
+                                            }
+                                        }
+                                    } else {
+                                        auto eval_c = [](uint8_t lbl, uint8_t u) noexcept -> uint8_t {
+                                            return (lbl == 0u)
+                                                       ? uint8_t{1u}
+                                                       : gf8_mul_fast_const(
+                                                             u, kGf8Inv.inv[static_cast<uint8_t>(u ^ lbl)]);
+                                        };
+                                        for (uint32_t p = 0u; p < n_nar && !forb_all; ++p) {
+                                            const uint8_t u1 = u_nar[p];
+                                            const uint8_t c11 = eval_c(a1, u1);
+                                            const uint8_t c21 = eval_c(a2, u1);
+                                            for (uint32_t q = p + 1u; q < n_nar; ++q) {
+                                                const uint8_t u2 = u_nar[q];
+                                                const uint8_t c12 = eval_c(a1, u2);
+                                                const uint8_t c22 = eval_c(a2, u2);
+                                                const uint8_t d12 =
+                                                    gf8_mul_fast_const(c11, c22) ^ gf8_mul_fast_const(c12, c21);
+                                                const uint8_t c1_u21 =
+                                                    gf8_mul_fast_const(c11, u2) ^ gf8_mul_fast_const(c12, u1);
+                                                const uint8_t u1_xor_u2 = static_cast<uint8_t>(u1 ^ u2);
+                                                for (uint32_t r = 0u; r < n_dif; ++r) {
+                                                    const uint8_t u3 = u_dif[r];
+                                                    const uint8_t c23 = eval_c(a2, u3);
+                                                    if (d12 == gf8_mul_fast_const(c23, static_cast<uint8_t>(c11 ^ c12))) {
+                                                        forb_mask |= 1ULL;
+                                                    }
+                                                    const uint8_t cb2 =
+                                                        gf8_mul_fast_const(d12, u3) ^ gf8_mul_fast_const(c23, c1_u21);
+                                                    const uint8_t inner1 =
+                                                        gf8_mul_fast_const(c11, gf8_mul_fast_const(u2, static_cast<uint8_t>(u1 ^ u3))) ^
+                                                        gf8_mul_fast_const(c12, gf8_mul_fast_const(u1, static_cast<uint8_t>(u2 ^ u3)));
+                                                    const uint8_t cb1 =
+                                                        gf8_mul_fast_const(d12, gf8_mul_fast_const(u3, u1_xor_u2)) ^
+                                                        gf8_mul_fast_const(c23, inner1);
+                                                    const uint8_t q0 = cb1 ^ gf8_mul_fast_const(cb2, a2);
+                                                    if (SERVAL_UNLIKELY(cb2 == 0u)) {
+                                                        if (q0 == 0u) {
+                                                            forb_all = true;
+                                                            break;
+                                                        }
+                                                    } else {
+                                                        const uint8_t bf =
+                                                            gf8_mul_fast_const(q0, kGf8Inv.inv[cb2]);
+                                                        if (bf < 64u) {
+                                                            forb_mask |= (uint64_t{1u} << bf);
+                                                        }
+                                                    }
+                                                }
+                                                if (forb_all) break;
+                                            }
+                                        }
+                                    }
+                                }
+                                const uint64_t cand_mask =
+                                    forb_all ? 0ULL : (gf8_full_mask & ~enc->endpoint_gf8_used & ~forb_mask);
+                                if (cand_mask != 0ULL) {
+                                    gf8_valid_row_mask = cand_mask;
+                                    found_safe_gf8_3rd = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!found_safe_gf8_3rd) {
+                        force_gf32_tail = true;
+                    }
                 }
             }
         }
@@ -2579,27 +2784,33 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
             //   2. Strictly disjoint unused label in exact LRU emission order (deferring Row 0 on
             //      HIGH-only requests while nonzero disjoint labels remain).
             //   3. Globally least-recently-emitted unused label across ALL 0..(gf8_lim-1).
-            if (eff_multi_tier && (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
+            if (eff_multi_tier && ((gf8_valid_row_mask & 1ULL) != 0ULL) &&
+                (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
                 chosen_gf8_row = 0u;
             } else {
                 uint32_t chosen = gf8_lim;
                 for (uint32_t idx = 0u; idx < gf8_lim; ++idx) {
                     const uint32_t cand = enc->gf8_lru[idx];
                     if (!eff_multi_tier && cand == 0u) continue;
-                    if ((enc->endpoint_gf8_used & (uint64_t{1u} << cand)) == 0ULL &&
+                    const uint64_t cbit = (uint64_t{1u} << cand);
+                    if ((gf8_valid_row_mask & cbit) != 0ULL &&
+                        (enc->endpoint_gf8_used & cbit) == 0ULL &&
                         is_label_disjoint(cand)) {
                         chosen = cand;
                         break;
                     }
                 }
                 if (chosen == gf8_lim && !eff_multi_tier &&
+                    ((gf8_valid_row_mask & 1ULL) != 0ULL) &&
                     (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
                     chosen = 0u;
                 }
                 if (chosen == gf8_lim) {
                     for (uint32_t idx = 0u; idx < gf8_lim; ++idx) {
                         const uint32_t cand = enc->gf8_lru[idx];
-                        if ((enc->endpoint_gf8_used & (uint64_t{1u} << cand)) == 0ULL) {
+                        const uint64_t cbit = (uint64_t{1u} << cand);
+                        if ((gf8_valid_row_mask & cbit) != 0ULL &&
+                            (enc->endpoint_gf8_used & cbit) == 0ULL) {
                             chosen = cand;
                             break;
                         }
@@ -2697,24 +2908,14 @@ void promote_uep_decoder_gf8_to_gf32(UepDecoder* dec) noexcept {
     }
     const size_t P32 = dec->layout.gf32_plane_stride;
     const size_t sb = dec->layout.slot_bytes;
-    for (uint32_t rsl = 0u; rsl < dec->layout.ring_cap; ++rsl) {
-        uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(rsl) * sb;
-        if (dec->ring_state[rsl] == 0u) {
-            std::memset(slot_pl, 0, sb);
-            dec->ring_qwire[rsl] = 0u;
-            dec->ring_qsimd[rsl] = 0u;
-            continue;
-        }
-        const size_t old_qw = dec->ring_qwire[rsl];
-        std::memcpy(dec->scratch_planar, slot_pl, old_qw);
-        convert_gf8_bytes_to_gf32_planes(dec->scratch_planar, old_qw, slot_pl, P32,
-                                         dec->ring_qwire[rsl], dec->ring_qsimd[rsl], dec->kt->isa);
-    }
+    // ring_planar[] remains in base_fk (Gf8Cauchy) at all times; only active pivots convert to GF(2^32).
     for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
         uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * sb;
         if (dec->piv_used[r] == 0u) {
-            std::memset(piv_pl, 0, sb);
-            dec->piv_qsimd[r] = 0u;
+            if (dec->piv_qsimd[r] > 0u) {
+                std::memset(piv_pl, 0, dec->piv_qsimd[r]);
+                dec->piv_qsimd[r] = 0u;
+            }
             dec->piv_is_xor[r] = 0u;
             continue;
         }
@@ -2725,23 +2926,63 @@ void promote_uep_decoder_gf8_to_gf32(UepDecoder* dec) noexcept {
                                          dummy_qw, dec->piv_qsimd[r], dec->kt->isa);
         dec->piv_is_xor[r] = 0u;
     }
-    std::memset(dec->work_planar, 0, sb);
+    if (dec->work_prev_qsimd > 0u) {
+        std::memset(dec->work_planar, 0, dec->work_prev_qsimd);
+    }
     dec->layout.fk = UepFieldKind::Gf32;
     dec->layout.plane_stride = P32;
     dec->promoted_to_gf32 = true;
-    dec->work_prev_qsimd = static_cast<uint16_t>(P32);
+    dec->work_prev_qsimd = 0u;
 }
 
 inline void convert_gf32_planes_to_gf8_bytes(const uint8_t* src_slot,
                                              size_t gf32_plane_stride,
                                              uint8_t* gf8_dst,
-                                             size_t gf8_len) noexcept {
+                                             size_t gf8_len,
+                                             serval::IsaLevel isa = serval::IsaLevel::Scalar) noexcept {
     const uint8_t* p0 = src_slot;
     const uint8_t* p2 = src_slot + gf32_plane_stride;
     const uint8_t* p1 = src_slot + 2u * gf32_plane_stride;
     const uint8_t* p3 = src_slot + 3u * gf32_plane_stride;
     size_t k = 0u;
     size_t b = 0u;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (isa != serval::IsaLevel::Scalar) {
+        for (; b + 64u <= gf8_len; b += 64u, k += 16u) {
+            const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + k));
+            const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + k));
+            const __m128i a2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + k));
+            const __m128i a3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + k));
+            const __m128i w01_lo = _mm_unpacklo_epi8(a0, a1);
+            const __m128i w01_hi = _mm_unpackhi_epi8(a0, a1);
+            const __m128i w23_lo = _mm_unpacklo_epi8(a2, a3);
+            const __m128i w23_hi = _mm_unpackhi_epi8(a2, a3);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(gf8_dst + b + 0u), _mm_unpacklo_epi16(w01_lo, w23_lo));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(gf8_dst + b + 16u), _mm_unpackhi_epi16(w01_lo, w23_lo));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(gf8_dst + b + 32u), _mm_unpacklo_epi16(w01_hi, w23_hi));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(gf8_dst + b + 48u), _mm_unpackhi_epi16(w01_hi, w23_hi));
+        }
+    }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
+    if (isa != serval::IsaLevel::Scalar) {
+        for (; b + 64u <= gf8_len; b += 64u, k += 16u) {
+            const uint8x16_t a0 = vld1q_u8(p0 + k);
+            const uint8x16_t a1 = vld1q_u8(p2 + k);
+            const uint8x16_t a2 = vld1q_u8(p1 + k);
+            const uint8x16_t a3 = vld1q_u8(p3 + k);
+            const uint16x8_t w01_lo = vreinterpretq_u16_u8(vzip1q_u8(a0, a1));
+            const uint16x8_t w01_hi = vreinterpretq_u16_u8(vzip2q_u8(a0, a1));
+            const uint16x8_t w23_lo = vreinterpretq_u16_u8(vzip1q_u8(a2, a3));
+            const uint16x8_t w23_hi = vreinterpretq_u16_u8(vzip2q_u8(a2, a3));
+            vst1q_u8(gf8_dst + b + 0u, vreinterpretq_u8_u16(vzip1q_u16(w01_lo, w23_lo)));
+            vst1q_u8(gf8_dst + b + 16u, vreinterpretq_u8_u16(vzip2q_u16(w01_lo, w23_lo)));
+            vst1q_u8(gf8_dst + b + 32u, vreinterpretq_u8_u16(vzip1q_u16(w01_hi, w23_hi)));
+            vst1q_u8(gf8_dst + b + 48u, vreinterpretq_u8_u16(vzip2q_u16(w01_hi, w23_hi)));
+        }
+    }
+#else
+    (void)isa;
+#endif
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
@@ -2761,45 +3002,61 @@ inline void convert_gf32_planes_to_gf8_bytes(const uint8_t* src_slot,
     }
 }
 
+inline void maybe_demote_idle_uep_decoder_to_gf8(UepDecoder* dec) noexcept {
+    if (!dec->promoted_to_gf32 ||
+        dec->layout.base_fk != UepFieldKind::Gf8Cauchy ||
+        dec->active_pivots_cnt != 0u ||
+        dec->active_vars_cnt != 0u ||
+        dec->pending_harvest) {
+        return;
+    }
+    const size_t P32 = dec->layout.gf32_plane_stride;
+    const size_t sb = dec->layout.slot_bytes;
+    for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
+        const uint16_t qs = dec->piv_qsimd[r];
+        if (qs > 0u) {
+            uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * sb;
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                std::memset(piv_pl + p * P32, 0, qs);
+            }
+            dec->piv_qsimd[r] = 0u;
+        }
+        dec->piv_is_xor[r] = 0u;
+    }
+    if (dec->work_prev_qsimd > 0u) {
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            std::memset(dec->work_planar + p * P32, 0, dec->work_prev_qsimd);
+        }
+        dec->work_prev_qsimd = 0u;
+    }
+    dec->layout.fk = UepFieldKind::Gf8Cauchy;
+    dec->layout.plane_stride = dec->layout.base_plane_stride;
+    dec->promoted_to_gf32 = false;
+}
+
 void revert_uep_decoder_gf32_to_gf8(UepDecoder* dec,
                                     const uint8_t* pre_piv_used,
                                     const uint8_t* pre_piv_is_xor,
                                     const uint16_t* pre_piv_qsimd,
-                                    const uint16_t* pre_ring_qsimd,
                                     uint16_t pre_work_prev_qsimd) noexcept {
     const size_t P32 = dec->layout.gf32_plane_stride;
     const size_t P8 = dec->layout.base_plane_stride;
     const size_t sb = dec->layout.slot_bytes;
-    for (uint32_t rsl = 0u; rsl < dec->layout.ring_cap; ++rsl) {
-        uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(rsl) * sb;
-        if (dec->ring_state[rsl] == 0u) {
-            std::memset(slot_pl, 0, sb);
-            dec->ring_qwire[rsl] = 0u;
-            dec->ring_qsimd[rsl] = pre_ring_qsimd[rsl];
-            continue;
-        }
-        // ring_actual_len stores 1B tier + payload_len; packed logical length is 2B len + ring_actual_len.
-        const uint16_t old_qw = static_cast<uint16_t>(2u + dec->ring_actual_len[rsl]);
-        const uint16_t old_qs = static_cast<uint16_t>(round_qwire_to_qsimd(old_qw, P8));
-        convert_gf32_planes_to_gf8_bytes(slot_pl, P32, dec->scratch_planar, old_qw);
-        std::memcpy(slot_pl, dec->scratch_planar, old_qw);
-        if (sb > old_qw) {
-            std::memset(slot_pl + old_qw, 0, sb - old_qw);
-        }
-        dec->ring_qwire[rsl] = old_qw;
-        dec->ring_qsimd[rsl] = old_qs;
-    }
     for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
         uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * sb;
         if (pre_piv_used[r] == 0u) {
-            std::memset(piv_pl, 0, sb);
+            if (dec->piv_qsimd[r] > 0u) {
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    std::memset(piv_pl + p * P32, 0, dec->piv_qsimd[r]);
+                }
+            }
             dec->piv_used[r] = 0u;
             dec->piv_qsimd[r] = pre_piv_qsimd[r];
             dec->piv_is_xor[r] = 0u;
             continue;
         }
         const uint16_t old_qs = pre_piv_qsimd[r];
-        convert_gf32_planes_to_gf8_bytes(piv_pl, P32, dec->scratch_planar, old_qs);
+        convert_gf32_planes_to_gf8_bytes(piv_pl, P32, dec->scratch_planar, old_qs, dec->kt->isa);
         std::memcpy(piv_pl, dec->scratch_planar, old_qs);
         if (sb > old_qs) {
             std::memset(piv_pl + old_qs, 0, sb - old_qs);
@@ -2808,7 +3065,11 @@ void revert_uep_decoder_gf32_to_gf8(UepDecoder* dec,
         dec->piv_is_xor[r] = pre_piv_is_xor[r];
         dec->piv_qsimd[r] = old_qs;
     }
-    std::memset(dec->work_planar, 0, sb);
+    if (dec->work_prev_qsimd > 0u) {
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            std::memset(dec->work_planar + p * P32, 0, dec->work_prev_qsimd);
+        }
+    }
     std::memset(dec->scratch_planar, 0, sb);
     dec->layout.fk = dec->layout.base_fk;
     dec->layout.plane_stride = P8;
@@ -3224,18 +3485,43 @@ void project_expired_vars(UepDecoder* dec,
                 const uint16_t rec_qw = static_cast<uint16_t>((2u + actual_b + ub - 1u) / ub);
                 const uint16_t rec_qs = static_cast<uint16_t>(round_qwire_to_qsimd(rec_qw, P));
 
+                for (uint32_t r2 = 0u; r2 < U; ++r2) {
+                    if (r2 == r || dec->piv_used[r2] == 0u) continue;
+                    const uint32_t f = dec->piv_coeffs[r2 * V + sv];
+                    if (f != 0u) {
+                        uint8_t* p2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
+                        ensure_slot_watermark(fk, p2, P, dec->piv_qsimd[r2], rec_qs);
+                        slot_mul_add_1(fk, *dec->kt, p2, row_pl, P, f, rec_qs);
+                        piv_set_coeff(dec, r2, sv, 0u);
+                    }
+                }
+
+                const UepFieldKind ring_fk = dec->layout.base_fk;
+                const size_t P_ring = dec->layout.base_plane_stride;
                 const uint32_t rslot = static_cast<uint32_t>(gseq) & dec->layout.ring_mask;
                 uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
-                const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
-                copy_slot_active(fk, dst_pl, row_pl, P, rec_qs);
-                if (clr_qs > rec_qs) {
-                    uint16_t tmp_q = rec_qs;
-                    ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
+                uint16_t ring_qw = rec_qw;
+                uint16_t ring_qs = rec_qs;
+                if (fk == UepFieldKind::Gf32 && ring_fk == UepFieldKind::Gf8Cauchy) {
+                    ring_qw = static_cast<uint16_t>(2u + actual_b);
+                    ring_qs = static_cast<uint16_t>(round_qwire_to_qsimd(ring_qw, P_ring));
+                    const uint16_t clr_qs = std::max(ring_qs, dec->ring_qsimd[rslot]);
+                    convert_gf32_planes_to_gf8_bytes(row_pl, P, dst_pl, ring_qw, dec->kt->isa);
+                    if (clr_qs > ring_qw) {
+                        std::memset(dst_pl + ring_qw, 0, static_cast<size_t>(clr_qs - ring_qw));
+                    }
+                } else {
+                    const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
+                    copy_slot_active(fk, dst_pl, row_pl, P, rec_qs);
+                    if (clr_qs > rec_qs) {
+                        uint16_t tmp_q = rec_qs;
+                        ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
+                    }
                 }
-                const uint8_t rec_tier = chk_tier ? extract_packed_slot_tier(fk, dst_pl, P) : 0u;
+                const uint8_t rec_tier = chk_tier ? extract_packed_slot_tier(ring_fk, dst_pl, P_ring) : 0u;
                 dec->ring_seq[rslot] = gseq;
-                dec->ring_qwire[rslot] = rec_qw;
-                dec->ring_qsimd[rslot] = rec_qs;
+                dec->ring_qwire[rslot] = ring_qw;
+                dec->ring_qsimd[rslot] = ring_qs;
                 dec->ring_actual_len[rslot] = static_cast<uint16_t>(actual_b);
                 dec->ring_tier[rslot] = rec_tier;
                 dec->ring_state[rslot] = 1u;
@@ -3245,23 +3531,13 @@ void project_expired_vars(UepDecoder* dec,
                     dec->stats.schur_h_early_recoveries += 1u;
                 }
 
-                for (uint32_t r2 = 0u; r2 < U; ++r2) {
-                    if (r2 == r || dec->piv_used[r2] == 0u) continue;
-                    const uint32_t f = dec->piv_coeffs[r2 * V + sv];
-                    if (f != 0u) {
-                        uint8_t* p2 = dec->piv_planar + static_cast<size_t>(r2) * dec->layout.slot_bytes;
-                        ensure_slot_watermark(fk, p2, P, dec->piv_qsimd[r2], rec_qs);
-                        slot_mul_add_1(fk, *dec->kt, p2, dst_pl, P, f, rec_qs);
-                        piv_set_coeff(dec, r2, sv, 0u);
-                    }
-                }
-
                 piv_clear_row(dec, r);
                 free_var_entry(dec, sv);
                 progress = true;
             }
         }
     }
+    maybe_demote_idle_uep_decoder_to_gf8(dec);
     if (saw_inconsistent) return SERVAL_STATUS_INCONSISTENT_EQUATION;
     if (saw_need_drain) return SERVAL_STATUS_NEED_DRAIN;
     return SERVAL_STATUS_OK;
@@ -3499,23 +3775,34 @@ serval_status_t uep_decoder_reset(UepDecoder* dec, uint64_t session_epoch) noexc
     dec->has_seen_any = false;
     dec->pending_harvest = false;
     if (dec->promoted_to_gf32) {
-        dec->layout.fk = dec->layout.base_fk;
-        dec->layout.plane_stride = dec->layout.base_plane_stride;
-        dec->promoted_to_gf32 = false;
-        std::memset(dec->ring_planar, 0, static_cast<size_t>(dec->layout.ring_cap) * dec->layout.slot_bytes);
-        std::memset(dec->work_planar, 0, dec->layout.slot_bytes);
-    } else {
-        for (uint32_t s = 0u; s < dec->layout.ring_cap; ++s) {
-            const uint16_t qs = dec->ring_qsimd[s];
-            if (qs > 0u) {
-                uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(s) * dec->layout.slot_bytes;
-                uint16_t zero_wm = 0u;
-                ensure_slot_watermark(dec->layout.fk, slot_pl, dec->layout.plane_stride, zero_wm, qs);
+        const size_t P32 = dec->layout.gf32_plane_stride;
+        for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
+            const uint16_t pqs = dec->piv_qsimd[r];
+            if (pqs > 0u) {
+                uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * dec->layout.slot_bytes;
+                for (uint32_t pl = 0u; pl < 4u; ++pl) {
+                    std::memset(piv_pl + pl * P32, 0, pqs);
+                }
             }
         }
         if (dec->work_prev_qsimd > 0u) {
+            for (uint32_t pl = 0u; pl < 4u; ++pl) {
+                std::memset(dec->work_planar + pl * P32, 0, dec->work_prev_qsimd);
+            }
+        }
+        dec->layout.fk = dec->layout.base_fk;
+        dec->layout.plane_stride = dec->layout.base_plane_stride;
+        dec->promoted_to_gf32 = false;
+    } else if (dec->work_prev_qsimd > 0u) {
+        uint16_t zero_wm = 0u;
+        ensure_slot_watermark(dec->layout.fk, dec->work_planar, dec->layout.plane_stride, zero_wm, dec->work_prev_qsimd);
+    }
+    for (uint32_t s = 0u; s < dec->layout.ring_cap; ++s) {
+        const uint16_t qs = dec->ring_qsimd[s];
+        if (qs > 0u) {
+            uint8_t* slot_pl = dec->ring_planar + static_cast<size_t>(s) * dec->layout.slot_bytes;
             uint16_t zero_wm = 0u;
-            ensure_slot_watermark(dec->layout.fk, dec->work_planar, dec->layout.plane_stride, zero_wm, dec->work_prev_qsimd);
+            ensure_slot_watermark(dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, zero_wm, qs);
         }
     }
     std::memset(dec->ring_qsimd, 0, static_cast<size_t>(dec->layout.ring_cap) * sizeof(uint16_t));
@@ -3738,11 +4025,11 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
         const uint64_t s_seq = dec->active_seqs[i];
         uint32_t rsl = 0u;
         if (ring_has_seq(dec, s_seq, rsl)) {
-            const uint16_t ring_eff_qw =
-                (target_fk == UepFieldKind::Gf32 && dec->layout.fk != UepFieldKind::Gf32)
+            const uint16_t ring_wire_qw =
+                (wire_fk == UepFieldKind::Gf32 && dec->layout.base_fk == UepFieldKind::Gf8Cauchy)
                     ? static_cast<uint16_t>((dec->ring_qwire[rsl] + 3u) >> 2u)
                     : dec->ring_qwire[rsl];
-            if (ring_eff_qw > eff_qwire) {
+            if (ring_wire_qw > q_wire) {
                 dec->stats.inconsistent_rejected += 1u;
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
@@ -3787,6 +4074,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     const bool strict_known = ((dec->opts.flags & SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK) != 0u);
     if (n_unk == 0u && !strict_known) {
         commit_frontier();
+        maybe_demote_idle_uep_decoder_to_gf8(dec);
         dec->stats.early_out_zero_unknown += 1u;
         dec->stats.dependent_repairs += 1u;
         return SERVAL_STATUS_DEPENDENT_REPAIR;
@@ -3798,7 +4086,6 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     uint8_t pre_promo_piv_used[256]{};
     uint8_t pre_promo_piv_is_xor[256]{};
     uint16_t pre_promo_piv_qsimd[256]{};
-    uint16_t* const pre_promo_ring_qsimd = dec->known_coeffs16;
     const uint16_t pre_promo_work_prev_qsimd = dec->work_prev_qsimd;
     if (did_promote_here) {
         for (uint32_t r = 0u; r < U_pre; ++r) {
@@ -3806,16 +4093,12 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             pre_promo_piv_is_xor[r] = dec->piv_is_xor[r];
             pre_promo_piv_qsimd[r] = dec->piv_qsimd[r];
         }
-        for (uint32_t rsl = 0u; rsl < dec->layout.ring_cap; ++rsl) {
-            pre_promo_ring_qsimd[rsl] = dec->ring_qsimd[rsl];
-        }
         promote_uep_decoder_gf8_to_gf32(dec);
     }
     auto revert_promo_if_needed = [&]() noexcept {
         if (did_promote_here) {
             revert_uep_decoder_gf32_to_gf8(dec, pre_promo_piv_used, pre_promo_piv_is_xor,
-                                           pre_promo_piv_qsimd, pre_promo_ring_qsimd,
-                                           pre_promo_work_prev_qsimd);
+                                           pre_promo_piv_qsimd, pre_promo_work_prev_qsimd);
         }
     };
     const UepFieldKind fk = dec->layout.fk;
@@ -3832,21 +4115,40 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
 
     const bool is_xor_row_gf8 = (fk == UepFieldKind::Gf8Cauchy && gf8_row_label == 0u);
     (void)unk_pos;
-    if (!is_xor_row_gf8) {
-        for (uint32_t k = 0u; k < n_known; ++k) {
-            const uint32_t pos_i = known_pos[k];
-            dec->known_coeffs[k] = eval_active_coeff(dec->active_seqs[pos_i]);
+    if (wire_fk == UepFieldKind::Gf32) {
+        const uint32_t tot_eval = n_known + n_unk;
+        if (tot_eval > 0u) {
+            const uint32_t x_r = uep_cauchy_x_r_impl(dec->session_epoch, ord31 & 0xFFFFu);
+            for (uint32_t k = 0u; k < n_known; ++k) {
+                const uint64_t s_seq = dec->active_seqs[known_pos[k]];
+                dec->known_coeffs[k] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+            }
+            for (uint32_t u = 0u; u < n_unk; ++u) {
+                const uint64_t s_seq = dec->unk_seqs[u];
+                dec->unk_coeffs[u] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+            }
         }
-    }
-    for (uint32_t u = 0u; u < n_unk; ++u) {
-        dec->unk_coeffs[u] = is_xor_row_gf8 ? 1u : eval_active_coeff(dec->unk_seqs[u]);
+    } else {
+        if (!is_xor_row_gf8) {
+            for (uint32_t k = 0u; k < n_known; ++k) {
+                const uint32_t pos_i = known_pos[k];
+                dec->known_coeffs[k] = eval_active_coeff(dec->active_seqs[pos_i]);
+            }
+        }
+        for (uint32_t u = 0u; u < n_unk; ++u) {
+            dec->unk_coeffs[u] = is_xor_row_gf8 ? 1u : eval_active_coeff(dec->unk_seqs[u]);
+        }
     }
 
     const size_t P = dec->layout.plane_stride;
     const uint16_t base_qsimd = [&]() noexcept -> uint16_t {
         uint16_t q = static_cast<uint16_t>(round_qwire_to_qsimd(eff_qwire, P));
         for (uint32_t i = 0u; i < n_known; ++i) {
-            const uint16_t sqs = dec->ring_qsimd[dec->known_slots[i]];
+            const uint32_t ks = dec->known_slots[i];
+            const uint16_t sqs =
+                (fk == UepFieldKind::Gf32 && dec->layout.base_fk == UepFieldKind::Gf8Cauchy)
+                    ? static_cast<uint16_t>(round_qwire_to_qsimd((dec->ring_qwire[ks] + 3u) >> 2u, P))
+                    : dec->ring_qsimd[ks];
             if (sqs > q) q = sqs;
         }
         return q;
@@ -3895,8 +4197,19 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 convert_gf8_bytes_to_gf32_planes(body, q_wire, dec->work_planar, P, d_qw, d_qs, dec->kt->isa, cur_qsimd);
             }
             if (n_known > 0u) {
-                fused_dot_1dst_gf32(*dec->kt, dec->work_planar, dec->known_ptrs, dec->known_coeffs,
-                                    n_known, P, cur_qsimd, /*accumulate=*/true);
+                if (dec->layout.base_fk == UepFieldKind::Gf8Cauchy) {
+                    uint16_t* const kqs8 = dec->known_coeffs16;
+                    for (uint32_t i = 0u; i < n_known; ++i) {
+                        kqs8[i] = dec->ring_qsimd[dec->known_slots[i]];
+                    }
+                    fused_dot_1dst_gf8_slots_to_gf32(
+                        *dec->kt, dec->work_planar, dec->known_ptrs, kqs8, dec->known_coeffs,
+                        n_known, P, cur_qsimd, /*accumulate=*/true,
+                        dec->scratch_planar, dec->layout.slot_bytes, nullptr);
+                } else {
+                    fused_dot_1dst_gf32(*dec->kt, dec->work_planar, dec->known_ptrs, dec->known_coeffs,
+                                        n_known, P, cur_qsimd, /*accumulate=*/true);
+                }
             }
         } else if (fk == UepFieldKind::Gf16) {
             for (uint32_t p = 0u; p < 2u; ++p) {
@@ -3926,7 +4239,9 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                                    n_known, cur_qsimd, /*accumulate=*/true, is_xor_row);
             }
         }
-        dec->work_prev_qsimd = cur_qsimd;
+        if (cur_qsimd > dec->work_prev_qsimd || fk != UepFieldKind::Gf32) {
+            dec->work_prev_qsimd = cur_qsimd;
+        }
 
         if (n_unk == 0u) {
             if (!is_slot_all_zero(fk, dec->work_planar, P, cur_qsimd)) {
@@ -3935,6 +4250,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                 return SERVAL_STATUS_INCONSISTENT_EQUATION;
             }
             commit_frontier();
+            maybe_demote_idle_uep_decoder_to_gf8(dec);
             dec->stats.dependent_repairs += 1u;
             return SERVAL_STATUS_DEPENDENT_REPAIR;
         }
@@ -4208,6 +4524,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             }
             commit_pending_evictions(nullptr);
             commit_frontier(nullptr);
+            maybe_demote_idle_uep_decoder_to_gf8(dec);
             dec->stats.dependent_repairs += 1u;
             return SERVAL_STATUS_DEPENDENT_REPAIR;
         }
@@ -4325,18 +4642,32 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
 
             commit_pending_evictions((lv_existing >= 0) ? dec->work_coeffs : nullptr);
             commit_frontier((lv_existing >= 0) ? dec->work_coeffs : nullptr);
+            const UepFieldKind ring_fk = dec->layout.base_fk;
+            const size_t P_ring = dec->layout.base_plane_stride;
             const uint32_t rslot = static_cast<uint32_t>(gseq) & dec->layout.ring_mask;
             uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(rslot) * dec->layout.slot_bytes;
-            const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
-            copy_slot_active(fk, dst_pl, dec->work_planar, P, rec_qs);
-            if (clr_qs > rec_qs) {
-                uint16_t tmp_q = rec_qs;
-                ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
+            uint16_t ring_qw = rec_qw;
+            uint16_t ring_qs = rec_qs;
+            if (fk == UepFieldKind::Gf32 && ring_fk == UepFieldKind::Gf8Cauchy) {
+                ring_qw = static_cast<uint16_t>(2u + actual_b);
+                ring_qs = static_cast<uint16_t>(round_qwire_to_qsimd(ring_qw, P_ring));
+                const uint16_t clr_qs = std::max(ring_qs, dec->ring_qsimd[rslot]);
+                convert_gf32_planes_to_gf8_bytes(dec->work_planar, P, dst_pl, ring_qw, dec->kt->isa);
+                if (clr_qs > ring_qw) {
+                    std::memset(dst_pl + ring_qw, 0, static_cast<size_t>(clr_qs - ring_qw));
+                }
+            } else {
+                const uint16_t clr_qs = std::max(rec_qs, dec->ring_qsimd[rslot]);
+                copy_slot_active(fk, dst_pl, dec->work_planar, P, rec_qs);
+                if (clr_qs > rec_qs) {
+                    uint16_t tmp_q = rec_qs;
+                    ensure_slot_watermark(fk, dst_pl, P, tmp_q, clr_qs);
+                }
             }
-            const uint8_t rec_tier = chk_tier ? extract_packed_slot_tier(fk, dst_pl, P) : 0u;
+            const uint8_t rec_tier = chk_tier ? extract_packed_slot_tier(ring_fk, dst_pl, P_ring) : 0u;
             dec->ring_seq[rslot] = gseq;
-            dec->ring_qwire[rslot] = rec_qw;
-            dec->ring_qsimd[rslot] = rec_qs;
+            dec->ring_qwire[rslot] = ring_qw;
+            dec->ring_qsimd[rslot] = ring_qs;
             dec->ring_actual_len[rslot] = static_cast<uint16_t>(actual_b);
             dec->ring_tier[rslot] = rec_tier;
             dec->ring_state[rslot] = 1u;
@@ -4347,7 +4678,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             }
             if (lv_existing >= 0 && dec->var_used[lv_existing] != 0u) {
                 const serval_status_t sub_st = substitute_known_source_into_pivots(
-                    dec, static_cast<uint32_t>(lv_existing), dst_pl, rec_qs, rec_tier);
+                    dec, static_cast<uint32_t>(lv_existing), dec->work_planar, rec_qs, rec_tier);
                 if (sub_st != SERVAL_STATUS_OK) return sub_st;
             }
             return harvest_determined_variables(dec);
@@ -4697,6 +5028,8 @@ SERVAL_FORCE_INLINE serval_status_t uep_encoder_add_source_impl(UepEncoder* enc,
         }
         enc->endpoint_gf8_used = 0u;
         std::memset(enc->endpoint_gf8_tier_cnt, 0, sizeof(enc->endpoint_gf8_tier_cnt));
+        enc->endpoint_gf8_subspan = 0u;
+        enc->endpoint_gf8_prev_cnt = 0u;
         enc->endpoint_gf16_emits = 0u;
         enc->endpoint_gf32_emits = 0u;
         enc->endpoint_auto_start = 0u;
@@ -4759,28 +5092,29 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
 
+    const UepFieldKind ring_fk = dec->layout.base_fk;
+    const size_t P_ring = dec->layout.base_plane_stride;
     uint32_t existing_slot = 0u;
     if (ring_has_seq(dec, seq, existing_slot)) {
         uint16_t tmp_qw = 0u;
-        pack_tiered_logical_to_slot(
-            dec->layout.fk, dec->work_planar, dec->layout.plane_stride,
-            dec->work_prev_qsimd, tier, data, static_cast<uint16_t>(data_bytes), tmp_qw, dec->kt->isa);
         const uint16_t eqs = dec->ring_qsimd[existing_slot];
+        uint16_t scratch_prev = eqs;
+        pack_tiered_logical_to_slot(
+            ring_fk, dec->scratch_planar, P_ring,
+            scratch_prev, tier, data, static_cast<uint16_t>(data_bytes), tmp_qw, dec->kt->isa);
         const uint8_t* eslot =
             dec->ring_planar + static_cast<size_t>(existing_slot) * dec->layout.slot_bytes;
         bool same = (dec->ring_qwire[existing_slot] == tmp_qw);
         if (same) {
-            if (dec->layout.fk == UepFieldKind::Gf32) {
-                const size_t P = dec->layout.plane_stride;
+            if (ring_fk == UepFieldKind::Gf32) {
                 for (uint32_t p = 0u; p < 4u; ++p) {
-                    if (std::memcmp(eslot + p * P, dec->work_planar + p * P, eqs) != 0) same = false;
+                    if (std::memcmp(eslot + p * P_ring, dec->scratch_planar + p * P_ring, eqs) != 0) same = false;
                 }
-            } else if (dec->layout.fk == UepFieldKind::Gf16) {
-                const size_t P = dec->layout.plane_stride;
-                same = (std::memcmp(eslot, dec->work_planar, eqs) == 0) &&
-                       (std::memcmp(eslot + P, dec->work_planar + P, eqs) == 0);
+            } else if (ring_fk == UepFieldKind::Gf16) {
+                same = (std::memcmp(eslot, dec->scratch_planar, eqs) == 0) &&
+                       (std::memcmp(eslot + P_ring, dec->scratch_planar + P_ring, eqs) == 0);
             } else {
-                same = (std::memcmp(eslot, dec->work_planar, eqs) == 0);
+                same = (std::memcmp(eslot, dec->scratch_planar, eqs) == 0);
             }
         }
         if (!same) {
@@ -4816,7 +5150,7 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
     uint8_t* dst_pl = dec->ring_planar + static_cast<size_t>(sl) * dec->layout.slot_bytes;
     uint16_t qw = 0u;
     pack_tiered_logical_to_slot(
-        dec->layout.fk, dst_pl, dec->layout.plane_stride, dec->ring_qsimd[sl],
+        ring_fk, dst_pl, P_ring, dec->ring_qsimd[sl],
         tier, data, static_cast<uint16_t>(data_bytes), qw, dec->kt->isa);
     dec->ring_seq[sl] = seq;
     dec->ring_qwire[sl] = qw;
@@ -4826,9 +5160,23 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
 
     const int32_t v_idx = find_var_slot(dec, seq);
     if (v_idx >= 0) {
-        return substitute_known_source_into_pivots(
-            dec, static_cast<uint32_t>(v_idx), dst_pl, dec->ring_qsimd[sl], dec->ring_tier[sl]);
+        serval_status_t sub_st = SERVAL_STATUS_OK;
+        if (dec->layout.fk == UepFieldKind::Gf32 && ring_fk == UepFieldKind::Gf8Cauchy) {
+            uint16_t qw32 = 0u;
+            uint16_t qs32 = 0u;
+            convert_gf8_bytes_to_gf32_planes(
+                dst_pl, qw, dec->scratch_planar, dec->layout.plane_stride, qw32, qs32, dec->kt->isa, 1u);
+            sub_st = substitute_known_source_into_pivots(
+                dec, static_cast<uint32_t>(v_idx), dec->scratch_planar, qs32, dec->ring_tier[sl]);
+        } else {
+            sub_st = substitute_known_source_into_pivots(
+                dec, static_cast<uint32_t>(v_idx), dst_pl, dec->ring_qsimd[sl], dec->ring_tier[sl]);
+        }
+        // Source is already validated and committed; poisoned pivots discovered during harvest
+        // are already evicted and counted in stats.poisoned_pivots_evicted / inconsistent_rejected.
+        return (sub_st == SERVAL_STATUS_INCONSISTENT_EQUATION) ? SERVAL_STATUS_OK : sub_st;
     }
+    maybe_demote_idle_uep_decoder_to_gf8(dec);
     return SERVAL_STATUS_OK;
 }
 
@@ -4889,7 +5237,7 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
         uint8_t peek_tier = 0u;
         size_t payload_len = 0u;
         if (!validate_and_unpack_tiered_slot(
-                dec->layout.fk, slot_pl, dec->layout.plane_stride, dec->ring_qsimd[rsl],
+                dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, dec->ring_qsimd[rsl],
                 max_slot, &peek_tier, nullptr, 0u, false, payload_len)) {
             unpin_ring_slot(dec, rsl);
             dec->deliv_head = (dec->deliv_head + 1u) % cap;
@@ -4918,7 +5266,7 @@ serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
         uint8_t tier_val = peek_tier;
         if (payload_len > 0u) {
             if (!validate_and_unpack_tiered_slot(
-                    dec->layout.fk, slot_pl, dec->layout.plane_stride, dec->ring_qsimd[rsl],
+                    dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, dec->ring_qsimd[rsl],
                     max_slot, &tier_val, out_data, out_cap, true, payload_len, /*skip_validate=*/true)) {
                 unpin_ring_slot(dec, rsl);
                 dec->deliv_head = (dec->deliv_head + 1u) % cap;
@@ -4966,7 +5314,7 @@ serval_status_t uep_decoder_peek_recovered(const UepDecoder* dec,
         uint8_t peek_tier = 0u;
         size_t payload_len = 0u;
         if (!validate_and_unpack_tiered_slot(
-                dec->layout.fk, slot_pl, dec->layout.plane_stride, dec->ring_qsimd[rsl],
+                dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, dec->ring_qsimd[rsl],
                 max_slot, &peek_tier, nullptr, 0u, false, payload_len) ||
             (dec->opts.fixed_size != 0u && payload_len != static_cast<size_t>(dec->opts.packet_bytes))) {
             continue;

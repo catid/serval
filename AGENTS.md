@@ -62,7 +62,7 @@ Do **not** declare a documentation update complete until this command exits `0` 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** 100% pure unified streaming FEC over primitive RS `0x11D` (Hybrid Rolling `R4` + deterministic `GF(2^32)` Cauchy tail/overflow + `M2-DEC` incremental solver + built-in 3-tier Priority `UEP` + automatic `67 B` `T32` tiny-packet framing across 8 ISAs incl. baseline `ARMv8.0-A` NEON; historical `v1` split archived on `archive/serval-v1`); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
+- **Core Invariants:** 100% pure unified streaming FEC over primitive RS `0x11D` (Hybrid Rolling `R4` + deterministic `GF(2^32)` Cauchy tail/overflow + `M2-DEC` incremental solver + built-in 3-tier Priority `UEP` + automatic `67 B` `T32` tiny-packet framing across 9 ISAs incl. baseline `ARMv8.0-A` NEON and `WASM SIMD128`; historical `v1` split archived on `archive/serval-v1`); block-fountain modes live strictly in `Wirehair V3` (`archive/mode1-fountain` historical only).
 - **Banned Regressions:** Zero block-fountain reintroduction, zero legacy `v1`/`cheetah_rateless` split reintroduction, zero hot-path heap allocations, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero exceptions/RTTI/LTO.
 - **Primary Floors:** Streaming `1T` & `MT` encode/decode `>=` pinned `results/*.csv` and `simulations/uep_eval/results/*.csv` `main` floors across `R4`, `M2-DEC`, `T32`, and `UEP`; exact `21`-symbol `SERVAL_1.0` C99 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
 

@@ -1057,8 +1057,20 @@ inline void free_var_slot(M2Decoder* dec, uint16_t v) noexcept {
 
 inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool initial_init = true) noexcept {
     dec->opts.session_epoch = new_session_epoch;
-    std::memset(dec->ring_tags, 0, static_cast<size_t>(dec->ring_cap) * sizeof(RingTag));
-    if (dec->def_cap > 0u) {
+    if (!initial_init &&
+        !dec->has_any_event &&
+        dec->deferred_count == 0u &&
+        dec->delivery_count == 0u &&
+        !dec->pending_replay_inconsistent) {
+        dec->stats = M2DecCounters{};
+        return;
+    }
+    if (initial_init || dec->high_end >= static_cast<uint64_t>(dec->ring_cap)) {
+        std::memset(dec->ring_tags, 0, static_cast<size_t>(dec->ring_cap) * sizeof(RingTag));
+    } else if (dec->high_end > 0u) {
+        std::memset(dec->ring_tags, 0, static_cast<size_t>(dec->high_end) * sizeof(RingTag));
+    }
+    if (dec->def_cap > 0u && (initial_init || dec->def_active_mask != 0u)) {
         std::memset(dec->def_tags, 0, static_cast<size_t>(dec->def_cap) * sizeof(DeferredTag));
     }
     if (initial_init) {
@@ -1152,23 +1164,45 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool init
             }
         }
     }
-    std::memset(dec->known_bits, 0, static_cast<size_t>(dec->bit_words) * sizeof(uint64_t));
-    std::memset(dec->cache_bits, 0, static_cast<size_t>(dec->bit_words) * sizeof(uint64_t));
-    std::memset(dec->delivery_q, 0, (static_cast<size_t>(dec->u_cap) + 1u) * sizeof(DeliveryEntry));
+    const size_t dirty_bwords =
+        (initial_init || dec->bit_hi >= static_cast<uint64_t>(dec->bit_cap))
+            ? static_cast<size_t>(dec->bit_words)
+            : static_cast<size_t>((dec->bit_hi + 63ULL) >> 6u);
+    if (dirty_bwords > 0u) {
+        std::memset(dec->known_bits, 0, dirty_bwords * sizeof(uint64_t));
+    }
+    if (initial_init) {
+        std::memset(dec->cache_bits, 0, static_cast<size_t>(dec->bit_words) * sizeof(uint64_t));
+        std::memset(dec->delivery_q, 0, (static_cast<size_t>(dec->u_cap) + 1u) * sizeof(DeliveryEntry));
+    } else {
+        if (dec->cache_hi > 0u) {
+            const size_t cache_bwords =
+                (dec->cache_hi >= static_cast<uint64_t>(dec->bit_cap))
+                    ? static_cast<size_t>(dec->bit_words)
+                    : static_cast<size_t>((dec->cache_hi + 63ULL) >> 6u);
+            std::memset(dec->cache_bits, 0, cache_bwords * sizeof(uint64_t));
+        }
+        if (dec->delivery_count > 0u) {
+            std::memset(dec->delivery_q + dec->delivery_head, 0,
+                        static_cast<size_t>(dec->delivery_count) * sizeof(DeliveryEntry));
+        }
+    }
 
-    for (uint32_t ui = 0u; ui < dec->u_words; ++ui) {
+    const uint32_t u_lim = initial_init ? dec->u_words : dec->u_hi_words;
+    for (uint32_t ui = 0u; ui < u_lim; ++ui) {
         dec->active_piv_mask[ui] = 0u;
-        dec->free_piv_mask[ui] = 0u;
+        const uint32_t base_p = ui << 6u;
+        const uint32_t rem_p = (dec->u_cap > base_p) ? (dec->u_cap - base_p) : 0u;
+        dec->free_piv_mask[ui] =
+            (rem_p >= 64u) ? ~uint64_t{0u} : ((rem_p == 0u) ? 0ULL : ((uint64_t{1u} << rem_p) - 1ULL));
     }
-    for (uint32_t p = 0u; p < dec->u_cap; ++p) {
-        bit_set(dec->free_piv_mask, p);
-    }
-    for (uint32_t vi = 0u; vi < dec->v_words; ++vi) {
+    const uint32_t v_lim = initial_init ? dec->v_words : dec->v_hi_words;
+    for (uint32_t vi = 0u; vi < v_lim; ++vi) {
         dec->active_var_mask[vi] = 0u;
-        dec->free_var_slot_mask[vi] = 0u;
-    }
-    for (uint32_t v = 0u; v < dec->v_max; ++v) {
-        bit_set(dec->free_var_slot_mask, v);
+        const uint32_t base_v = vi << 6u;
+        const uint32_t rem_v = (dec->v_max > base_v) ? (dec->v_max - base_v) : 0u;
+        dec->free_var_slot_mask[vi] =
+            (rem_v >= 64u) ? ~uint64_t{0u} : ((rem_v == 0u) ? 0ULL : ((uint64_t{1u} << rem_v) - 1ULL));
     }
 
     dec->has_any_event = false;
@@ -5776,7 +5810,13 @@ serval_status_t m2_decoder_add_source(M2Decoder* dec,
                                       uint64_t seq,
                                       const uint8_t* data,
                                       size_t data_bytes) noexcept {
-    (void)data_bytes;
+    if (SERVAL_UNLIKELY(dec == nullptr || dec->magic != kM2DecMagic ||
+                        data == nullptr || seq == std::numeric_limits<uint64_t>::max())) {
+        return SERVAL_STATUS_INVALID_ARGUMENT;
+    }
+    if (SERVAL_UNLIKELY(data_bytes != dec->coded_bytes)) {
+        return SERVAL_STATUS_INVALID_SIZE;
+    }
     bool ignored_empty = false;
     return m2_decoder_add_source_fast(dec, seq, data, ignored_empty);
 }
@@ -6043,6 +6083,22 @@ serval_status_t m2_decoder_pop_packet(M2Decoder* dec,
     return st;
 }
 
+serval_status_t m2_decoder_take_pending_error(M2Decoder* dec,
+                                              bool& out_fast_empty) noexcept {
+    if (dec != nullptr && dec->magic == kM2DecMagic &&
+        SERVAL_UNLIKELY(dec->pending_replay_inconsistent)) {
+        dec->pending_replay_inconsistent = false;
+        if (dec->deferred_replay_pending && dec->deferred_count > 0u) {
+            if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                dec->pending_replay_inconsistent = true;
+            }
+        }
+        out_fast_empty = m2_fast_empty_state(dec);
+        return SERVAL_STATUS_INCONSISTENT_EQUATION;
+    }
+    return SERVAL_STATUS_OK;
+}
+
 serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
                                          uint64_t* out_seq,
                                          serval_uep_tier_t* out_tier,
@@ -6056,35 +6112,20 @@ serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
     if (out_cap > 0u && out_data == nullptr) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    if (dec->delivery_count == 0u &&
-        SERVAL_LIKELY(!dec->pending_replay_inconsistent &&
-                      !(dec->deferred_replay_pending && dec->deferred_count > 0u))) {
-        *out_seq = 0u;
-        *out_bytes = 0u;
-        if (out_tier != nullptr) {
-            *out_tier = SERVAL_HIGH;
-        }
-        return SERVAL_EMPTY;
-    }
-
     if (dec->delivery_count == 0u) {
-        if (SERVAL_UNLIKELY(dec->pending_replay_inconsistent)) {
-            dec->pending_replay_inconsistent = false;
-            if (dec->deferred_replay_pending && dec->deferred_count > 0u) {
-                if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-                    dec->pending_replay_inconsistent = true;
-                }
-            }
-            return SERVAL_STATUS_INCONSISTENT_EQUATION;
-        }
-        if (SERVAL_UNLIKELY(dec->deferred_replay_pending && dec->deferred_count > 0u)) {
-            const serval_status_t rst = replay_deferred_repairs(dec);
-            if (rst == SERVAL_STATUS_INCONSISTENT_EQUATION) {
-                return rst;
+        if (!dec->pending_replay_inconsistent &&
+            SERVAL_UNLIKELY(dec->deferred_replay_pending && dec->deferred_count > 0u)) {
+            if (replay_deferred_repairs(dec) == SERVAL_STATUS_INCONSISTENT_EQUATION) {
+                dec->pending_replay_inconsistent = true;
             }
         }
         if (dec->delivery_count == 0u) {
-            return SERVAL_STATUS_NEED_MORE_PACKETS;
+            *out_seq = 0u;
+            *out_bytes = 0u;
+            if (out_tier != nullptr) {
+                *out_tier = SERVAL_HIGH;
+            }
+            return SERVAL_EMPTY;
         }
     }
 

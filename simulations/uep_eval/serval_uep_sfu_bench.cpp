@@ -59,6 +59,7 @@ const char* isa_display_name(serval_isa_t isa) noexcept {
         case SERVAL_AVX2_GFNI:   return "Avx2Gfni";
         case SERVAL_AVX512:      return "Avx512";
         case SERVAL_AVX512_GFNI: return "Avx512Gfni";
+        case SERVAL_WASM_SIMD128: return "WasmSimd128";
         default:                 return "Unknown";
     }
 }

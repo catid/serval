@@ -36,6 +36,7 @@ pub const SERVAL_AVX2: serval_isa_t = 5;
 pub const SERVAL_AVX2_GFNI: serval_isa_t = 6;
 pub const SERVAL_AVX512: serval_isa_t = 7;
 pub const SERVAL_AVX512_GFNI: serval_isa_t = 8;
+pub const SERVAL_WASM_SIMD128: serval_isa_t = 9;
 
 pub const SERVAL_NONE: u32 = u32::MAX;
 pub const SERVAL_ALIGNMENT_BYTES: usize = 64;

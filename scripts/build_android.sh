@@ -41,5 +41,8 @@ if not aligns or min(aligns) < 0x4000:
     raise SystemExit(f"ERROR: {sys.argv[3]}: {sys.argv[2]} bad LOAD aligns: {[hex(a) for a in aligns]}")
 print(f"[PASS] {sys.argv[3]}: {sys.argv[2]} LOAD aligns = {[hex(a) for a in aligns]}")
 PY
+    else
+        echo "ERROR: ${abi}: libserval.so was not produced under ${bdir}" >&2
+        exit 1
     fi
 done

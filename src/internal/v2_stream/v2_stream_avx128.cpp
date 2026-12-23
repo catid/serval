@@ -9,9 +9,7 @@
 
 #if defined(SERVAL_HAS_AVX128_KERNELS) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 
-#if !defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__GFNI__) || defined(__PCLMUL__) || defined(__VPCLMULQDQ__)
-# error "v2_stream_avx128.cpp must be compiled with 128-bit AVX and WITHOUT PCLMUL/AVX2/AVX-512/GFNI"
-#endif
+#include "internal/kernels/avx128_isa_guard.hpp" 
 
 #include <cstring>
 #include <immintrin.h>

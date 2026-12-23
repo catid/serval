@@ -202,8 +202,6 @@ void stream_deinterleave4_wasm_simd128(uint8_t* d0, uint8_t* d1, uint8_t* d2, ui
     }
 }
 
-}  // namespace serval::v2::stream
-
 void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
                                      const uint8_t* p1, size_t n_blocks16) noexcept {
     for (size_t b = 0u; b < n_blocks16; ++b) {
@@ -215,3 +213,5 @@ void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
         wasm_v128_store(dst + (b << 5u) + 16u, hi);
     }
 }
+
+}  // namespace serval::v2::stream

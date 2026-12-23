@@ -69,6 +69,14 @@
 # endif
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__APPLE__)
 # include <sys/sysctl.h>
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(_WIN32)
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# include <windows.h>
+# include <processthreadsapi.h>
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__FreeBSD__) || defined(__OpenBSD__))
+# include <sys/auxv.h>
 #endif
 
 namespace serval {
@@ -309,6 +317,41 @@ uint32_t probe_host_caps() noexcept {
     }
     if (apple_feat("hw.optional.arm.FEAT_I8MM", nullptr)) {
         caps |= kCapNeonI8mm;
+    }
+# elif defined(_WIN32)
+    caps |= kCapNeon;
+    if (IsProcessorFeaturePresent(30) != 0) {  // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
+        caps |= (kCapNeonPmull | kCapNeonAes);
+    }
+    if (IsProcessorFeaturePresent(43) != 0) {  // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+        caps |= kCapNeonDotProd;
+    }
+    if (IsProcessorFeaturePresent(64) != 0) {  // PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
+        caps |= kCapNeonSha3;
+    }
+    if (IsProcessorFeaturePresent(66) != 0) {  // PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE
+        caps |= kCapNeonI8mm;
+    }
+# elif defined(__FreeBSD__) || defined(__OpenBSD__)
+    unsigned long hwcap = 0UL;
+    unsigned long hwcap2 = 0UL;
+    if (elf_aux_info(AT_HWCAP, &hwcap, static_cast<int>(sizeof(hwcap))) == 0 &&
+        (hwcap & (1UL << 1u)) != 0UL) {
+        caps |= kCapNeon;
+        if ((hwcap & (1UL << 4u)) != 0UL) caps |= kCapNeonPmull;
+        if ((hwcap & (1UL << 3u)) != 0UL) caps |= kCapNeonAes;
+        if ((hwcap & (1UL << 20u)) != 0UL) caps |= kCapNeonDotProd;
+        if ((hwcap & (1UL << 17u)) != 0UL) caps |= kCapNeonSha3;
+#  ifdef AT_HWCAP2
+        if (elf_aux_info(AT_HWCAP2, &hwcap2, static_cast<int>(sizeof(hwcap2))) == 0 &&
+            (hwcap2 & (1UL << 13u)) != 0UL) {
+            caps |= kCapNeonI8mm;
+        }
+#  else
+        (void)hwcap2;
+#  endif
+    } else {
+        caps |= kCapNeon;
     }
 # else
     caps |= kCapNeon;

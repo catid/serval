@@ -427,3 +427,38 @@ def test_priority_varlen_size_required_and_partial_drain_outcomes() -> None:
         while tdec.pop_recovered_into(out) is not None:
             drained += 1
         assert drain_hits >= 2 and drained == 24
+
+
+def test_header_enum_status_and_abi_parity() -> None:
+    import re
+    from pathlib import Path
+
+    hdr_path = Path(__file__).resolve().parents[3] / "include/serval/serval.h"
+    hdr = hdr_path.read_text(encoding="utf-8")
+    vals = {
+        m.group(1): int(m.group(2))
+        for m in re.finditer(r"\b(SERVAL_[A-Z0-9_]+)\s*=\s*(-?\d+)", hdr)
+    }
+
+    for st in serval.Status:
+        assert int(st) == vals[f"SERVAL_{st.name}"]
+        assert len(serval.status_string(st)) > 0
+
+    for isa in serval.ISA:
+        assert int(isa) == vals[f"SERVAL_{isa.name}"]
+    assert serval.ISA.WASM_SIMD128 == 9
+    assert not serval.isa_supported(serval.ISA.WASM_SIMD128)
+    try:
+        serval.StreamParams().plan(serval.DecoderLimits(isa=serval.ISA.WASM_SIMD128))
+        raise AssertionError("expected UNSUPPORTED for WASM_SIMD128 on native host")
+    except serval.ServalError as exc:
+        assert exc.status == serval.Status.UNSUPPORTED
+
+    for md in serval.Mode:
+        assert int(md) == vals[f"SERVAL_MODE_{md.name}"]
+    for fr in serval.Framing:
+        assert int(fr) == vals[f"SERVAL_{fr.name}"]
+    for pr in serval.Priority:
+        assert int(pr) == vals[f"SERVAL_{pr.name}"]
+    for sc in serval.Scope:
+        assert int(sc) == vals[f"SERVAL_{sc.name}"]

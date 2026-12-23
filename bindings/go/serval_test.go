@@ -1,6 +1,10 @@
 package serval
 
 import (
+	"strconv"
+	"regexp"
+	"path/filepath"
+	"os"
 	"bytes"
 	"runtime"
 	"sync"
@@ -571,4 +575,81 @@ func TestZeroAllocBatchOversizedGuardAndPartialDrain(t *testing.T) {
 			t.Fatalf("cross-chunk overlap mutated sharedBuf[%d]=0x%02x", i, b)
 		}
 	}
+}
+
+
+func TestHeaderEnumStatusAndExportParity(t *testing.T) {
+	hdrBytes, err := os.ReadFile(filepath.Join("..", "..", "include", "serval", "serval.h"))
+	if err != nil {
+		t.Fatalf("read serval.h: %v", err)
+	}
+	hdr := string(hdrBytes)
+	reEnum := regexp.MustCompile(`\b(SERVAL_[A-Z0-9_]+)\s*=\s*(-?\d+)`)
+	vals := map[string]int64{}
+	for _, m := range reEnum.FindAllStringSubmatch(hdr, -1) {
+		v, perr := strconv.ParseInt(m[2], 10, 64)
+		if perr == nil {
+			vals[m[1]] = v
+		}
+	}
+	check := func(name string, got int64) {
+		want, ok := vals[name]
+		if !ok {
+			t.Fatalf("missing %s in serval.h", name)
+		}
+		if got != want {
+			t.Fatalf("%s mismatch: got %d, want %d", name, got, want)
+		}
+	}
+
+	check("SERVAL_OK", int64(OutcomeAccepted))
+	check("SERVAL_DEFERRED", int64(OutcomeDeferred))
+	check("SERVAL_DUPLICATE", int64(OutcomeDuplicate))
+	check("SERVAL_DEPENDENT", int64(OutcomeDependent))
+	check("SERVAL_EXPIRED", int64(OutcomeExpired))
+	check("SERVAL_INVALID", int64(ErrInvalid))
+	check("SERVAL_SIZE", int64(ErrSize))
+	check("SERVAL_ALIGNMENT", int64(ErrAlignment))
+	check("SERVAL_CAPACITY", int64(ErrCapacity))
+	check("SERVAL_INCONSISTENT", int64(ErrInconsistent))
+	check("SERVAL_UNSUPPORTED", int64(ErrUnsupported))
+	check("SERVAL_EXHAUSTED", int64(ErrExhausted))
+	check("SERVAL_NO_MEMORY", int64(ErrNoMemory))
+	check("SERVAL_EMPTY", int64(ErrEmpty))
+	check("SERVAL_DRAIN", int64(ErrDrain))
+
+	check("SERVAL_SCALAR", int64(ISAScalar))
+	check("SERVAL_NEON", int64(ISANEON))
+	check("SERVAL_SSSE3", int64(ISASSSE3))
+	check("SERVAL_AVX128", int64(ISAAVX128))
+	check("SERVAL_AVX2", int64(ISAAVX2))
+	check("SERVAL_AVX2_GFNI", int64(ISAAVX2GFNI))
+	check("SERVAL_AVX512", int64(ISAAVX512))
+	check("SERVAL_AVX512_GFNI", int64(ISAAVX512GFNI))
+	check("SERVAL_WASM_SIMD128", int64(ISAWASMSIMD128))
+	if ISASupported(ISAWASMSIMD128) {
+		t.Fatalf("expected ISASupported(ISAWASMSIMD128) == false on native host")
+	}
+	p := DefaultStreamParams()
+	lim := DecoderLimits{ISA: ISAWASMSIMD128}
+	if _, perr := MakePlan(p, &lim); perr != ErrUnsupported {
+		t.Fatalf("expected ErrUnsupported for ISAWASMSIMD128 on native host, got %v", perr)
+	}
+
+	check("SERVAL_MODE_AUTO", int64(ModeAuto))
+	check("SERVAL_MODE_GENERAL", int64(ModeGeneral))
+	check("SERVAL_MODE_TINY", int64(ModeTiny))
+	check("SERVAL_MODE_PRIORITY", int64(ModePriority))
+	check("SERVAL_MODE_PRIORITY_8", int64(ModePriority8))
+	check("SERVAL_MODE_PRIORITY_16", int64(ModePriority16))
+	check("SERVAL_VARLEN", int64(FramingVarlen))
+	check("SERVAL_FIXED_SIZE", int64(FramingFixedSize))
+	check("SERVAL_HIGH", int64(PriorityHigh))
+	check("SERVAL_MED", int64(PriorityMedium))
+	check("SERVAL_LOW", int64(PriorityLow))
+	check("SERVAL_NORMAL", int64(ScopeNormal))
+	check("SERVAL_HIGH_ONLY", int64(ScopeHighOnly))
+	check("SERVAL_HIGH_MED", int64(ScopeHighMedium))
+	check("SERVAL_ALL", int64(ScopeAll))
+	check("SERVAL_TAIL", int64(ScopeTail))
 }

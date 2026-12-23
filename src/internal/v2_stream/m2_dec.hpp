@@ -77,6 +77,9 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
                                                                const uint8_t* wire_data,
                                                                bool& out_fast_empty) noexcept;
 
+[[nodiscard]] serval_status_t m2_decoder_take_pending_error(M2Decoder* dec,
+                                                            bool& out_fast_empty) noexcept;
+
 [[nodiscard]] serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
                                                        uint64_t* out_seq,
                                                        serval_uep_tier_t* out_tier,
