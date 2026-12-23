@@ -933,22 +933,82 @@ struct MatmulGf8BatchCol {
     uint8_t all_ge2;
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+# define SERVAL_AVX128_ALIGN64 __attribute__((aligned(64)))
+#else
+# define SERVAL_AVX128_ALIGN64
+#endif
+
 template <int Rows>
-SERVAL_NOINLINE void avx128_matmul_gf8_panel(uint8_t* const* dsts,
-                                              const MatmulGf8BatchCol<Rows>* cols,
-                                              uint32_t num_active,
-                                              size_t offset,
-                                              size_t len,
-                                              bool accumulate) noexcept {
+SERVAL_NOINLINE SERVAL_AVX128_ALIGN64 void avx128_matmul_gf8_panel(
+    uint8_t* const* dsts,
+    const MatmulGf8BatchCol<Rows>* cols,
+    uint32_t num_active,
+    size_t offset,
+    size_t len,
+    bool accumulate) noexcept {
     static_assert(Rows >= 1 && Rows <= 4);
+    const __m128i mask_0f = _mm_set1_epi8(0x0F);
+    size_t pos = 0u;
+    if constexpr (Rows == 1) {
+        uint8_t* const d0 = dsts[0];
+        for (; len - pos >= 32u; pos += 32u) {
+            const size_t cur = offset + pos;
+            __m128i acc0 = accumulate
+                               ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + cur))
+                               : _mm_setzero_si128();
+            __m128i acc1 = accumulate
+                               ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + cur + 16u))
+                               : _mm_setzero_si128();
+            for (uint32_t ci = 0u; ci < num_active; ++ci) {
+                const uint8_t* const sp = cols[ci].src + cur;
+                const NibblePair* entry = cols[ci].tbl[0];
+                AVX128_PIN_PTR(entry);
+                const __m128i lo_tbl = load_16b_aligned(entry->lo);
+                const __m128i hi_tbl = load_16b_aligned(entry->hi);
+                const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+                const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16u));
+                acc0 = _mm_xor_si128(acc0, gf8_mul_vec(x0, lo_tbl, hi_tbl, mask_0f));
+                acc1 = _mm_xor_si128(acc1, gf8_mul_vec(x1, lo_tbl, hi_tbl, mask_0f));
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + cur), acc0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + cur + 16u), acc1);
+        }
+        for (; len - pos >= 16u; pos += 16u) {
+            const size_t cur = offset + pos;
+            __m128i acc0 = accumulate
+                               ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + cur))
+                               : _mm_setzero_si128();
+            for (uint32_t ci = 0u; ci < num_active; ++ci) {
+                const uint8_t* const sp = cols[ci].src + cur;
+                const NibblePair* entry = cols[ci].tbl[0];
+                AVX128_PIN_PTR(entry);
+                const __m128i lo_tbl = load_16b_aligned(entry->lo);
+                const __m128i hi_tbl = load_16b_aligned(entry->hi);
+                const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+                acc0 = _mm_xor_si128(acc0, gf8_mul_vec(x0, lo_tbl, hi_tbl, mask_0f));
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + cur), acc0);
+        }
+        AVX128_NO_VEC_LOOP
+        for (; pos < len; ++pos) {
+            const size_t cur = offset + pos;
+            uint8_t acc = accumulate ? d0[cur] : 0u;
+            for (uint32_t ci = 0u; ci < num_active; ++ci) {
+                const uint8_t x = cols[ci].src[cur];
+                const NibblePair& np = *cols[ci].tbl[0];
+                acc = static_cast<uint8_t>(acc ^ np.lo[x & 0x0Fu] ^ np.hi[x >> 4u]);
+            }
+            d0[cur] = acc;
+        }
+        return;
+    }
     auto unroll_r = []<typename Fn>(Fn&& fn) SERVAL_LOC_LAMBDA_INLINE {
         fn.template operator()<0>();
         if constexpr (Rows >= 2) fn.template operator()<1>();
         if constexpr (Rows >= 3) fn.template operator()<2>();
         if constexpr (Rows >= 4) fn.template operator()<3>();
     };
-    const __m128i mask_0f = _mm_set1_epi8(0x0F);
-    size_t pos = 0u;
     for (; len - pos >= 16u; pos += 16u) {
         const size_t cur = offset + pos;
         __m128i acc[Rows];
