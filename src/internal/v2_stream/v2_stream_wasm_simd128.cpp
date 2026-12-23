@@ -175,6 +175,33 @@ void stream_deinterleave2_wasm_simd128(uint8_t* p0, uint8_t* p1, const uint8_t* 
     }
 }
 
+void stream_deinterleave4_wasm_simd128(uint8_t* d0, uint8_t* d1, uint8_t* d2, uint8_t* d3,
+                                       const uint8_t* src, size_t n_quads) noexcept {
+    size_t k = 0u;
+    for (; k + 16u <= n_quads; k += 16u) {
+        const uint8_t* const s = src + (k << 2u);
+        const v128_t a = wasm_v128_load(s + 0u);
+        const v128_t b = wasm_v128_load(s + 16u);
+        const v128_t c = wasm_v128_load(s + 32u);
+        const v128_t d = wasm_v128_load(s + 48u);
+        const v128_t ev01 = wasm_i8x16_shuffle(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const v128_t od01 = wasm_i8x16_shuffle(a, b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        const v128_t ev23 = wasm_i8x16_shuffle(c, d, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const v128_t od23 = wasm_i8x16_shuffle(c, d, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        wasm_v128_store(d0 + k, wasm_i8x16_shuffle(ev01, ev23, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30));
+        wasm_v128_store(d1 + k, wasm_i8x16_shuffle(od01, od23, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30));
+        wasm_v128_store(d2 + k, wasm_i8x16_shuffle(ev01, ev23, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+        wasm_v128_store(d3 + k, wasm_i8x16_shuffle(od01, od23, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+    }
+    for (; k < n_quads; ++k) {
+        const size_t b = k << 2u;
+        d0[k] = src[b + 0u];
+        d1[k] = src[b + 1u];
+        d2[k] = src[b + 2u];
+        d3[k] = src[b + 3u];
+    }
+}
+
 }  // namespace serval::v2::stream
 
 void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,

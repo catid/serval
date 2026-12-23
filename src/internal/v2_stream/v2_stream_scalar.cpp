@@ -1315,4 +1315,43 @@ void stream_uep_dot_gf32_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
     }
 }
 
+void stream_deinterleave4_scalar(uint8_t* SERVAL_RESTRICT d0,
+                                 uint8_t* SERVAL_RESTRICT d1,
+                                 uint8_t* SERVAL_RESTRICT d2,
+                                 uint8_t* SERVAL_RESTRICT d3,
+                                 const uint8_t* SERVAL_RESTRICT src,
+                                 size_t n_quads) noexcept {
+    size_t k = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#elif defined(__GNUC__) && (__GNUC__ >= 14)
+#pragma GCC novector
+#endif
+    for (; k + 4u <= n_quads; k += 4u) {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(k));
+#endif
+        const size_t b = k << 2u;
+        d0[k + 0u] = src[b + 0u];  d1[k + 0u] = src[b + 1u];  d2[k + 0u] = src[b + 2u];  d3[k + 0u] = src[b + 3u];
+        d0[k + 1u] = src[b + 4u];  d1[k + 1u] = src[b + 5u];  d2[k + 1u] = src[b + 6u];  d3[k + 1u] = src[b + 7u];
+        d0[k + 2u] = src[b + 8u];  d1[k + 2u] = src[b + 9u];  d2[k + 2u] = src[b + 10u]; d3[k + 2u] = src[b + 11u];
+        d0[k + 3u] = src[b + 12u]; d1[k + 3u] = src[b + 13u]; d2[k + 3u] = src[b + 14u]; d3[k + 3u] = src[b + 15u];
+    }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#elif defined(__GNUC__) && (__GNUC__ >= 14)
+#pragma GCC novector
+#endif
+    for (; k < n_quads; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(k));
+#endif
+        const size_t b = k << 2u;
+        d0[k] = src[b + 0u];
+        d1[k] = src[b + 1u];
+        d2[k] = src[b + 2u];
+        d3[k] = src[b + 3u];
+    }
+}
+
 }  // namespace serval::v2::stream

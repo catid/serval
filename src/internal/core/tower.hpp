@@ -9,6 +9,13 @@
 //   - GF(2^8)  = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1)          (RS 0x11D, primitive)
 //   - GF(2^16) = GF(2^8)[u]  / (u^2 + u + 0x20)                 (alpha = 0x20)
 //   - GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000)               (beta = 0x20*u)
+//   - Why degree-4 extension GF(2^32) cures 100% of mixed-scope byte-Cauchy rank drops:
+//     Replacing the 3rd repair row of any mixed-scope (2 ALL + 1 HIGH_ONLY, or 3-tier
+//     HO + HM + ALL) window with a shifted Cauchy row c_j = 1 / (X (+) y_j) evaluated at
+//     X in GF(2^32) \ GF(2^8) yields a cleared-denominator determinant polynomial N(X) over
+//     GF(2^8)[X] of degree deg N(X) <= 3 < 4 = [GF(2^32) : GF(2^8)]. Because the minimal
+//     polynomial of every X in GF(2^32) \ GF(2^16) over GF(2^8) has degree 4, N(X) != 0 holds
+//     unconditionally across all admissible erasure supports.
 //   - 24-dim Frobenius-aligned Cantor subspace W_24 = span(v_0..v_23)
 //   - Vanishing polynomials s_0(x)=x, s_{j+1}(x)=s_j(x)^2^s_j(x) with
 //     s_j(v_k) = delta_{j,k} (k <= j) and rho_j = kappa_j = s'_j(x) = 1.

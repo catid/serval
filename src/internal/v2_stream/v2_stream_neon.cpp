@@ -92,6 +92,37 @@ void stream_uep_dot_gf32_1dst_neon(uint8_t* dst, const uint8_t* const* srcs, con
     arm64_stream_uep_dot_gf32_1dst(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
 
+void stream_deinterleave4_neon(uint8_t* SERVAL_RESTRICT d0,
+                               uint8_t* SERVAL_RESTRICT d1,
+                               uint8_t* SERVAL_RESTRICT d2,
+                               uint8_t* SERVAL_RESTRICT d3,
+                               const uint8_t* SERVAL_RESTRICT src,
+                               size_t n_quads) noexcept {
+    size_t k = 0u;
+    for (; k + 16u <= n_quads; k += 16u) {
+        const uint8_t* const s = src + (k << 2u);
+        const uint8x16_t a = vld1q_u8(s + 0u);
+        const uint8x16_t b = vld1q_u8(s + 16u);
+        const uint8x16_t c = vld1q_u8(s + 32u);
+        const uint8x16_t d = vld1q_u8(s + 48u);
+        const uint8x16_t ev01 = vuzp1q_u8(a, b);
+        const uint8x16_t od01 = vuzp2q_u8(a, b);
+        const uint8x16_t ev23 = vuzp1q_u8(c, d);
+        const uint8x16_t od23 = vuzp2q_u8(c, d);
+        vst1q_u8(d0 + k, vuzp1q_u8(ev01, ev23));
+        vst1q_u8(d1 + k, vuzp1q_u8(od01, od23));
+        vst1q_u8(d2 + k, vuzp2q_u8(ev01, ev23));
+        vst1q_u8(d3 + k, vuzp2q_u8(od01, od23));
+    }
+    for (; k < n_quads; ++k) {
+        const size_t b = k << 2u;
+        d0[k] = src[b + 0u];
+        d1[k] = src[b + 1u];
+        d2[k] = src[b + 2u];
+        d3[k] = src[b + 3u];
+    }
+}
+
 }  // namespace serval::v2::stream
 
 #endif

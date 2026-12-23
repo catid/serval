@@ -205,6 +205,58 @@ void stream_deinterleave2_avx2(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_REST
     }
 }
 
+void stream_deinterleave4_avx2(uint8_t* SERVAL_RESTRICT d0,
+                               uint8_t* SERVAL_RESTRICT d1,
+                               uint8_t* SERVAL_RESTRICT d2,
+                               uint8_t* SERVAL_RESTRICT d3,
+                               const uint8_t* SERVAL_RESTRICT src,
+                               size_t n_quads) noexcept {
+    const __m256i shuf = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    size_t k = 0u;
+    for (; k + 32u <= n_quads; k += 32u) {
+        const uint8_t* const s = src + (k << 2u);
+        const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 0u)), shuf);
+        const __m256i s1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 32u)), shuf);
+        const __m256i s2 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 64u)), shuf);
+        const __m256i s3 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 96u)), shuf);
+        const __m256i t01_lo = _mm256_unpacklo_epi32(s0, s1);
+        const __m256i t23_lo = _mm256_unpacklo_epi32(s2, s3);
+        const __m256i t01_hi = _mm256_unpackhi_epi32(s0, s1);
+        const __m256i t23_hi = _mm256_unpackhi_epi32(s2, s3);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d0 + k), _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t01_lo, t23_lo), perm));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d1 + k), _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t01_lo, t23_lo), perm));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d2 + k), _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t01_hi, t23_hi), perm));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d3 + k), _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t01_hi, t23_hi), perm));
+    }
+    if (k + 16u <= n_quads) {
+        const __m128i sh16 = _mm256_castsi256_si128(shuf);
+        const uint8_t* const s = src + (k << 2u);
+        const __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 0u)), sh16);
+        const __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16u)), sh16);
+        const __m128i s2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32u)), sh16);
+        const __m128i s3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48u)), sh16);
+        const __m128i t01_lo = _mm_unpacklo_epi32(s0, s1);
+        const __m128i t23_lo = _mm_unpacklo_epi32(s2, s3);
+        const __m128i t01_hi = _mm_unpackhi_epi32(s0, s1);
+        const __m128i t23_hi = _mm_unpackhi_epi32(s2, s3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d0 + k), _mm_unpacklo_epi64(t01_lo, t23_lo));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d1 + k), _mm_unpackhi_epi64(t01_lo, t23_lo));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d2 + k), _mm_unpacklo_epi64(t01_hi, t23_hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d3 + k), _mm_unpackhi_epi64(t01_hi, t23_hi));
+        k += 16u;
+    }
+    for (; k < n_quads; ++k) {
+        const size_t b = k << 2u;
+        d0[k] = src[b + 0u];
+        d1[k] = src[b + 1u];
+        d2[k] = src[b + 2u];
+        d3[k] = src[b + 3u];
+    }
+}
+
 }  // namespace serval::v2::stream
 
 #endif

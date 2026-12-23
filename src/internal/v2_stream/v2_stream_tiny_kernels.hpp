@@ -147,6 +147,8 @@ SERVAL_V2_DECLARE_STREAM_LEAVES(wasm_simd128)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(wasm_simd128)
 void stream_deinterleave2_wasm_simd128(uint8_t* p0, uint8_t* p1,
                                        const uint8_t* src, size_t n_pairs) noexcept;
+void stream_deinterleave4_wasm_simd128(uint8_t* d0, uint8_t* d1, uint8_t* d2, uint8_t* d3,
+                                       const uint8_t* src, size_t n_quads) noexcept;
 void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
                                      const uint8_t* p1, size_t n_blocks16) noexcept;
 #endif
@@ -159,17 +161,58 @@ SERVAL_V2_DECLARE_UEP_SR_LEAVES(scalar)
 #undef SERVAL_V2_DECLARE_STREAM_LEAVES
 
 
+void stream_deinterleave4_scalar(uint8_t* SERVAL_RESTRICT d0,
+                                 uint8_t* SERVAL_RESTRICT d1,
+                                 uint8_t* SERVAL_RESTRICT d2,
+                                 uint8_t* SERVAL_RESTRICT d3,
+                                 const uint8_t* SERVAL_RESTRICT src,
+                                 size_t n_quads) noexcept;
+
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+void stream_deinterleave4_neon(uint8_t* SERVAL_RESTRICT d0,
+                               uint8_t* SERVAL_RESTRICT d1,
+                               uint8_t* SERVAL_RESTRICT d2,
+                               uint8_t* SERVAL_RESTRICT d3,
+                               const uint8_t* SERVAL_RESTRICT src,
+                               size_t n_quads) noexcept;
+#endif
 #if defined(SERVAL_HAS_SSSE3_KERNELS)
 void stream_deinterleave2_ssse3(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
                                 const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept;
+void stream_deinterleave4_ssse3(uint8_t* SERVAL_RESTRICT d0,
+                                uint8_t* SERVAL_RESTRICT d1,
+                                uint8_t* SERVAL_RESTRICT d2,
+                                uint8_t* SERVAL_RESTRICT d3,
+                                const uint8_t* SERVAL_RESTRICT src,
+                                size_t n_quads) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+void stream_deinterleave4_avx128(uint8_t* SERVAL_RESTRICT d0,
+                                 uint8_t* SERVAL_RESTRICT d1,
+                                 uint8_t* SERVAL_RESTRICT d2,
+                                 uint8_t* SERVAL_RESTRICT d3,
+                                 const uint8_t* SERVAL_RESTRICT src,
+                                 size_t n_quads) noexcept;
 #endif
 #if defined(SERVAL_HAS_AVX2_KERNELS)
 void stream_deinterleave2_avx2(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
                                const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept;
+void stream_deinterleave4_avx2(uint8_t* SERVAL_RESTRICT d0,
+                               uint8_t* SERVAL_RESTRICT d1,
+                               uint8_t* SERVAL_RESTRICT d2,
+                               uint8_t* SERVAL_RESTRICT d3,
+                               const uint8_t* SERVAL_RESTRICT src,
+                               size_t n_quads) noexcept;
 #endif
 #if defined(SERVAL_HAS_AVX512_KERNELS)
 void stream_deinterleave2_avx512(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
                                  const uint8_t* SERVAL_RESTRICT src, size_t n_pairs) noexcept;
+void stream_deinterleave4_avx512(uint8_t* SERVAL_RESTRICT d0,
+                                 uint8_t* SERVAL_RESTRICT d1,
+                                 uint8_t* SERVAL_RESTRICT d2,
+                                 uint8_t* SERVAL_RESTRICT d3,
+                                 const uint8_t* SERVAL_RESTRICT src,
+                                 size_t n_quads) noexcept;
 #endif
 
 }  // namespace serval::v2::stream

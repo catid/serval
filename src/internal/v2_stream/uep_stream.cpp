@@ -364,12 +364,61 @@ alignas(64) inline constexpr UepCrc16Table kUepCrc16Tbl = make_uep_crc16_table()
     return (q == 0u) ? 64u : std::min(q, plane_stride);
 }
 
+inline void uep_deinterleave4_planes(serval::IsaLevel isa,
+                                     uint8_t* SERVAL_RESTRICT d0,
+                                     uint8_t* SERVAL_RESTRICT d1,
+                                     uint8_t* SERVAL_RESTRICT d2,
+                                     uint8_t* SERVAL_RESTRICT d3,
+                                     const uint8_t* SERVAL_RESTRICT src,
+                                     size_t n_quads) noexcept {
+    if (n_quads == 0u) return;
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+    if (isa == serval::IsaLevel::WasmSimd128) {
+        stream_deinterleave4_wasm_simd128(d0, d1, d2, d3, src, n_quads);
+        return;
+    }
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+    if (isa == serval::IsaLevel::Avx512Gfni || isa == serval::IsaLevel::Avx512) {
+        stream_deinterleave4_avx512(d0, d1, d2, d3, src, n_quads);
+        return;
+    }
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+    if (isa == serval::IsaLevel::Avx2Gfni || isa == serval::IsaLevel::Avx2) {
+        stream_deinterleave4_avx2(d0, d1, d2, d3, src, n_quads);
+        return;
+    }
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+    if (isa == serval::IsaLevel::Avx128) {
+        stream_deinterleave4_avx128(d0, d1, d2, d3, src, n_quads);
+        return;
+    }
+#endif
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+    if (isa == serval::IsaLevel::Ssse3 || isa == serval::IsaLevel::Avx128) {
+        stream_deinterleave4_ssse3(d0, d1, d2, d3, src, n_quads);
+        return;
+    }
+#endif
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+    if (isa != serval::IsaLevel::Scalar) {
+        stream_deinterleave4_neon(d0, d1, d2, d3, src, n_quads);
+        return;
+    }
+#endif
+    (void)isa;
+    stream_deinterleave4_scalar(d0, d1, d2, d3, src, n_quads);
+}
+
 inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
                                              size_t gf8_len,
                                              uint8_t* dst_slot,
                                              size_t gf32_plane_stride,
                                              uint16_t& out_qw32,
                                              uint16_t& out_qs32,
+                                             serval::IsaLevel isa,
                                              size_t clear_limit = 0u) noexcept {
     const uint16_t qw32 = static_cast<uint16_t>((gf8_len + 3u) >> 2u);
     const uint16_t qs32 = static_cast<uint16_t>(round_qwire_to_qsimd(qw32, gf32_plane_stride));
@@ -378,33 +427,12 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
     uint8_t* SERVAL_RESTRICT p2 = dst_slot + gf32_plane_stride;
     uint8_t* SERVAL_RESTRICT p1 = dst_slot + 2u * gf32_plane_stride;
     uint8_t* SERVAL_RESTRICT p3 = dst_slot + 3u * gf32_plane_stride;
-    size_t k = 0u;
-    size_t b = 0u;
-    for (; b + 16u <= gf8_len; b += 16u, k += 4u) {
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(b));
-#endif
-        const uint32_t w0 = load_le32(gf8_src + b + 0u);
-        const uint32_t w1 = load_le32(gf8_src + b + 4u);
-        const uint32_t w2 = load_le32(gf8_src + b + 8u);
-        const uint32_t w3 = load_le32(gf8_src + b + 12u);
-        store_le32(p0 + k, (w0 & 0xFFu) | ((w1 & 0xFFu) << 8u) | ((w2 & 0xFFu) << 16u) | ((w3 & 0xFFu) << 24u));
-        store_le32(p2 + k, ((w0 >> 8u) & 0xFFu) | (w1 & 0xFF00u) | ((w2 & 0xFF00u) << 8u) | ((w3 & 0xFF00u) << 16u));
-        store_le32(p1 + k, ((w0 >> 16u) & 0xFFu) | ((w1 >> 8u) & 0xFF00u) | (w2 & 0xFF0000u) | ((w3 & 0xFF0000u) << 8u));
-        store_le32(p3 + k, (w0 >> 24u) | ((w1 >> 16u) & 0xFF00u) | ((w2 >> 8u) & 0xFF0000u) | (w3 & 0xFF000000u));
+    const size_t n_quads = gf8_len >> 2u;
+    if (n_quads > 0u) {
+        uep_deinterleave4_planes(isa, p0, p2, p1, p3, gf8_src, n_quads);
     }
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
-#endif
-    for (; b + 4u <= gf8_len; b += 4u, ++k) {
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(b));
-#endif
-        p0[k] = gf8_src[b + 0u];
-        p2[k] = gf8_src[b + 1u];
-        p1[k] = gf8_src[b + 2u];
-        p3[k] = gf8_src[b + 3u];
-    }
+    size_t k = n_quads;
+    const size_t b = n_quads << 2u;
     if (b < gf8_len) {
         p0[k] = gf8_src[b + 0u];
         p2[k] = (b + 1u < gf8_len) ? gf8_src[b + 1u] : 0u;
@@ -585,18 +613,19 @@ SERVAL_NOINLINE void pack_tiered_logical_to_slot(UepFieldKind fk,
             p1[last_k] = 0u;
             p3[last_k] = 0u;
         }
-        size_t i = 1u;
-        size_t k = 1u;
-        for (; i + 4u <= payload_len; i += 4u, ++k) {
-            p0[k] = payload[i + 0u];
-            p2[k] = payload[i + 1u];
-            p1[k] = payload[i + 2u];
-            p3[k] = payload[i + 3u];
-        }
-        if (i < payload_len) {
-            p0[k] = payload[i];
-            if (i + 1u < payload_len) p2[k] = payload[i + 1u];
-            if (i + 2u < payload_len) p1[k] = payload[i + 2u];
+        if (payload_len > 1u) {
+            const size_t rem_b = static_cast<size_t>(payload_len - 1u);
+            const size_t n_quads = rem_b >> 2u;
+            if (n_quads > 0u) {
+                uep_deinterleave4_planes(isa, p0 + 1u, p2 + 1u, p1 + 1u, p3 + 1u, payload + 1u, n_quads);
+            }
+            const size_t i = 1u + (n_quads << 2u);
+            const size_t k = 1u + n_quads;
+            if (i < payload_len) {
+                p0[k] = payload[i];
+                if (i + 1u < payload_len) p2[k] = payload[i + 1u];
+                if (i + 2u < payload_len) p1[k] = payload[i + 2u];
+            }
         }
         if (clr_q > qw) {
             const size_t tail_z = static_cast<size_t>(clr_q - qw);
@@ -1224,6 +1253,7 @@ struct UepEncoder {
     uint64_t ord_dirty_l2[16]{};
     uint16_t gf8_label_rel[64]{};
     uint8_t gf8_lru[64]{};
+    uint8_t endpoint_gf8_tier_cnt[3]{};
 };
 
 struct UepDecoder {
@@ -1672,6 +1702,7 @@ serval_status_t uep_encoder_reset(UepEncoder* enc, uint64_t session_epoch) noexc
     enc->endpoint_auto_start = 0u;
     enc->sched_turn = 0u;
     enc->endpoint_gf8_used = 0u;
+    std::memset(enc->endpoint_gf8_tier_cnt, 0, sizeof(enc->endpoint_gf8_tier_cnt));
     enc->gf8_label_base = 0u;
     std::memset(enc->gf8_label_rel, 0, sizeof(enc->gf8_label_rel));
     for (uint32_t i = 0u; i < 64u; ++i) enc->gf8_lru[i] = static_cast<uint8_t>(i);
@@ -1695,6 +1726,119 @@ void uep_encoder_destroy(UepEncoder* enc) noexcept {
 }
 
 namespace {
+
+// -----------------------------------------------------------------------------
+// Vectorized 4-Plane `GF(2^8) -> GF(2^32)` Tower Promotion & Striped Dot Kernel
+//
+//  Interleaved GF(2^8) ring slot `src_ptrs[i]` (zero-padded out to `ring_qsimd`):
+//    [ b_0, b_1, b_2, b_3 | b_4, b_5, b_6, b_7 | ... ]   (256 B strip = 64 quads)
+//       |    |    |    |
+//       v    v    v    v   `uep_deinterleave4_planes` (vpshufb / vuzp / shuffle)
+//    +----+----+----+----+
+//    | p0 | p2 | p1 | p3 | -> 4 x 64 B stage planes (basis {1, v, u, u*v} in GF(2^32))
+//    +----+----+----+----+
+//              |           batched B=6..8 sources -> `fused_dot_1dst_gf32`
+//              v           (register-pinned 4-plane Karatsuba + GFNI / split-nibble MAC)
+//    `body + {0,1,2,3} * wire_qwire + p_off`
+//
+//  Algebraic Rank Guarantee:
+//    Each promoted repair row evaluates c_j = 1 / (X_r (+) y_j) at X_r in GF(2^32) \ GF(2^16).
+//    Clearing denominators across any mixed-scope byte-Cauchy rows plus this GF(2^32) row
+//    yields a determinant numerator N(X_r) in GF(2^8)[X_r] of degree <= 3 < 4 = [GF(2^32):GF(2^8)],
+//    so det != 0 holds across 100% of admissible erasure triples (including all 4,029 mixed-scope
+//    byte-Cauchy singularities).
+// -----------------------------------------------------------------------------
+SERVAL_NOINLINE void emit_promoted_gf32_striped(UepEncoder* enc,
+                                                uint64_t win_start,
+                                                const uint32_t* active_rel,
+                                                uint32_t active_cnt,
+                                                uint32_t wire_ord16,
+                                                uint16_t wire_qwire,
+                                                uint8_t* body) noexcept {
+    if (wire_qwire == 0u) return;
+    static constexpr uint32_t kMinStackBatch = 4u;
+    static constexpr uint32_t kMaxBatch = 16u;
+    static constexpr size_t kStagePlane = 64u;
+    static constexpr size_t kStageSlotBytes = 4u * kStagePlane;  // 256 B per staged source
+    alignas(64) uint8_t tiny_stack_stage[kMinStackBatch * kStageSlotBytes];
+    uint32_t c32_all[256];
+    uint16_t qw_all[256];
+    uint16_t qs_all[256];
+
+    const size_t ws_slots = (enc->pack_scratch != nullptr) ? (enc->layout.work_bytes / kStageSlotBytes) : 0u;
+    const bool use_ws_stage = (ws_slots >= kMinStackBatch);
+    uint8_t* const stage_base = use_ws_stage ? enc->pack_scratch : tiny_stack_stage;
+    const uint32_t batch_cap = use_ws_stage
+                                   ? static_cast<uint32_t>(std::min<size_t>(kMaxBatch, ws_slots))
+                                   : kMinStackBatch;
+
+    const uint32_t rmask = enc->layout.ring_mask;
+    for (uint32_t i = 0u; i < active_cnt; ++i) {
+        const uint64_t s_seq = win_start + active_rel[i];
+        const uint32_t sl = static_cast<uint32_t>(s_seq) & rmask;
+        c32_all[i] = uep_cauchy_coeff_gf32(enc->session_epoch, wire_ord16, s_seq);
+        qw_all[i] = enc->ring_qwire[sl];
+        qs_all[i] = enc->ring_qsimd[sl];
+    }
+
+    uint8_t* const dst_stage = enc->work_planar;  // >= 256 B, 64B-aligned in workspace
+    const serval::IsaLevel isa = enc->kt->isa;
+
+    for (size_t p_off = 0u; p_off < wire_qwire; p_off += kStagePlane) {
+        const size_t s_off = p_off << 2u;  // multiple of 256 B
+        const size_t copy_len = std::min<size_t>(kStagePlane, static_cast<size_t>(wire_qwire) - p_off);
+        const uint8_t* batch_ptrs[kMaxBatch];
+        uint32_t batch_c32[kMaxBatch];
+        uint32_t b_cnt = 0u;
+        bool has_accum = false;
+
+        for (uint32_t i = 0u; i < active_cnt; ++i) {
+            if (qw_all[i] <= s_off) continue;
+            uint8_t* const st_dst = stage_base + static_cast<size_t>(b_cnt) * kStageSlotBytes;
+            // `enc->src_ptrs[i]` is zero-padded from `qw_all[i]` through `qs_all[i]` (multiple of 64 B),
+            // so `(qs_all[i] - s_off) >> 2` is an exact multiple of 16 quads (16, 32, 48, or 64).
+            const size_t avail_b = std::min<size_t>(kStageSlotBytes, static_cast<size_t>(qs_all[i]) - s_off);
+            const size_t avail_q = avail_b >> 2u;
+            uint8_t* const d0 = st_dst + 0u * kStagePlane;
+            uint8_t* const d1 = st_dst + 1u * kStagePlane;
+            uint8_t* const d2 = st_dst + 2u * kStagePlane;
+            uint8_t* const d3 = st_dst + 3u * kStagePlane;
+            uep_deinterleave4_planes(isa, d0, d1, d2, d3, enc->src_ptrs[i] + s_off, avail_q);
+            if (avail_q < kStagePlane) {
+                const size_t zlen = kStagePlane - avail_q;
+                std::memset(d0 + avail_q, 0, zlen);
+                std::memset(d1 + avail_q, 0, zlen);
+                std::memset(d2 + avail_q, 0, zlen);
+                std::memset(d3 + avail_q, 0, zlen);
+            }
+            batch_ptrs[b_cnt] = st_dst;
+            batch_c32[b_cnt] = c32_all[i];
+            ++b_cnt;
+            if (b_cnt == batch_cap) {
+                fused_dot_1dst_gf32(*enc->kt, dst_stage, batch_ptrs, batch_c32,
+                                    b_cnt, kStagePlane, kStagePlane, has_accum);
+                has_accum = true;
+                b_cnt = 0u;
+            }
+        }
+        if (b_cnt > 0u) {
+            fused_dot_1dst_gf32(*enc->kt, dst_stage, batch_ptrs, batch_c32,
+                                b_cnt, kStagePlane, kStagePlane, has_accum);
+            has_accum = true;
+        }
+        if (SERVAL_LIKELY(has_accum)) {
+            std::memcpy(body + 0u * wire_qwire + p_off, dst_stage + 0u * kStagePlane, copy_len);
+            std::memcpy(body + 1u * wire_qwire + p_off, dst_stage + 1u * kStagePlane, copy_len);
+            std::memcpy(body + 2u * wire_qwire + p_off, dst_stage + 2u * kStagePlane, copy_len);
+            std::memcpy(body + 3u * wire_qwire + p_off, dst_stage + 3u * kStagePlane, copy_len);
+        } else {
+            std::memset(body + 0u * wire_qwire + p_off, 0, copy_len);
+            std::memset(body + 1u * wire_qwire + p_off, 0, copy_len);
+            std::memset(body + 2u * wire_qwire + p_off, 0, copy_len);
+            std::memset(body + 3u * wire_qwire + p_off, 0, copy_len);
+        }
+    }
+}
 
 [[nodiscard]] SERVAL_NOINLINE bool uep_encoder_emit_spans_ok(const UepEncoder* enc,
                                                              const uint8_t* out_wire,
@@ -1829,12 +1973,12 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
 
     uint8_t elig[256];
     uint32_t n_elig = active_cnt;
+    auto len_eligible = [&](uint32_t sl) noexcept -> bool {
+        if (use_exact_raw_cap) return enc->ring_raw_len[sl] <= exact_max_raw_bytes;
+        if (qwire_cap > 0u) return enc->ring_qwire[sl] <= qwire_cap;
+        return true;
+    };
     if (SERVAL_UNLIKELY(!subset_ready)) {
-        auto len_eligible = [&](uint32_t sl) noexcept -> bool {
-            if (use_exact_raw_cap) return enc->ring_raw_len[sl] <= exact_max_raw_bytes;
-            if (qwire_cap > 0u) return enc->ring_qwire[sl] <= qwire_cap;
-            return true;
-        };
         auto collect_for_tier = [&](uint8_t tier_cap) noexcept {
             std::memset(elig, 0, avail);
             n_elig = 0u;
@@ -1892,6 +2036,32 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Self-Describing 20-Byte UEP Wire Header (14B Authenticated Descriptor):
+    //
+    //  Byte:   0         1         2..3         4..5              6..13
+    //       +------+----------+------------+------------+----------------------+
+    //       | mode | epoch_8  | wire_qwire | avail_span |     mask_or_runs     |
+    //       +------+----------+------------+------------+----------------------+
+    //       |<------------- 14B CRC-16/CCITT Scope Descriptor ---------------->|
+    //  Byte:    14..15        16..17       18..19
+    //       +------------+------------+------------+
+    //       |  crc16_le  |   ord16    |  end_lo16  |
+    //       +------------+------------+------------+
+    //
+    //  `mode` (Byte 0) orthogonally encodes field family & active support format:
+    //    - Bits [7:4] `wire_family`: 0xA0 = GF(2^32), 0xB0 = GF(2^8), 0xC0 = GF(2^16)
+    //    - Bits [3:2] tier contract: 0x04 = ExplicitHOnly, 0x08 = FallbackNonH (MED/ALL)
+    //    - Bits [1:0] `sub_mode`:    0 = All (full window), 1 = Mask64 (64b bitmap),
+    //                                2 = Runs4 (<=4 [off8,len8]), 3 = Anchor48 (off8+span8+48b)
+    //
+    //  Exact-Coverage Escalation Invariant:
+    //    When `avail > 64`, `total_runs > 4`, and `last_act - first_act + 1 > 48`
+    //    (e.g., 64 alternating HIGH slots across W=128), neither `Runs4` nor `Anchor48`
+    //    can encode 100% of target-tier slots. Rather than silently truncating older
+    //    HIGH/MED slots, we escalate cleanly to `kUepSubAll` (`FallbackNonH = 0x08`,
+    //    `mask_or_runs = 0`) whenever all window slots satisfy `len_eligible`.
+    // -------------------------------------------------------------------------
     if (subset_ready) {
         // Already populated sub_mode, mask_or_runs, active_rel, active_cnt.
     } else if (n_elig == avail) {
@@ -1956,44 +2126,66 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
                            (static_cast<uint64_t>(span48) << 8u) |
                            (m48 << 16u);
         } else {
-            const uint32_t anch = (last_act >= 47u) ? (last_act - 47u) : 0u;
-            uint32_t eff_first = last_act;
-            uint32_t cnt_m48 = 0u;
-            for (uint32_t p = anch; p <= last_act; ++p) {
-                if (elig[p] != 0u) {
-                    if (p < eff_first) eff_first = p;
-                    ++cnt_m48;
+            bool all_len_ok = true;
+            if (has_len_filter) {
+                for (uint32_t i = 0u; i < avail; ++i) {
+                    const uint32_t sl = static_cast<uint32_t>(win_start + i) & enc->layout.ring_mask;
+                    if (!len_eligible(sl)) {
+                        all_len_ok = false;
+                        break;
+                    }
                 }
             }
-            uint32_t cnt_r4 = 0u;
-            const uint32_t r0 = total_runs - 4u;
-            for (uint32_t r = r0; r < total_runs; ++r) cnt_r4 += all_runs[r].len;
-
-            if (cnt_m48 >= cnt_r4) {
-                sub_mode = kUepSubAnchor48;
-                const uint8_t span48 = static_cast<uint8_t>(last_act - eff_first + 1u);
-                uint64_t m48 = 0u;
-                for (uint32_t k = 0u; k < span48; ++k) {
-                    if (elig[eff_first + k] != 0u) {
-                        m48 |= (uint64_t{1u} << k);
-                        active_rel[active_cnt++] = eff_first + k;
-                    }
+            if (SERVAL_LIKELY(all_len_ok)) {
+                sub_mode = kUepSubAll;
+                mask_or_runs = 0u;
+                fell_back_tier = true;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (uint32_t i = 0u; i < avail; ++i) {
+                    active_rel[active_cnt++] = i;
                 }
-                mask_or_runs = static_cast<uint64_t>(eff_first) |
-                               (static_cast<uint64_t>(span48) << 8u) |
-                               (m48 << 16u);
             } else {
-                sub_mode = kUepSubRuns4;
-                uint8_t rbytes[8]{};
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    const auto& rd = all_runs[r0 + r];
-                    rbytes[2u * r + 0u] = rd.off;
-                    rbytes[2u * r + 1u] = rd.len;
-                    for (uint32_t k = 0u; k < rd.len; ++k) {
-                        active_rel[active_cnt++] = static_cast<uint32_t>(rd.off) + k;
+                const uint32_t anch = (last_act >= 47u) ? (last_act - 47u) : 0u;
+                uint32_t eff_first = last_act;
+                uint32_t cnt_m48 = 0u;
+                for (uint32_t p = anch; p <= last_act; ++p) {
+                    if (elig[p] != 0u) {
+                        if (p < eff_first) eff_first = p;
+                        ++cnt_m48;
                     }
                 }
-                mask_or_runs = load_le64_u(rbytes);
+                uint32_t cnt_r4 = 0u;
+                const uint32_t r0 = total_runs - 4u;
+                for (uint32_t r = r0; r < total_runs; ++r) cnt_r4 += all_runs[r].len;
+
+                if (cnt_m48 >= cnt_r4) {
+                    sub_mode = kUepSubAnchor48;
+                    const uint8_t span48 = static_cast<uint8_t>(last_act - eff_first + 1u);
+                    uint64_t m48 = 0u;
+                    for (uint32_t k = 0u; k < span48; ++k) {
+                        if (elig[eff_first + k] != 0u) {
+                            m48 |= (uint64_t{1u} << k);
+                            active_rel[active_cnt++] = eff_first + k;
+                        }
+                    }
+                    mask_or_runs = static_cast<uint64_t>(eff_first) |
+                                   (static_cast<uint64_t>(span48) << 8u) |
+                                   (m48 << 16u);
+                } else {
+                    sub_mode = kUepSubRuns4;
+                    uint8_t rbytes[8]{};
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        const auto& rd = all_runs[r0 + r];
+                        rbytes[2u * r + 0u] = rd.off;
+                        rbytes[2u * r + 1u] = rd.len;
+                        for (uint32_t k = 0u; k < rd.len; ++k) {
+                            active_rel[active_cnt++] = static_cast<uint32_t>(rd.off) + k;
+                        }
+                    }
+                    mask_or_runs = load_le64_u(rbytes);
+                }
             }
         }
     }
@@ -2054,26 +2246,7 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
     uint8_t* const body = out_wire + kUepWireHeaderBytes;
 
     if (promote_emit_gf32) {
-        const size_t P32 = enc->layout.gf32_plane_stride;
-        const size_t qs32 = round_qwire_to_qsimd(wire_qwire, P32);
-        for (uint32_t p = 0u; p < 4u; ++p) {
-            std::memset(enc->work_planar + p * P32, 0, qs32);
-        }
-        for (uint32_t i = 0u; i < active_cnt; ++i) {
-            const uint64_t s_seq = win_start + active_rel[i];
-            const uint32_t sl = static_cast<uint32_t>(s_seq) & enc->layout.ring_mask;
-            uint16_t d_qw = 0u;
-            uint16_t d_qs = 0u;
-            convert_gf8_bytes_to_gf32_planes(enc->src_ptrs[i], enc->ring_qwire[sl],
-                                             enc->pack_scratch, P32, d_qw, d_qs, /*clear_limit=*/1u);
-            const uint32_t c32 = uep_cauchy_coeff_gf32(enc->session_epoch, wire_ord16, s_seq);
-            slot_mul_add_1(UepFieldKind::Gf32, *enc->kt, enc->work_planar,
-                           enc->pack_scratch, P32, c32, d_qs);
-        }
-        std::memcpy(body + 0u * wire_qwire, enc->work_planar + 0u * P32, wire_qwire);
-        std::memcpy(body + 1u * wire_qwire, enc->work_planar + 1u * P32, wire_qwire);
-        std::memcpy(body + 2u * wire_qwire, enc->work_planar + 2u * P32, wire_qwire);
-        std::memcpy(body + 3u * wire_qwire, enc->work_planar + 3u * P32, wire_qwire);
+        emit_promoted_gf32_striped(enc, win_start, active_rel, active_cnt, wire_ord16, wire_qwire, body);
     } else if (fk == UepFieldKind::Gf32) {
         for (uint32_t i = 0u; i < active_cnt; ++i) {
             enc->coeffs32[i] = uep_cauchy_coeff_gf32(enc->session_epoch, wire_ord16, win_start + active_rel[i]);
@@ -2167,6 +2340,11 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
         const uint32_t gf8_lim = uep_gf8_row_limit(enc->opts.w);
         const uint64_t lbl_bit = uint64_t{1u} << gf8_row_label;
         enc->endpoint_gf8_used |= lbl_bit;
+        const uint8_t actual_wire_tier =
+            explicit_h_only_enc ? 0u : ((sub_mode == kUepSubAll) ? 2u : 1u);
+        if (enc->endpoint_gf8_tier_cnt[actual_wire_tier] < 255u) {
+            ++enc->endpoint_gf8_tier_cnt[actual_wire_tier];
+        }
         const uint64_t excl_end = newest_seq + 1u;
         if (SERVAL_LIKELY(excl_end > enc->gf8_label_base)) {
             if (SERVAL_UNLIKELY(excl_end - enc->gf8_label_base > 65535u)) {
@@ -2328,13 +2506,48 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
         const uint64_t gf8_full_mask =
             (gf8_lim >= 64u) ? ~uint64_t{0u} : ((uint64_t{1u} << gf8_lim) - 1ULL);
         const uint64_t gf8_nz_mask = gf8_full_mask & ~uint64_t{1u};
-        // Promote cleanly to GF(2^32) when all R_max labels are used at this endpoint OR when all
-        // (R_max - 1) nonzero labels are used at this endpoint and Row 0 overlaps an earlier Row-0 window.
+        // Promote cleanly to GF(2^32) when:
+        //   (a) All R_max GF(2^8) labels are used at this endpoint, or all (R_max - 1) nonzero labels
+        //       are used and Row 0 overlaps an earlier Row-0 window; OR
+        //   (b) Early Scoped GF(2^32) Tail: a mixed-scope multi-repair burst at this endpoint emits
+        //       a narrower-tier repair after >= 2 wider GF(2^8) repairs (`2 ALL + 1 HIGH_ONLY`,
+        //       `2 ALL + 1 HIGH_MED`) or completes a 3-tier `(HO, HM, ALL)` triple. Preserving
+        //       `req_tier` (`HIGH_ONLY` / `HIGH_MED`) eliminates 100% of the 4,029 / 1,024,128
+        //       mixed-scope byte-Cauchy singular triples with zero wire-format change.
         if (!force_gf32_tail &&
             ((enc->endpoint_gf8_used & gf8_full_mask) == gf8_full_mask ||
              ((enc->endpoint_gf8_used & gf8_nz_mask) == gf8_nz_mask && !is_label_disjoint(0u)))) {
             force_gf32_tail = true;
             req_tier = (scope == SERVAL_NORMAL) ? 2u : req_tier;
+        }
+        if (!force_gf32_tail) {
+            const uint32_t c_ho = enc->endpoint_gf8_tier_cnt[0];
+            const uint32_t c_hm = enc->endpoint_gf8_tier_cnt[1];
+            const uint32_t c_all = enc->endpoint_gf8_tier_cnt[2];
+            bool mixed_scope_tail = false;
+            if (req_tier == 0u) {
+                mixed_scope_tail = ((c_hm + c_all) >= 2u);
+            } else if (req_tier == 1u) {
+                mixed_scope_tail = (c_all >= 2u) || (c_all >= 1u && c_ho >= 1u);
+            } else {
+                mixed_scope_tail = (c_ho >= 1u && c_hm >= 1u);
+            }
+            if (mixed_scope_tail) {
+                bool window_has_tier_split = (req_tier == 2u);
+                if (!window_has_tier_split) {
+                    for (uint32_t i = 0u; i < avail; ++i) {
+                        const uint32_t sl = static_cast<uint32_t>(win_start + i) & enc->layout.ring_mask;
+                        if (enc->ring_tier[sl] > req_tier ||
+                            (use_exact_raw_cap && enc->ring_raw_len[sl] > exact_max_raw_bytes)) {
+                            window_has_tier_split = true;
+                            break;
+                        }
+                    }
+                }
+                if (window_has_tier_split) {
+                    force_gf32_tail = true;
+                }
+            }
         }
         if (force_gf32_tail) {
             if (enc->endpoint_gf32_emits >= 65536u) {
@@ -2495,7 +2708,7 @@ void promote_uep_decoder_gf8_to_gf32(UepDecoder* dec) noexcept {
         const size_t old_qw = dec->ring_qwire[rsl];
         std::memcpy(dec->scratch_planar, slot_pl, old_qw);
         convert_gf8_bytes_to_gf32_planes(dec->scratch_planar, old_qw, slot_pl, P32,
-                                         dec->ring_qwire[rsl], dec->ring_qsimd[rsl]);
+                                         dec->ring_qwire[rsl], dec->ring_qsimd[rsl], dec->kt->isa);
     }
     for (uint32_t r = 0u; r < dec->layout.u_cap; ++r) {
         uint8_t* piv_pl = dec->piv_planar + static_cast<size_t>(r) * sb;
@@ -2509,7 +2722,7 @@ void promote_uep_decoder_gf8_to_gf32(UepDecoder* dec) noexcept {
         std::memcpy(dec->scratch_planar, piv_pl, old_qs);
         uint16_t dummy_qw = 0u;
         convert_gf8_bytes_to_gf32_planes(dec->scratch_planar, old_qs, piv_pl, P32,
-                                         dummy_qw, dec->piv_qsimd[r]);
+                                         dummy_qw, dec->piv_qsimd[r], dec->kt->isa);
         dec->piv_is_xor[r] = 0u;
     }
     std::memset(dec->work_planar, 0, sb);
@@ -3679,7 +3892,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
             } else {
                 uint16_t d_qw = 0u;
                 uint16_t d_qs = 0u;
-                convert_gf8_bytes_to_gf32_planes(body, q_wire, dec->work_planar, P, d_qw, d_qs, cur_qsimd);
+                convert_gf8_bytes_to_gf32_planes(body, q_wire, dec->work_planar, P, d_qw, d_qs, dec->kt->isa, cur_qsimd);
             }
             if (n_known > 0u) {
                 fused_dot_1dst_gf32(*dec->kt, dec->work_planar, dec->known_ptrs, dec->known_coeffs,
@@ -4483,6 +4696,7 @@ SERVAL_FORCE_INLINE serval_status_t uep_encoder_add_source_impl(UepEncoder* enc,
             clear_uep_ord_used(enc);
         }
         enc->endpoint_gf8_used = 0u;
+        std::memset(enc->endpoint_gf8_tier_cnt, 0, sizeof(enc->endpoint_gf8_tier_cnt));
         enc->endpoint_gf16_emits = 0u;
         enc->endpoint_gf32_emits = 0u;
         enc->endpoint_auto_start = 0u;

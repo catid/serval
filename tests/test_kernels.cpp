@@ -592,6 +592,71 @@ void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& is
     std::printf("[PASS] R2 misaligned spans, NR=8 matmul, cnt={0,1,2,31,32,33}, and B1-06 empty-cache zero-fill\n");
 }
 
+static void test_stream_deinterleave4_isas(const std::vector<IsaLevel>& isas) {
+    static constexpr size_t kQuads[] = {
+        0u, 1u, 2u, 3u, 4u, 7u, 15u, 16u, 17u, 31u, 32u, 33u,
+        47u, 48u, 49u, 63u, 64u, 65u, 96u, 127u, 128u, 129u, 353u
+    };
+    std::vector<uint8_t> src_buf(4u * 360u + 16u);
+    for (size_t i = 0u; i < src_buf.size(); ++i) {
+        src_buf[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 3u));
+    }
+    for (size_t nq : kQuads) {
+        for (size_t mis = 0u; mis < 4u; ++mis) {
+            const uint8_t* const src = src_buf.data() + mis;
+            std::vector<uint8_t> r0(nq + 8u, 0xA5u), r1(nq + 8u, 0xA5u), r2(nq + 8u, 0xA5u), r3(nq + 8u, 0xA5u);
+            stream_deinterleave4_scalar(r0.data() + mis, r1.data() + mis, r2.data() + mis, r3.data() + mis, src, nq);
+            for (size_t k = 0u; k < nq; ++k) {
+                CHECK(r0[mis + k] == src[4u * k + 0u]);
+                CHECK(r1[mis + k] == src[4u * k + 1u]);
+                CHECK(r2[mis + k] == src[4u * k + 2u]);
+                CHECK(r3[mis + k] == src[4u * k + 3u]);
+            }
+            for (IsaLevel isa : isas) {
+                std::vector<uint8_t> g0(nq + 8u, 0xA5u), g1(nq + 8u, 0xA5u), g2(nq + 8u, 0xA5u), g3(nq + 8u, 0xA5u);
+                if (isa == IsaLevel::Scalar) {
+                    stream_deinterleave4_scalar(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+                else if (isa == IsaLevel::WasmSimd128) {
+                    stream_deinterleave4_wasm_simd128(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+                else if (isa == IsaLevel::Avx512 || isa == IsaLevel::Avx512Gfni) {
+                    stream_deinterleave4_avx512(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+                else if (isa == IsaLevel::Avx2 || isa == IsaLevel::Avx2Gfni) {
+                    stream_deinterleave4_avx2(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+                else if (isa == IsaLevel::Avx128) {
+                    stream_deinterleave4_avx128(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#endif
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+                else if (isa == IsaLevel::Ssse3) {
+                    stream_deinterleave4_ssse3(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#endif
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+                else if (isa == IsaLevel::Neon) {
+                    stream_deinterleave4_neon(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+#endif
+                else {
+                    stream_deinterleave4_scalar(g0.data() + mis, g1.data() + mis, g2.data() + mis, g3.data() + mis, src, nq);
+                }
+                CHECK(g0 == r0 && g1 == r1 && g2 == r2 && g3 == r3);
+            }
+        }
+    }
+    std::printf("[PASS] stream_deinterleave4 differential parity across all supported ISAs & misaligned tails\n");
+}
+
 int main() {
 #if defined(SERVAL_HAS_NEON_KERNELS)
     CHECK(isa_supported(IsaLevel::Neon) == serval::detail::arm64_has(serval::detail::NeonV80));
@@ -627,6 +692,7 @@ int main() {
     test_9_slot_kernel_table(isas);
     test_19_v2_stream_dispatch_leaves(isas);
     test_r2_misaligned_tails_nr8_and_zero_cache(isas);
+    test_stream_deinterleave4_isas(isas);
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_ENABLE_TEST_HOOKS)
     if (isa_supported(IsaLevel::Neon)) {
         const std::vector<IsaLevel> neon_only = {IsaLevel::Scalar, IsaLevel::Neon};
