@@ -4007,6 +4007,312 @@ static inline void impl_stream_mul_add_gf32_1src(uint8_t* const* dsts, uint32_t 
 }
 
 template <typename Ops>
+static inline void impl_stream_uep_gf8_to_gf32_dot_1dst(
+    uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8,
+    const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride,
+    size_t dst_qwire, bool accumulate) noexcept {
+    if (dst_qwire == 0u) return;
+    const size_t ps = dst_plane_stride;
+    const size_t ps2 = ps * 2u;
+    const size_t ps3 = ps * 3u;
+    if (cnt == 0u) {
+        if (!accumulate) {
+            vec_zero_range<Ops>(dst, dst_qwire);
+            vec_zero_range<Ops>(dst + ps, dst_qwire);
+            vec_zero_range<Ops>(dst + ps2, dst_qwire);
+            vec_zero_range<Ops>(dst + ps3, dst_qwire);
+        }
+        return;
+    }
+
+    using V = typename Ops::Vec;
+    static constexpr size_t kSrcSpan = 4u * Ops::kW;
+
+    if constexpr (!(Ops::kLargeRegFile && Ops::kHasMaskedTail)) {
+        // 16-reg ISAs (AVX2, AVX-128, SSSE3, WASM SIMD128): 4-vector L1 tile with k-outer
+        // 3-subpass hoisted LUTs (<= 13/16 regs per subpass -> 0 spills, 4x fewer LUT loads!).
+        static constexpr size_t kTileV = 4u;
+        static constexpr size_t kTileB = kTileV * Ops::kW;
+        Tw32Entry tws[32];
+        uint16_t qss[32];
+        uint32_t idx_map[32];
+
+        for (uint32_t i0 = 0u; i0 < cnt; i0 += 32u) {
+            const uint32_t n_raw = (cnt - i0 > 32u) ? 32u : (cnt - i0);
+            const bool acc_sub = accumulate || (i0 > 0u);
+            uint32_t n_act = 0u;
+            for (uint32_t k = 0u; k < n_raw; ++k) {
+                const uint32_t c = coeffs[i0 + k];
+                if (c == 0u) continue;
+                tws[n_act] = make_tw32_rt(c);
+                qss[n_act] = src_qsimd8[i0 + k];
+                idx_map[n_act] = i0 + k;
+                ++n_act;
+            }
+            if (n_act == 0u) {
+                if (!acc_sub) {
+                    vec_zero_range<Ops>(dst, dst_qwire);
+                    vec_zero_range<Ops>(dst + ps, dst_qwire);
+                    vec_zero_range<Ops>(dst + ps2, dst_qwire);
+                    vec_zero_range<Ops>(dst + ps3, dst_qwire);
+                }
+                continue;
+            }
+
+            alignas(64) uint8_t acc_tile[4u * kTileB];
+            alignas(64) uint8_t s_tile[4u * kTileB];
+
+            for (size_t p_off = 0u; p_off < dst_qwire; p_off += kTileB) {
+                const size_t tile_q = (dst_qwire - p_off >= kTileB) ? kTileB : (dst_qwire - p_off);
+                const size_t n_vecs = (tile_q + Ops::kW - 1u) / Ops::kW;
+                const bool full_tile = (tile_q == kTileB);
+
+                if (acc_sub && full_tile) {
+                    vec_copy_range<Ops>(acc_tile + 0u * kTileB, dst + p_off, kTileB);
+                    vec_copy_range<Ops>(acc_tile + 1u * kTileB, dst + ps + p_off, kTileB);
+                    vec_copy_range<Ops>(acc_tile + 2u * kTileB, dst + ps2 + p_off, kTileB);
+                    vec_copy_range<Ops>(acc_tile + 3u * kTileB, dst + ps3 + p_off, kTileB);
+                } else {
+                    const size_t zbytes = n_vecs * Ops::kW;
+                    vec_zero_range<Ops>(acc_tile + 0u * kTileB, zbytes);
+                    vec_zero_range<Ops>(acc_tile + 1u * kTileB, zbytes);
+                    vec_zero_range<Ops>(acc_tile + 2u * kTileB, zbytes);
+                    vec_zero_range<Ops>(acc_tile + 3u * kTileB, zbytes);
+                }
+
+                for (uint32_t k = 0u; k < n_act; ++k) {
+                    const size_t qs_k = qss[k];
+                    const size_t s_base = p_off << 2u;
+                    if (qs_k <= s_base) continue;
+                    const uint8_t* const sp_base = srcs[idx_map[k]];
+                    const size_t avail_s = qs_k - s_base;
+                    const size_t k_vecs = ((avail_s + kSrcSpan - 1u) / kSrcSpan < n_vecs)
+                                              ? ((avail_s + kSrcSpan - 1u) / kSrcSpan)
+                                              : n_vecs;
+
+                    for (size_t v = 0u; v < k_vecs; ++v) {
+                        const size_t s_off = s_base + v * kSrcSpan;
+                        const size_t rem_s = qs_k - s_off;
+                        alignas(64) uint8_t src_pad[kSrcSpan];
+                        const uint8_t* sp_eff = sp_base + s_off;
+                        if (SERVAL_UNLIKELY(rem_s < kSrcSpan)) {
+                            vec_zero_range<Ops>(src_pad, kSrcSpan);
+                            vec_copy_range<Ops>(src_pad, sp_eff, rem_s);
+                            sp_eff = src_pad;
+                        }
+                        alignas(64) uint8_t tmp4[kSrcSpan];
+                        Ops::deinterleave4_store(tmp4, sp_eff);
+                        const size_t vo = v * Ops::kW;
+                        V d0 = Ops::loadu(tmp4 + 0u * Ops::kW);
+                        V d1 = Ops::loadu(tmp4 + 1u * Ops::kW);
+                        V d2 = Ops::loadu(tmp4 + 2u * Ops::kW);
+                        V d3 = Ops::loadu(tmp4 + 3u * Ops::kW);
+                        nibble_vec_fence2(d0, d1);
+                        nibble_vec_fence2(d2, d3);
+                        Ops::storeu(s_tile + 0u * kTileB + vo, d0);
+                        Ops::storeu(s_tile + 1u * kTileB + vo, d1);
+                        Ops::storeu(s_tile + 2u * kTileB + vo, d2);
+                        Ops::storeu(s_tile + 3u * kTileB + vo, d3);
+                    }
+
+                    const Tw32Entry* twp = &tws[k];
+                    uint8_t* ap = acc_tile;
+                    uint8_t* stp = s_tile;
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
+#endif
+                    {
+                        const auto l0 = lut_of<Ops>(twp->k[0]);
+                        const auto l1 = lut_of<Ops>(twp->k[1]);
+                        const auto l2 = lut_of<Ops>(twp->k[2]);
+                        for (size_t v = 0u; v < k_vecs; ++v) {
+#if defined(__GNUC__) || defined(__clang__)
+                            asm volatile("" : "+r"(v));
+#endif
+                            const size_t vo = v * Ops::kW;
+                            const V v0 = Ops::loadu(stp + 0u * kTileB + vo);
+                            V m = Ops::mul_split(Ops::split(v0), l0);
+                            nibble_vec_fence(m);
+                            const V v1 = Ops::loadu(stp + 2u * kTileB + vo);
+                            V v01 = Ops::vxor(v0, v1);
+                            const V p0 = Ops::madd_split(m, Ops::split(v1), l1);
+                            Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), p0));
+                            Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), p0));
+                            nibble_vec_fence2(m, v01);
+                            const V p1 = Ops::madd_split(m, Ops::split(v01), l2);
+                            Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), p1));
+                            Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), p1));
+                        }
+                    }
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
+#endif
+                    {
+                        const auto l3 = lut_of<Ops>(twp->k[3]);
+                        const auto l4 = lut_of<Ops>(twp->k[4]);
+                        const auto l5 = lut_of<Ops>(twp->k[5]);
+                        for (size_t v = 0u; v < k_vecs; ++v) {
+#if defined(__GNUC__) || defined(__clang__)
+                            asm volatile("" : "+r"(v));
+#endif
+                            const size_t vo = v * Ops::kW;
+                            const V v2 = Ops::loadu(stp + 1u * kTileB + vo);
+                            Ops::storeu(stp + 0u * kTileB + vo, Ops::vxor(Ops::loadu(stp + 0u * kTileB + vo), v2));
+                            V m = Ops::mul_split(Ops::split(v2), l3);
+                            nibble_vec_fence(m);
+                            const V v3 = Ops::loadu(stp + 3u * kTileB + vo);
+                            Ops::storeu(stp + 2u * kTileB + vo, Ops::vxor(Ops::loadu(stp + 2u * kTileB + vo), v3));
+                            V v23 = Ops::vxor(v2, v3);
+                            const V q0 = Ops::madd_split(m, Ops::split(v3), l4);
+                            Ops::storeu(ap + 0u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 0u * kTileB + vo), q0));
+                            nibble_vec_fence2(m, v23);
+                            const V q1 = Ops::madd_split(m, Ops::split(v23), l5);
+                            Ops::storeu(ap + 2u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 2u * kTileB + vo), q1));
+                        }
+                    }
+#if defined(__GNUC__) || defined(__clang__)
+                    asm volatile("" : "+r"(twp), "+r"(ap), "+r"(stp) : : "memory");
+#endif
+                    {
+                        const auto l6 = lut_of<Ops>(twp->k[6]);
+                        const auto l7 = lut_of<Ops>(twp->k[7]);
+                        const auto l8 = lut_of<Ops>(twp->k[8]);
+                        for (size_t v = 0u; v < k_vecs; ++v) {
+#if defined(__GNUC__) || defined(__clang__)
+                            asm volatile("" : "+r"(v));
+#endif
+                            const size_t vo = v * Ops::kW;
+                            const V u0 = Ops::loadu(stp + 0u * kTileB + vo);
+                            V m = Ops::mul_split(Ops::split(u0), l6);
+                            nibble_vec_fence(m);
+                            const V u1 = Ops::loadu(stp + 2u * kTileB + vo);
+                            V u01 = Ops::vxor(u0, u1);
+                            const V r0 = Ops::madd_split(m, Ops::split(u1), l7);
+                            Ops::storeu(ap + 1u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 1u * kTileB + vo), r0));
+                            nibble_vec_fence2(m, u01);
+                            const V r1 = Ops::madd_split(m, Ops::split(u01), l8);
+                            Ops::storeu(ap + 3u * kTileB + vo, Ops::vxor(Ops::loadu(ap + 3u * kTileB + vo), r1));
+                        }
+                    }
+                }
+
+                if (full_tile) {
+                    vec_copy_range<Ops>(dst + p_off, acc_tile + 0u * kTileB, kTileB);
+                    vec_copy_range<Ops>(dst + ps + p_off, acc_tile + 1u * kTileB, kTileB);
+                    vec_copy_range<Ops>(dst + ps2 + p_off, acc_tile + 2u * kTileB, kTileB);
+                    vec_copy_range<Ops>(dst + ps3 + p_off, acc_tile + 3u * kTileB, kTileB);
+                } else if (acc_sub) {
+                    vec_xor_range<Ops>(dst + p_off, acc_tile + 0u * kTileB, tile_q);
+                    vec_xor_range<Ops>(dst + ps + p_off, acc_tile + 1u * kTileB, tile_q);
+                    vec_xor_range<Ops>(dst + ps2 + p_off, acc_tile + 2u * kTileB, tile_q);
+                    vec_xor_range<Ops>(dst + ps3 + p_off, acc_tile + 3u * kTileB, tile_q);
+                } else {
+                    vec_copy_range<Ops>(dst + p_off, acc_tile + 0u * kTileB, tile_q);
+                    vec_copy_range<Ops>(dst + ps + p_off, acc_tile + 1u * kTileB, tile_q);
+                    vec_copy_range<Ops>(dst + ps2 + p_off, acc_tile + 2u * kTileB, tile_q);
+                    vec_copy_range<Ops>(dst + ps3 + p_off, acc_tile + 3u * kTileB, tile_q);
+                }
+            }
+        }
+        return;
+    } else {
+
+    for (uint32_t i0 = 0u; i0 < cnt; i0 += 32u) {
+        const uint32_t n_sub = (cnt - i0 > 32u) ? 32u : (cnt - i0);
+        const bool acc_sub = accumulate || (i0 > 0u);
+        Tw32Entry tws[32];
+        uint16_t qss[32];
+        bool nonzero[32];
+        for (uint32_t k = 0u; k < n_sub; ++k) {
+            const uint32_t c = coeffs[i0 + k];
+            nonzero[k] = (c != 0u);
+            qss[k] = src_qsimd8[i0 + k];
+            if (c != 0u) tws[k] = make_tw32_rt(c);
+        }
+
+        for (size_t p_off = 0u; p_off < dst_qwire; p_off += Ops::kW) {
+            const bool full_out = (p_off + Ops::kW <= dst_qwire);
+            const size_t rem_q = full_out ? Ops::kW : (dst_qwire - p_off);
+            const size_t s_off = p_off << 2u;
+
+            V y0, y2, y1, y3;
+            if (full_out) {
+                y0 = acc_sub ? Ops::loadu(dst + p_off) : Ops::zero();
+                y2 = acc_sub ? Ops::loadu(dst + ps + p_off) : Ops::zero();
+                y1 = acc_sub ? Ops::loadu(dst + ps2 + p_off) : Ops::zero();
+                y3 = acc_sub ? Ops::loadu(dst + ps3 + p_off) : Ops::zero();
+            } else {
+                const auto mk = Ops::tail_mask(rem_q);
+                y0 = acc_sub ? Ops::maskz_loadu(mk, dst + p_off) : Ops::zero();
+                y2 = acc_sub ? Ops::maskz_loadu(mk, dst + ps + p_off) : Ops::zero();
+                y1 = acc_sub ? Ops::maskz_loadu(mk, dst + ps2 + p_off) : Ops::zero();
+                y3 = acc_sub ? Ops::maskz_loadu(mk, dst + ps3 + p_off) : Ops::zero();
+            }
+
+            for (uint32_t k = 0u; k < n_sub; ++k) {
+                const size_t qs_k = qss[k];
+                if (!nonzero[k] || qs_k <= s_off) continue;
+                const uint8_t* const sp = srcs[i0 + k] + s_off;
+                const size_t rem_s = qs_k - s_off;
+                alignas(64) uint8_t src_pad[kSrcSpan];
+                const uint8_t* sp_eff = sp;
+                if (SERVAL_UNLIKELY(rem_s < kSrcSpan)) {
+                    const V z = Ops::zero();
+                    Ops::storeu(src_pad + 0u * Ops::kW, z);
+                    Ops::storeu(src_pad + 1u * Ops::kW, z);
+                    Ops::storeu(src_pad + 2u * Ops::kW, z);
+                    Ops::storeu(src_pad + 3u * Ops::kW, z);
+                    vec_copy_range<Ops>(src_pad, sp, rem_s);
+                    sp_eff = src_pad;
+                }
+                V v0, v2, v1, v3;
+                Ops::deinterleave4_vecs(sp_eff, v0, v2, v1, v3);
+                const Tw32Entry& tw = tws[k];
+                {
+                    const auto s0 = Ops::split(v0);
+                    const auto s1 = Ops::split(v1);
+                    const V m = Ops::mul_split(s0, lut_streamed_of<Ops>(tw.k[0]));
+                    const V p0 = Ops::madd_split(m, s1, lut_streamed_of<Ops>(tw.k[1]));
+                    y0 = Ops::vxor(y0, p0);
+                    y2 = Ops::vxor(y2, p0);
+                    const V p1 = Ops::madd_split(m, Ops::split_xor(s0, s1), lut_streamed_of<Ops>(tw.k[2]));
+                    y1 = Ops::vxor(y1, p1);
+                    y3 = Ops::vxor(y3, p1);
+                }
+                {
+                    const auto s2 = Ops::split(v2);
+                    const auto s3 = Ops::split(v3);
+                    const V m = Ops::mul_split(s2, lut_streamed_of<Ops>(tw.k[3]));
+                    y0 = Ops::madd_split(Ops::vxor(y0, m), s3, lut_streamed_of<Ops>(tw.k[4]));
+                    y1 = Ops::madd_split(Ops::vxor(y1, m), Ops::split_xor(s2, s3), lut_streamed_of<Ops>(tw.k[5]));
+                }
+                {
+                    const auto u0 = Ops::split(Ops::vxor(v0, v2));
+                    const auto u1 = Ops::split(Ops::vxor(v1, v3));
+                    const V m = Ops::mul_split(u0, lut_streamed_of<Ops>(tw.k[6]));
+                    y2 = Ops::madd_split(Ops::vxor(y2, m), u1, lut_streamed_of<Ops>(tw.k[7]));
+                    y3 = Ops::madd_split(Ops::vxor(y3, m), Ops::split_xor(u0, u1), lut_streamed_of<Ops>(tw.k[8]));
+                }
+            }
+
+            if (full_out) {
+                Ops::storeu(dst + p_off, y0);
+                Ops::storeu(dst + ps + p_off, y2);
+                Ops::storeu(dst + ps2 + p_off, y1);
+                Ops::storeu(dst + ps3 + p_off, y3);
+            } else {
+                const auto mk = Ops::tail_mask(rem_q);
+                Ops::mask_storeu(dst + p_off, mk, y0);
+                Ops::mask_storeu(dst + ps + p_off, mk, y2);
+                Ops::mask_storeu(dst + ps2 + p_off, mk, y1);
+                Ops::mask_storeu(dst + ps3 + p_off, mk, y3);
+            }
+        }
+    }
+    }
+}
+
+template <typename Ops>
 static inline void impl_stream_uep_dot_gf32_1dst(uint8_t* dst, const uint8_t* const* srcs,
                                                  const uint32_t* coeffs, uint32_t cnt,
                                                  size_t plane_stride, size_t q_simd,

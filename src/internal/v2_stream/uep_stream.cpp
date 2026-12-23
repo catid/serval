@@ -313,6 +313,54 @@ alignas(64) inline constexpr UepCrc16Table kUepCrc16Tbl = make_uep_crc16_table()
     return serval::gf32_inv_log(x_r ^ y_s);
 }
 
+// Constant-high-16-bit hoisted GF(2^32) Cauchy row evaluator:
+// x_r has bit 31 == 1 while y_s = (s_seq & 0x7FFFFFFF) has bit 31 == 0, so
+// a1 = (x_r ^ y_s) >> 16 always has bit 15 == 1 (nonzero) and stays constant
+// across consecutive packet sequences that share (s_seq >> 16).
+struct UepGf32CauchyInvHoist {
+    const serval::Gf16LogExpTables& tbl;
+    uint32_t x_r;
+    uint16_t log_beta;
+    uint16_t prev_a1;
+    uint16_t prev_log_a1;
+    uint16_t prev_t1;
+
+    explicit UepGf32CauchyInvHoist(uint32_t xr) noexcept
+        : tbl(serval::gf16_log_exp_tables()),
+          x_r(xr),
+          log_beta(tbl.log_table[serval::kTower32Beta]),
+          prev_a1(0u),
+          prev_log_a1(0u),
+          prev_t1(0u) {}
+
+    [[nodiscard]] SERVAL_FORCE_INLINE uint32_t eval_seq(uint64_t s_seq) noexcept {
+        const uint32_t z = x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu);
+        const uint16_t a0 = serval::gf32_lo16(z);
+        const uint16_t a1 = serval::gf32_hi16(z);
+        if (SERVAL_UNLIKELY(a1 != prev_a1)) {
+            prev_a1 = a1;
+            prev_log_a1 = tbl.log_table[a1];
+            const uint16_t a1_sq = serval::gf16_square(a1);
+            prev_t1 = tbl.exp_table[static_cast<uint32_t>(log_beta) +
+                                    static_cast<uint32_t>(tbl.log_table[a1_sq])];
+        }
+        const uint16_t s = static_cast<uint16_t>(a0 ^ a1);
+        const uint16_t t0 = (a0 == 0u || s == 0u)
+            ? uint16_t{0u}
+            : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[a0]) +
+                            static_cast<uint32_t>(tbl.log_table[s])];
+        const uint16_t norm = static_cast<uint16_t>(t0 ^ prev_t1);
+        const uint32_t log_inv_n =
+            serval::kMod65535 - static_cast<uint32_t>(tbl.log_table[norm]);
+        const uint16_t r0 = (s == 0u)
+            ? uint16_t{0u}
+            : tbl.exp_table[static_cast<uint32_t>(tbl.log_table[s]) + log_inv_n];
+        const uint16_t r1 =
+            tbl.exp_table[static_cast<uint32_t>(prev_log_a1) + log_inv_n];
+        return serval::gf32_pack(r0, r1);
+    }
+};
+
 [[nodiscard]] inline uint16_t uep_cauchy_coeff_gf16(uint64_t session_epoch,
                                                     uint32_t ord31,
                                                     uint64_t source_seq) noexcept {
@@ -1143,7 +1191,6 @@ struct EncLayout {
     size_t gf32_plane_stride = 0u;
     size_t slot_bytes = 0u;
     size_t work_bytes = 0u;
-    size_t off_pack_scratch = 0u;
     uint32_t ring_cap = 0u;
     uint32_t ring_mask = 0u;
     size_t off_planar = 0u;
@@ -1249,7 +1296,6 @@ struct UepEncoder {
 
     uint8_t* ring_planar = nullptr;
     uint8_t* work_planar = nullptr;
-    uint8_t* pack_scratch = nullptr;
     uint16_t* ring_qwire = nullptr;
     uint16_t* ring_qsimd = nullptr;
     uint16_t* ring_raw_len = nullptr;
@@ -1386,11 +1432,6 @@ namespace {
     size_t sz = 0u;
     if (!checked_mul_sz(out.ring_cap, out.slot_bytes, sz) || !bump(sz, out.off_planar)) return false;
     if (!bump(out.work_bytes, out.off_work)) return false;
-    if (out.fk == UepFieldKind::Gf8Cauchy) {
-        if (!bump(out.work_bytes, out.off_pack_scratch)) return false;
-    } else {
-        out.off_pack_scratch = 0u;
-    }
     auto bump8 = [&](size_t bytes, size_t& off_out) noexcept -> bool {
         size_t rem = cur & 7u;
         if (rem != 0u && !checked_add_sz(cur, 8u - rem, cur)) return false;
@@ -1615,9 +1656,6 @@ serval_status_t uep_encoder_create(const InternalStreamOptions* opts,
     enc->ring_planar = start_trivial_array<uint8_t>(base + lay.off_planar,
                                                     static_cast<size_t>(lay.ring_cap) * lay.slot_bytes);
     enc->work_planar = start_trivial_array<uint8_t>(base + lay.off_work, lay.work_bytes);
-    enc->pack_scratch = (lay.off_pack_scratch != 0u)
-                            ? start_trivial_array<uint8_t>(base + lay.off_pack_scratch, lay.work_bytes)
-                            : nullptr;
     enc->ring_qwire = start_trivial_array<uint16_t>(base + lay.off_qwire, lay.ring_cap);
     enc->ring_qsimd = start_trivial_array<uint16_t>(base + lay.off_qsimd, lay.ring_cap);
     enc->ring_raw_len = start_trivial_array<uint16_t>(base + lay.off_raw_len, lay.ring_cap);
@@ -1770,90 +1808,82 @@ SERVAL_NOINLINE void fused_dot_1dst_gf8_slots_to_gf32(const serval::KernelTable&
                                                       uint32_t cnt,
                                                       size_t dst_plane_stride,
                                                       size_t dst_qwire,
-                                                      bool accumulate,
-                                                      uint8_t* ws_scratch,
-                                                      size_t ws_scratch_bytes,
-                                                      uint8_t* dst_bounce) noexcept {
+                                                      bool accumulate) noexcept {
     if (dst_qwire == 0u) return;
-#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
-    if (kt.isa == serval::IsaLevel::Avx512Gfni) {
-        stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
+    const serval::IsaLevel isa = kt.isa;
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+    if (isa == serval::IsaLevel::WasmSimd128) {
+        stream_uep_gf8_to_gf32_dot_1dst_wasm_simd128(
+            dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+        return;
+    }
+    stream_uep_gf8_to_gf32_dot_1dst_scalar(
+        dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+#else
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON_SHA3_KERNELS) || defined(SERVAL_SWIFTPM_BUILD))
+    if (isa == serval::IsaLevel::Neon && serval::detail::arm64_has_sha3()) {
+        stream_uep_gf8_to_gf32_dot_1dst_neon_sha3(
             dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
         return;
     }
 #endif
-    static constexpr uint32_t kMinStackBatch = 4u;
-    static constexpr uint32_t kMaxBatch = 16u;
-    static constexpr size_t kStagePlane = 128u;
-    static constexpr size_t kStageSlotBytes = 4u * kStagePlane;  // 512 B per staged source
-    alignas(64) uint8_t tiny_stack_stage[kMinStackBatch * kStageSlotBytes];
-    alignas(64) uint8_t local_bounce[kStageSlotBytes];
-
-    const size_t ws_slots = (ws_scratch != nullptr) ? (ws_scratch_bytes / kStageSlotBytes) : 0u;
-    const bool use_ws_stage = (ws_slots >= kMinStackBatch);
-    uint8_t* const stage_base = use_ws_stage ? ws_scratch : tiny_stack_stage;
-    const uint32_t batch_cap = use_ws_stage
-                                   ? static_cast<uint32_t>(std::min<size_t>(kMaxBatch, ws_slots))
-                                   : kMinStackBatch;
-    uint8_t* const bounce = (dst_bounce != nullptr) ? dst_bounce : local_bounce;
-    const serval::IsaLevel isa = kt.isa;
-
-    for (size_t p_off = 0u; p_off < dst_qwire; p_off += kStagePlane) {
-        const size_t s_off = p_off << 2u;
-        const size_t copy_len = std::min<size_t>(kStagePlane, dst_qwire - p_off);
-        const uint8_t* batch_ptrs[kMaxBatch];
-        uint32_t batch_c32[kMaxBatch];
-        uint32_t b_cnt = 0u;
-        bool has_accum = false;
-
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            if (coeffs[i] == 0u || src_qsimd8[i] <= s_off) continue;
-            uint8_t* const st_dst = stage_base + static_cast<size_t>(b_cnt) * kStageSlotBytes;
-            const size_t avail_b = std::min<size_t>(kStageSlotBytes, static_cast<size_t>(src_qsimd8[i]) - s_off);
-            const size_t avail_q = avail_b >> 2u;
-            uint8_t* const d0 = st_dst + 0u * kStagePlane;
-            uint8_t* const d1 = st_dst + 1u * kStagePlane;
-            uint8_t* const d2 = st_dst + 2u * kStagePlane;
-            uint8_t* const d3 = st_dst + 3u * kStagePlane;
-            uep_deinterleave4_planes(isa, d0, d1, d2, d3, srcs[i] + s_off, avail_q);
-            if (avail_q < kStagePlane) {
-                const size_t zlen = kStagePlane - avail_q;
-                std::memset(d0 + avail_q, 0, zlen);
-                std::memset(d1 + avail_q, 0, zlen);
-                std::memset(d2 + avail_q, 0, zlen);
-                std::memset(d3 + avail_q, 0, zlen);
-            }
-            batch_ptrs[b_cnt] = st_dst;
-            batch_c32[b_cnt] = coeffs[i];
-            ++b_cnt;
-            if (b_cnt == batch_cap) {
-                fused_dot_1dst_gf32(kt, bounce, batch_ptrs, batch_c32,
-                                    b_cnt, kStagePlane, kStagePlane, has_accum);
-                has_accum = true;
-                b_cnt = 0u;
-            }
-        }
-        if (b_cnt > 0u) {
-            fused_dot_1dst_gf32(kt, bounce, batch_ptrs, batch_c32,
-                                b_cnt, kStagePlane, kStagePlane, has_accum);
-            has_accum = true;
-        }
-        if (has_accum) {
-            for (uint32_t pl = 0u; pl < 4u; ++pl) {
-                uint8_t* dp = dst + static_cast<size_t>(pl) * dst_plane_stride + p_off;
-                const uint8_t* sp = bounce + static_cast<size_t>(pl) * kStagePlane;
-                if (accumulate) {
-                    kt.xor_buf(dp, sp, copy_len);
-                } else {
-                    std::memcpy(dp, sp, copy_len);
-                }
-            }
-        } else if (!accumulate) {
-            for (uint32_t pl = 0u; pl < 4u; ++pl) {
-                std::memset(dst + static_cast<size_t>(pl) * dst_plane_stride + p_off, 0, copy_len);
-            }
-        }
+    switch (isa) {
+        case serval::IsaLevel::Avx512Gfni:
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
+            stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Avx512:
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+            stream_uep_gf8_to_gf32_dot_1dst_avx512(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Avx2Gfni:
+#if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
+            stream_uep_gf8_to_gf32_dot_1dst_avx2_gfni(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Avx2:
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+            stream_uep_gf8_to_gf32_dot_1dst_avx2(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Avx128:
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+            stream_uep_gf8_to_gf32_dot_1dst_avx128(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Ssse3:
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+            stream_uep_gf8_to_gf32_dot_1dst_ssse3(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Neon:
+#if defined(SERVAL_HAS_NEON_KERNELS) || (defined(SERVAL_SWIFTPM_BUILD) && (defined(__aarch64__) || defined(_M_ARM64)))
+            stream_uep_gf8_to_gf32_dot_1dst_neon(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
+#endif
+            [[fallthrough]];
+        case serval::IsaLevel::Scalar:
+        default:
+            stream_uep_gf8_to_gf32_dot_1dst_scalar(
+                dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+            return;
     }
+#endif
 }
 
 SERVAL_NOINLINE void emit_promoted_gf32_striped(UepEncoder* enc,
@@ -1867,16 +1897,15 @@ SERVAL_NOINLINE void emit_promoted_gf32_striped(UepEncoder* enc,
     uint32_t c32_all[256];
     uint16_t qs_all[256];
     const uint32_t rmask = enc->layout.ring_mask;
-    const uint32_t x_r = uep_cauchy_x_r_impl(enc->session_epoch, wire_ord16);
+    UepGf32CauchyInvHoist inv_h(uep_cauchy_x_r_impl(enc->session_epoch, wire_ord16));
     for (uint32_t i = 0u; i < active_cnt; ++i) {
         const uint64_t s_seq = win_start + active_rel[i];
         const uint32_t sl = static_cast<uint32_t>(s_seq) & rmask;
-        c32_all[i] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+        c32_all[i] = inv_h.eval_seq(s_seq);
         qs_all[i] = enc->ring_qsimd[sl];
     }
     fused_dot_1dst_gf8_slots_to_gf32(*enc->kt, body, enc->src_ptrs, qs_all, c32_all,
-                                     active_cnt, wire_qwire, wire_qwire, /*accumulate=*/false,
-                                     enc->pack_scratch, enc->layout.work_bytes, enc->work_planar);
+                                     active_cnt, wire_qwire, wire_qwire, /*accumulate=*/false);
 }
 
 [[nodiscard]] SERVAL_NOINLINE bool uep_encoder_emit_spans_ok(const UepEncoder* enc,
@@ -2287,10 +2316,10 @@ serval_status_t uep_encoder_emit_core(UepEncoder* enc,
     if (promote_emit_gf32) {
         emit_promoted_gf32_striped(enc, win_start, active_rel, active_cnt, wire_ord16, wire_qwire, body);
     } else if (fk == UepFieldKind::Gf32) {
-        const uint32_t x_r = uep_cauchy_x_r_impl(enc->session_epoch, wire_ord16);
+        UepGf32CauchyInvHoist inv_h(uep_cauchy_x_r_impl(enc->session_epoch, wire_ord16));
         for (uint32_t i = 0u; i < active_cnt; ++i) {
             const uint64_t s_seq = win_start + active_rel[i];
-            enc->coeffs32[i] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+            enc->coeffs32[i] = inv_h.eval_seq(s_seq);
         }
         fused_dot_1dst_gf32(*enc->kt, enc->work_planar, enc->src_ptrs, enc->coeffs32,
                             active_cnt, P, q_simd, /*accumulate=*/false);
@@ -2564,7 +2593,7 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
         const uint64_t gf8_full_mask =
             (gf8_lim >= 64u) ? ~uint64_t{0u} : ((uint64_t{1u} << gf8_lim) - 1ULL);
         const uint64_t gf8_nz_mask = gf8_full_mask & ~uint64_t{1u};
-        uint64_t gf8_valid_row_mask = gf8_full_mask;
+        bool lazy_picked_gf8_3rd = false;
         // Promote cleanly to GF(2^32) when:
         //   (a) All R_max GF(2^8) labels are used at this endpoint, or all (R_max - 1) nonzero labels
         //       are used and Row 0 overlaps an earlier Row-0 window; OR
@@ -2629,8 +2658,8 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
                                                            : enc->endpoint_gf8_prev_lbl[1];
                             const uint8_t a2 = (pt0 < pt1) ? enc->endpoint_gf8_prev_lbl[1]
                                                            : enc->endpoint_gf8_prev_lbl[0];
-                            uint8_t u_nar[16];
-                            uint8_t u_dif[48];
+                            uint8_t col_nar[16];
+                            uint64_t u_dif_bits[4]{};
                             uint32_t n_nar = 0u;
                             uint32_t n_dif = 0u;
                             bool nar_overflow = false;
@@ -2642,108 +2671,124 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
                                 if (tr > t_wid) continue;
                                 uint32_t col = base_col + i;
                                 if (col >= 192u) col -= 192u;
-                                const uint8_t u_coord = static_cast<uint8_t>(192u ^ col);
                                 if (tr <= t_nar) {
                                     if (n_nar >= 16u) {
                                         nar_overflow = true;
                                         break;
                                     }
-                                    u_nar[n_nar++] = u_coord;
+                                    col_nar[n_nar++] = static_cast<uint8_t>(col);
                                 } else {
-                                    u_dif[n_dif++] = u_coord;
+                                    const uint8_t u_coord = static_cast<uint8_t>(192u ^ col);
+                                    u_dif_bits[u_coord >> 6u] |= (uint64_t{1u} << (u_coord & 63u));
+                                    ++n_dif;
                                 }
                             }
                             if (!nar_overflow) {
-                                uint64_t forb_mask = 0ULL;
-                                bool forb_all = false;
-                                if (n_nar >= 2u && n_dif >= 1u) {
+                                uint8_t c1[16];
+                                uint8_t c2[16];
+                                const uint8_t* const crow1 = kNormCauchy64x192.c[a1 & 63u].data();
+                                const uint8_t* const crow2 = kNormCauchy64x192.c[a2 & 63u].data();
+                                for (uint32_t p = 0u; p < n_nar; ++p) {
+                                    c1[p] = crow1[col_nar[p]];
+                                    if (a2 != 0u) c2[p] = crow2[col_nar[p]];
+                                }
+                                auto is_cand_safe = [&](uint32_t b) noexcept -> bool {
+                                    if (n_nar < 2u || n_dif == 0u) return true;
+                                    const uint8_t* const crow_b = kNormCauchy64x192.c[b & 63u].data();
+                                    uint8_t cb[16];
+                                    for (uint32_t p = 0u; p < n_nar; ++p) {
+                                        cb[p] = crow_b[col_nar[p]];
+                                    }
                                     if (a2 == 0u) {
-                                        for (uint32_t p = 0u; p < n_nar && !forb_all; ++p) {
-                                            const uint8_t u1 = u_nar[p];
+                                        for (uint32_t p = 0u; p < n_nar; ++p) {
+                                            const uint8_t c1p = c1[p];
+                                            const uint8_t cbp = cb[p];
                                             for (uint32_t q = p + 1u; q < n_nar; ++q) {
-                                                const uint8_t u2 = u_nar[q];
-                                                const uint8_t u12 = gf8_mul_fast_const(u1, u2);
-                                                const uint8_t au12 = gf8_mul_fast_const(a1, u12);
-                                                const uint8_t t12 =
-                                                    u12 ^ gf8_mul_fast_const(a1, static_cast<uint8_t>(u1 ^ u2));
-                                                for (uint32_t r = 0u; r < n_dif; ++r) {
-                                                    const uint8_t u3 = u_dif[r];
-                                                    const uint8_t cb2 = gf8_mul_fast_const(a1, u3) ^ u12;
-                                                    const uint8_t q0 = gf8_mul_fast_const(u3, t12) ^ au12;
-                                                    if (SERVAL_UNLIKELY(cb2 == 0u)) {
-                                                        if (q0 == 0u) {
-                                                            forb_all = true;
-                                                            break;
-                                                        }
-                                                    } else {
-                                                        const uint8_t bf =
-                                                            gf8_mul_fast_const(q0, kGf8Inv.inv[cb2]);
-                                                        if (bf < 64u) {
-                                                            forb_mask |= (uint64_t{1u} << bf);
-                                                        }
+                                                const uint8_t e12 = gf8_mul_fast_const(c1p, cb[q]) ^
+                                                                    gf8_mul_fast_const(c1[q], cbp);
+                                                const uint8_t den = static_cast<uint8_t>((c1p ^ c1[q]) ^ e12);
+                                                const uint8_t num =
+                                                    gf8_mul_fast_const(static_cast<uint8_t>(b), e12);
+                                                if (SERVAL_UNLIKELY(den == 0u)) {
+                                                    if (num == 0u) return false;
+                                                } else {
+                                                    const uint8_t u3f =
+                                                        gf8_mul_fast_const(num, kGf8Inv.inv[den]);
+                                                    if (((u_dif_bits[u3f >> 6u] >> (u3f & 63u)) & 1ULL) != 0ULL) {
+                                                        return false;
                                                     }
                                                 }
-                                                if (forb_all) break;
                                             }
                                         }
                                     } else {
-                                        auto eval_c = [](uint8_t lbl, uint8_t u) noexcept -> uint8_t {
-                                            return (lbl == 0u)
-                                                       ? uint8_t{1u}
-                                                       : gf8_mul_fast_const(
-                                                             u, kGf8Inv.inv[static_cast<uint8_t>(u ^ lbl)]);
-                                        };
-                                        for (uint32_t p = 0u; p < n_nar && !forb_all; ++p) {
-                                            const uint8_t u1 = u_nar[p];
-                                            const uint8_t c11 = eval_c(a1, u1);
-                                            const uint8_t c21 = eval_c(a2, u1);
+                                        for (uint32_t p = 0u; p < n_nar; ++p) {
+                                            const uint8_t c1p = c1[p];
+                                            const uint8_t c2p = c2[p];
+                                            const uint8_t cbp = cb[p];
                                             for (uint32_t q = p + 1u; q < n_nar; ++q) {
-                                                const uint8_t u2 = u_nar[q];
-                                                const uint8_t c12 = eval_c(a1, u2);
-                                                const uint8_t c22 = eval_c(a2, u2);
-                                                const uint8_t d12 =
-                                                    gf8_mul_fast_const(c11, c22) ^ gf8_mul_fast_const(c12, c21);
-                                                const uint8_t c1_u21 =
-                                                    gf8_mul_fast_const(c11, u2) ^ gf8_mul_fast_const(c12, u1);
-                                                const uint8_t u1_xor_u2 = static_cast<uint8_t>(u1 ^ u2);
-                                                for (uint32_t r = 0u; r < n_dif; ++r) {
-                                                    const uint8_t u3 = u_dif[r];
-                                                    const uint8_t c23 = eval_c(a2, u3);
-                                                    if (d12 == gf8_mul_fast_const(c23, static_cast<uint8_t>(c11 ^ c12))) {
-                                                        forb_mask |= 1ULL;
-                                                    }
-                                                    const uint8_t cb2 =
-                                                        gf8_mul_fast_const(d12, u3) ^ gf8_mul_fast_const(c23, c1_u21);
-                                                    const uint8_t inner1 =
-                                                        gf8_mul_fast_const(c11, gf8_mul_fast_const(u2, static_cast<uint8_t>(u1 ^ u3))) ^
-                                                        gf8_mul_fast_const(c12, gf8_mul_fast_const(u1, static_cast<uint8_t>(u2 ^ u3)));
-                                                    const uint8_t cb1 =
-                                                        gf8_mul_fast_const(d12, gf8_mul_fast_const(u3, u1_xor_u2)) ^
-                                                        gf8_mul_fast_const(c23, inner1);
-                                                    const uint8_t q0 = cb1 ^ gf8_mul_fast_const(cb2, a2);
-                                                    if (SERVAL_UNLIKELY(cb2 == 0u)) {
-                                                        if (q0 == 0u) {
-                                                            forb_all = true;
-                                                            break;
-                                                        }
-                                                    } else {
-                                                        const uint8_t bf =
-                                                            gf8_mul_fast_const(q0, kGf8Inv.inv[cb2]);
-                                                        if (bf < 64u) {
-                                                            forb_mask |= (uint64_t{1u} << bf);
-                                                        }
+                                                const uint8_t d12 = gf8_mul_fast_const(c1p, c2[q]) ^
+                                                                    gf8_mul_fast_const(c1[q], c2p);
+                                                const uint8_t e12 = gf8_mul_fast_const(c1p, cb[q]) ^
+                                                                    gf8_mul_fast_const(c1[q], cbp);
+                                                const uint8_t den = static_cast<uint8_t>(d12 ^ e12);
+                                                const uint8_t num =
+                                                    gf8_mul_fast_const(a2, d12) ^
+                                                    ((b == 0u)
+                                                         ? uint8_t{0u}
+                                                         : gf8_mul_fast_const(static_cast<uint8_t>(b), e12));
+                                                if (SERVAL_UNLIKELY(den == 0u)) {
+                                                    if (num == 0u) return false;
+                                                } else {
+                                                    const uint8_t u3f =
+                                                        gf8_mul_fast_const(num, kGf8Inv.inv[den]);
+                                                    if (((u_dif_bits[u3f >> 6u] >> (u3f & 63u)) & 1ULL) != 0ULL) {
+                                                        return false;
                                                     }
                                                 }
-                                                if (forb_all) break;
+                                            }
+                                        }
+                                    }
+                                    return true;
+                                };
+                                // Lazy O(1) bitset test in exact LRU preference order (req_tier == t_wid > 0
+                                // guarantees eff_multi_tier == true, stopping at the very first safe row!).
+                                uint64_t skip_mask = enc->endpoint_gf8_used;
+                                uint32_t chosen = 64u;
+                                if ((skip_mask & 1ULL) == 0ULL && is_label_disjoint(0u)) {
+                                    skip_mask |= 1ULL;
+                                    if (is_cand_safe(0u)) chosen = 0u;
+                                }
+                                if (chosen == 64u) {
+                                    for (uint32_t idx = 0u; idx < 64u; ++idx) {
+                                        const uint32_t cand = enc->gf8_lru[idx];
+                                        const uint64_t cbit = (uint64_t{1u} << cand);
+                                        if ((skip_mask & cbit) == 0ULL && is_label_disjoint(cand)) {
+                                            skip_mask |= cbit;
+                                            if (is_cand_safe(cand)) {
+                                                chosen = cand;
+                                                break;
                                             }
                                         }
                                     }
                                 }
-                                const uint64_t cand_mask =
-                                    forb_all ? 0ULL : (gf8_full_mask & ~enc->endpoint_gf8_used & ~forb_mask);
-                                if (cand_mask != 0ULL) {
-                                    gf8_valid_row_mask = cand_mask;
+                                if (chosen == 64u) {
+                                    for (uint32_t idx = 0u; idx < 64u; ++idx) {
+                                        const uint32_t cand = enc->gf8_lru[idx];
+                                        const uint64_t cbit = (uint64_t{1u} << cand);
+                                        if ((skip_mask & cbit) == 0ULL) {
+                                            skip_mask |= cbit;
+                                            if (is_cand_safe(cand)) {
+                                                chosen = cand;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (chosen < 64u) {
+                                    chosen_gf8_row = chosen;
+                                    ord31 = chosen;
                                     found_safe_gf8_3rd = true;
+                                    lazy_picked_gf8_3rd = true;
                                 }
                             }
                         }
@@ -2765,7 +2810,7 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
                 *out_written = 0u;
                 return SERVAL_STATUS_EXHAUSTED;
             }
-        } else {
+        } else if (!lazy_picked_gf8_3rd) {
             bool eff_multi_tier = (req_tier > 0u);
             if (!eff_multi_tier && scope == SERVAL_NORMAL) {
                 bool any_h = false;
@@ -2784,8 +2829,7 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
             //   2. Strictly disjoint unused label in exact LRU emission order (deferring Row 0 on
             //      HIGH-only requests while nonzero disjoint labels remain).
             //   3. Globally least-recently-emitted unused label across ALL 0..(gf8_lim-1).
-            if (eff_multi_tier && ((gf8_valid_row_mask & 1ULL) != 0ULL) &&
-                (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
+            if (eff_multi_tier && (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
                 chosen_gf8_row = 0u;
             } else {
                 uint32_t chosen = gf8_lim;
@@ -2793,15 +2837,12 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
                     const uint32_t cand = enc->gf8_lru[idx];
                     if (!eff_multi_tier && cand == 0u) continue;
                     const uint64_t cbit = (uint64_t{1u} << cand);
-                    if ((gf8_valid_row_mask & cbit) != 0ULL &&
-                        (enc->endpoint_gf8_used & cbit) == 0ULL &&
-                        is_label_disjoint(cand)) {
+                    if ((enc->endpoint_gf8_used & cbit) == 0ULL && is_label_disjoint(cand)) {
                         chosen = cand;
                         break;
                     }
                 }
                 if (chosen == gf8_lim && !eff_multi_tier &&
-                    ((gf8_valid_row_mask & 1ULL) != 0ULL) &&
                     (enc->endpoint_gf8_used & 1ULL) == 0ULL && is_label_disjoint(0u)) {
                     chosen = 0u;
                 }
@@ -2809,8 +2850,7 @@ serval_status_t uep_encoder_emit_request_impl(UepEncoder* enc,
                     for (uint32_t idx = 0u; idx < gf8_lim; ++idx) {
                         const uint32_t cand = enc->gf8_lru[idx];
                         const uint64_t cbit = (uint64_t{1u} << cand);
-                        if ((gf8_valid_row_mask & cbit) != 0ULL &&
-                            (enc->endpoint_gf8_used & cbit) == 0ULL) {
+                        if ((enc->endpoint_gf8_used & cbit) == 0ULL) {
                             chosen = cand;
                             break;
                         }
@@ -4118,14 +4158,12 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
     if (wire_fk == UepFieldKind::Gf32) {
         const uint32_t tot_eval = n_known + n_unk;
         if (tot_eval > 0u) {
-            const uint32_t x_r = uep_cauchy_x_r_impl(dec->session_epoch, ord31 & 0xFFFFu);
+            UepGf32CauchyInvHoist inv_h(uep_cauchy_x_r_impl(dec->session_epoch, ord31 & 0xFFFFu));
             for (uint32_t k = 0u; k < n_known; ++k) {
-                const uint64_t s_seq = dec->active_seqs[known_pos[k]];
-                dec->known_coeffs[k] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+                dec->known_coeffs[k] = inv_h.eval_seq(dec->active_seqs[known_pos[k]]);
             }
             for (uint32_t u = 0u; u < n_unk; ++u) {
-                const uint64_t s_seq = dec->unk_seqs[u];
-                dec->unk_coeffs[u] = serval::gf32_inv_log(x_r ^ static_cast<uint32_t>(s_seq & 0x7FFFFFFFu));
+                dec->unk_coeffs[u] = inv_h.eval_seq(dec->unk_seqs[u]);
             }
         }
     } else {
@@ -4204,8 +4242,7 @@ serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                     }
                     fused_dot_1dst_gf8_slots_to_gf32(
                         *dec->kt, dec->work_planar, dec->known_ptrs, kqs8, dec->known_coeffs,
-                        n_known, P, cur_qsimd, /*accumulate=*/true,
-                        dec->scratch_planar, dec->layout.slot_bytes, nullptr);
+                        n_known, P, cur_qsimd, /*accumulate=*/true);
                 } else {
                     fused_dot_1dst_gf32(*dec->kt, dec->work_planar, dec->known_ptrs, dec->known_coeffs,
                                         n_known, P, cur_qsimd, /*accumulate=*/true);

@@ -4447,7 +4447,107 @@ int main() {
             std::free(eb);
             std::free(db);
         }
-        std::printf("[PASS] Tri-Audit core regressions (TA-S02, TA-S03 15 perms + xISA, TA-S04, TA-S17, TA-S21, TA-S23, R2-002)\n");
+        // 8. Multi-Strip Variable-Length Cross-ISA GF(2^8)->GF(2^32) Promotion Parity (S <= 1200 B,
+        //    wire_qwire = 301 B): exercises 128 B dual-ZMM + 45 B masked tail, 32 B YMM + 13 B XMM tail,
+        //    4-vec hoisted-LUT L1 tile + 13 B tail, ARM64 PMULL.P8 + 13 B tail, WASM SIMD128, and Scalar
+        //    across BOTH encode (accumulate=false) and E=4 mixed-field decode (accumulate=true).
+        {
+            static constexpr uint16_t kVarLens[24] = {
+                1200, 1197, 1188,  912, 1200,   19,
+                1196, 1180,  777, 1176, 1084,  333,
+                1192, 1164, 1200, 1148, 1040,   63,
+                1184, 1152, 1200, 1120,  676,    1,
+            };
+            static constexpr serval_isa_t kAllIsas[] = {
+                SERVAL_SCALAR, SERVAL_NEON, SERVAL_SSSE3, SERVAL_AVX128,
+                SERVAL_AVX2, SERVAL_AVX2_GFNI, SERVAL_AVX512, SERVAL_AVX512_GFNI,
+                SERVAL_WASM_SIMD128,
+            };
+            std::vector<std::vector<uint8_t>> vpkts(24);
+            for (uint32_t i = 0u; i < 24u; ++i) {
+                vpkts[i].resize(kVarLens[i]);
+                for (size_t b = 0u; b < vpkts[i].size(); ++b) {
+                    vpkts[i][b] = static_cast<uint8_t>((i * 157u + b * 29u) ^ 0xA5u);
+                }
+            }
+            std::array<std::vector<uint8_t>, 4> ref_rep{};
+            bool have_ref = false;
+            for (serval_isa_t isa_req : kAllIsas) {
+                serval_stream_params_t params{};
+                serval_stream_params_default(&params);
+                params.epoch = 0x7304ULL;
+                params.window_packets = 128u;
+                params.max_packet_bytes = 1200u;
+                params.mode = SERVAL_MODE_PRIORITY_8;
+                params.framing = SERVAL_VARLEN;
+                serval_decoder_limits_t lims{};
+                serval_decoder_limits_default(&lims);
+                lims.isa = isa_req;
+                serval_plan_t plan{};
+                if (serval_plan(&params, &lims, &plan) != SERVAL_OK) continue;
+                void* eb = alloc_aligned64(plan.encoder_workspace_bytes);
+                void* db = alloc_aligned64(plan.decoder_workspace_bytes);
+                serval_encoder_t* enc = nullptr;
+                serval_decoder_t* dec = nullptr;
+                if (serval_encoder_create(&params, isa_req, eb, plan.encoder_workspace_bytes, &enc) != SERVAL_OK) {
+                    std::free(eb);
+                    std::free(db);
+                    continue;
+                }
+                CHECK(serval_decoder_create(&params, &lims, db, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+                for (uint32_t i = 0u; i < 24u; ++i) {
+                    const serval_priority_t pr = (i < 6u) ? SERVAL_HIGH : ((i < 18u) ? SERVAL_MED : SERVAL_LOW);
+                    CHECK(serval_encoder_add_source(enc, vpkts[i].data(), vpkts[i].size(), pr, nullptr) == SERVAL_OK);
+                }
+                std::array<std::vector<uint8_t>, 4> cur_rep{};
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    cur_rep[r].resize(1500u);
+                    serval_request_t req{};
+                    req.scope = (r == 0u) ? SERVAL_HIGH_ONLY : SERVAL_ALL;
+                    req.span = 24u;
+                    serval_frame_t fr{};
+                    CHECK(serval_encoder_emit_repair(enc, &req, cur_rep[r].data(), cur_rep[r].size(), &fr) == SERVAL_OK);
+                    cur_rep[r].resize(fr.bytes);
+                    if (r < 3u) {
+                        CHECK((cur_rep[r][0] & 0xF0u) == 0xB0u);
+                    } else {
+                        CHECK((cur_rep[r][0] & 0xF0u) == 0xA0u);
+                    }
+                }
+                if (!have_ref) {
+                    ref_rep = cur_rep;
+                    have_ref = true;
+                } else {
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        CHECK(cur_rep[r] == ref_rep[r]);
+                    }
+                }
+                // Drop 4 packets (2 HIGH + 1 MED + 1 LOW: {1, 5, 11, 23}) so r=3 GF(2^32) row is actively eliminated against 20 known GF(2^8) slots!
+                for (uint32_t i = 0u; i < 24u; ++i) {
+                    if (i == 1u || i == 5u || i == 11u || i == 23u) continue;
+                    const serval_priority_t pr = (i < 6u) ? SERVAL_HIGH : ((i < 18u) ? SERVAL_MED : SERVAL_LOW);
+                    CHECK(serval_decoder_add_source(dec, i, vpkts[i].data(), vpkts[i].size(), pr) == SERVAL_OK);
+                }
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    CHECK(serval_decoder_add_repair(dec, cur_rep[r].data(), cur_rep[r].size()) == SERVAL_OK);
+                }
+                uint32_t got = 0u;
+                std::vector<uint8_t> out(1500u);
+                serval_packet_t pkt{};
+                while (serval_decoder_pop_recovered(dec, out.data(), out.size(), &pkt) == SERVAL_OK) {
+                    CHECK(pkt.seq < 24u && pkt.bytes == vpkts[pkt.seq].size());
+                    CHECK(std::memcmp(out.data(), vpkts[pkt.seq].data(), pkt.bytes) == 0);
+                    ++got;
+                }
+                CHECK(got == 4u);
+                serval_encoder_destroy(enc);
+                serval_decoder_destroy(dec);
+                std::free(eb);
+                std::free(db);
+            }
+            CHECK(have_ref);
+        }
+        std::printf("[PASS] Tri-Audit core regressions (TA-S02, TA-S03 15 perms + multi-strip xISA, TA-S04, TA-S17, TA-S21, TA-S23, R2-002)\n");
     };
     test_tri_audit_core_regressions();
     std::printf("ALL STREAM TESTS PASSED!\n");

@@ -364,7 +364,65 @@ function runHostileContractSuite(simdMod, scalarMod) {
       dec.destroy();
     }
   }
-  console.log("  [PASS] Hostile WASM Contract Suite (ABI/d.ts parity, pre-write bounds, post-destroy, aliasing, memory.grow, unaligned S)");
+  // (f) Multi-strip PRIORITY_8 (K=24, h=6, R=4, S=1200, wire_qwire=301) GF(2^8)->GF(2^32) promotion parity
+  {
+    const varLens = [
+      1200, 1197, 1188,  912, 1200,   19,
+      1196, 1180,  777, 1176, 1084,  333,
+      1192, 1164, 1200, 1148, 1040,   63,
+      1184, 1152, 1200, 1120,  676,    1,
+    ];
+    const p8 = {
+      epoch: 0x7304n,
+      windowPackets: 128,
+      maxPacketBytes: 1200,
+      mode: SERVAL_MODE.PRIORITY_8,
+      framing: SERVAL_FRAMING.VARLEN,
+    };
+    const eSimd = simdMod.createEncoder(p8, SERVAL_ISA.WASM_SIMD128, 8);
+    const eScal = scalarMod.createEncoder(p8, SERVAL_ISA.SCALAR, 8);
+    const dSimd = simdMod.createDecoder(p8, { isa: SERVAL_ISA.WASM_SIMD128 }, 8);
+    const dScal = scalarMod.createDecoder(p8, { isa: SERVAL_ISA.SCALAR }, 8);
+    const pkts = varLens.map((len, idx) => {
+      const u = new Uint8Array(len);
+      for (let b = 0; b < len; b++) u[b] = ((idx * 157 + b * 29) ^ 0xa5) & 0xff;
+      return u;
+    });
+    for (let i = 0; i < 24; i++) {
+      const pr = i < 6 ? SERVAL_PRIORITY.HIGH : (i < 18 ? SERVAL_PRIORITY.MED : SERVAL_PRIORITY.LOW);
+      eSimd.addSource(pkts[i], pr);
+      eScal.addSource(pkts[i], pr);
+    }
+    const reps = [];
+    for (let r = 0; r < 4; r++) {
+      const req = { scope: r === 0 ? 1 : 3, span: 24 };
+      const rS = eSimd.emitRepairCopy(req);
+      const rC = eScal.emitRepairCopy(req);
+      assertBytesEqual(rS.wire, rC.wire, `WASM PRIORITY_8 promoted parity r=${r}`);
+      assert.equal(rS.wire[0] & 0xf0, r < 3 ? 0xb0 : 0xa0);
+      reps.push(rS.wire);
+    }
+    const drops = new Set([1, 5, 11, 23]);
+    for (let i = 0; i < 24; i++) {
+      if (drops.has(i)) continue;
+      const pr = i < 6 ? SERVAL_PRIORITY.HIGH : (i < 18 ? SERVAL_PRIORITY.MED : SERVAL_PRIORITY.LOW);
+      assert.equal(dSimd.addSource(BigInt(i), pkts[i], pr), SERVAL_STATUS.OK);
+      assert.equal(dScal.addSource(BigInt(i), pkts[i], pr), SERVAL_STATUS.OK);
+    }
+    for (let r = 0; r < 4; r++) {
+      assert.equal(dSimd.addRepair(reps[r]), SERVAL_STATUS.OK);
+      assert.equal(dScal.addRepair(reps[r]), SERVAL_STATUS.OK);
+    }
+    for (let k = 0; k < 4; k++) {
+      const a = dSimd.popRecoveredCopy();
+      const b = dScal.popRecoveredCopy();
+      assert.ok(a && b && a.seq === b.seq);
+      assertBytesEqual(a.payload, pkts[Number(a.seq)], "WASM SIMD128 promoted decode");
+      assertBytesEqual(b.payload, pkts[Number(b.seq)], "WASM Scalar promoted decode");
+    }
+    eSimd.destroy(); eScal.destroy(); dSimd.destroy(); dScal.destroy();
+  }
+  console.log("  [PASS] Hostile WASM Contract Suite (ABI/d.ts parity, pre-write bounds, post-destroy, aliasing, memory.grow, unaligned S, PRIORITY_8 GF32 promotion)");
 }
 
 function verifyStreamingParity(simdMod, scalarMod, cfg) {

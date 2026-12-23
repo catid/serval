@@ -14,6 +14,20 @@ struct WasmStreamOps : WasmNibbleOps {
     static constexpr uint32_t kLanes16 = 1u;
     static constexpr bool kLargeRegFile = false;
     static constexpr bool kHasMaskedTail = false;
+    static SERVAL_FORCE_INLINE void deinterleave4_store(uint8_t* dst4, const uint8_t* s) noexcept {
+        const v128_t a = wasm_v128_load(s + 0u);
+        const v128_t b = wasm_v128_load(s + 16u);
+        const v128_t c = wasm_v128_load(s + 32u);
+        const v128_t d = wasm_v128_load(s + 48u);
+        const v128_t ev01 = wasm_i8x16_shuffle(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const v128_t od01 = wasm_i8x16_shuffle(a, b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        const v128_t ev23 = wasm_i8x16_shuffle(c, d, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const v128_t od23 = wasm_i8x16_shuffle(c, d, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        wasm_v128_store(dst4 + 0u, wasm_i8x16_shuffle(ev01, ev23, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30));
+        wasm_v128_store(dst4 + 16u, wasm_i8x16_shuffle(od01, od23, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30));
+        wasm_v128_store(dst4 + 32u, wasm_i8x16_shuffle(ev01, ev23, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+        wasm_v128_store(dst4 + 48u, wasm_i8x16_shuffle(od01, od23, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+    }
 
     static SERVAL_FORCE_INLINE Lut load_lut_streamed(const uint8_t* lo, const uint8_t* hi) noexcept {
         return load_lut(lo, hi);
@@ -156,6 +170,14 @@ void stream_uep_dot_gf32_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* s
                                            uint32_t cnt, size_t plane_stride, size_t q_simd,
                                            bool accumulate) noexcept {
     impl_stream_uep_dot_gf32_1dst<WasmGf32Ops>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
+}
+
+void stream_uep_gf8_to_gf32_dot_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
+                                                  const uint16_t* src_qsimd8, const uint32_t* coeffs,
+                                                  uint32_t cnt, size_t dst_plane_stride, size_t dst_qwire,
+                                                  bool accumulate) noexcept {
+    impl_stream_uep_gf8_to_gf32_dot_1dst<WasmStreamOps>(
+        dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
 }
 
 void stream_deinterleave2_wasm_simd128(uint8_t* p0, uint8_t* p1, const uint8_t* src,

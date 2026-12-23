@@ -100,20 +100,15 @@ namespace serval::v2::stream {
     void stream_uep_dot_gf32_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,         \
                                            const uint32_t* coeffs, uint32_t cnt,             \
                                            size_t plane_stride, size_t q_simd,               \
-                                           bool accumulate) noexcept;
+                                           bool accumulate) noexcept;                        \
+    void stream_uep_gf8_to_gf32_dot_1dst_##SUFFIX(                                           \
+        uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8,                \
+        const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride,                       \
+        size_t dst_qwire, bool accumulate) noexcept;
 
 #if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
 SERVAL_V2_DECLARE_STREAM_LEAVES(avx512_gfni)
 SERVAL_V2_DECLARE_UEP_SR_LEAVES(avx512_gfni)
-void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
-    uint8_t* dst,
-    const uint8_t* const* srcs,
-    const uint16_t* src_qsimd8,
-    const uint32_t* coeffs,
-    uint32_t cnt,
-    size_t dst_plane_stride,
-    size_t dst_qwire,
-    bool accumulate) noexcept;
 #endif
 
 #if defined(SERVAL_HAS_AVX512_KERNELS)

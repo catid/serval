@@ -37,6 +37,25 @@ struct Avx512NibbleOps {
     static SERVAL_FORCE_INLINE void mask_storeu(uint8_t* p, Mask m, Vec v) noexcept {
         _mm512_mask_storeu_epi8(p, m, v);
     }
+    static SERVAL_FORCE_INLINE void deinterleave4_vecs(const uint8_t* s,
+                                                       Vec& v0, Vec& v2,
+                                                       Vec& v1, Vec& v3) noexcept {
+        const __m128i sh16 = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m512i shuf = _mm512_broadcast_i32x4(sh16);
+        const __m512i perm512 = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s + 0u), shuf);
+        const __m512i s1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s + 64u), shuf);
+        const __m512i s2 = _mm512_shuffle_epi8(_mm512_loadu_si512(s + 128u), shuf);
+        const __m512i s3 = _mm512_shuffle_epi8(_mm512_loadu_si512(s + 192u), shuf);
+        const __m512i t01_lo = _mm512_unpacklo_epi32(s0, s1);
+        const __m512i t23_lo = _mm512_unpacklo_epi32(s2, s3);
+        const __m512i t01_hi = _mm512_unpackhi_epi32(s0, s1);
+        const __m512i t23_hi = _mm512_unpackhi_epi32(s2, s3);
+        v0 = _mm512_permutexvar_epi32(perm512, _mm512_unpacklo_epi64(t01_lo, t23_lo));
+        v2 = _mm512_permutexvar_epi32(perm512, _mm512_unpackhi_epi64(t01_lo, t23_lo));
+        v1 = _mm512_permutexvar_epi32(perm512, _mm512_unpacklo_epi64(t01_hi, t23_hi));
+        v3 = _mm512_permutexvar_epi32(perm512, _mm512_unpackhi_epi64(t01_hi, t23_hi));
+    }
 
     struct Lut {
         __m512i lo;
@@ -197,6 +216,9 @@ void stream_mul_add_gf32_1src_avx512(uint8_t* const* dsts, uint32_t cnt, const u
 }
 void stream_uep_dot_gf32_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t plane_stride, size_t q_simd, bool accumulate) noexcept {
     impl_stream_uep_dot_gf32_1dst<Avx512NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
+}
+void stream_uep_gf8_to_gf32_dot_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8, const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride, size_t dst_qwire, bool accumulate) noexcept {
+    impl_stream_uep_gf8_to_gf32_dot_1dst<Avx512NibbleOps>(dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
 }
 
 void stream_deinterleave2_avx512(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,

@@ -100,7 +100,7 @@ static inline uint16_t avx2_gfni_gf16_mul_beta(uint16_t x) noexcept {
 }
 
 struct Tw32Entry {
-    uint8_t k[9]{};
+    uint8_t k[9];
 };
 
 static inline Tw32Entry avx2_gfni_make_tw32(uint32_t w) noexcept {
@@ -306,6 +306,256 @@ void stream_uep_dot_gf32_1dst_avx2_gfni(uint8_t* dst,
                 dst[off] ^= y0; dst[ps + off] ^= y2; dst[ps2 + off] ^= y1; dst[ps3 + off] ^= y3;
             } else {
                 dst[off] = y0; dst[ps + off] = y2; dst[ps2 + off] = y1; dst[ps3 + off] = y3;
+            }
+        }
+    }
+}
+
+void stream_uep_gf8_to_gf32_dot_1dst_avx2_gfni(
+    uint8_t* dst,
+    const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8,
+    const uint32_t* coeffs,
+    uint32_t cnt,
+    size_t dst_plane_stride,
+    size_t dst_qwire,
+    bool accumulate) noexcept {
+    if (dst_qwire == 0u) return;
+    const size_t ps = dst_plane_stride;
+    const size_t ps2 = ps * 2u;
+    const size_t ps3 = ps * 3u;
+    if (cnt == 0u) {
+        if (!accumulate) {
+            std::memset(dst, 0, dst_qwire);
+            std::memset(dst + ps, 0, dst_qwire);
+            std::memset(dst + ps2, 0, dst_qwire);
+            std::memset(dst + ps3, 0, dst_qwire);
+        }
+        return;
+    }
+
+    const __m256i shuf256 = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    const __m256i perm256 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m128i shuf128 = _mm_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+
+    struct Tw32MatEntry {
+        long long m[9];
+    };
+    Tw32MatEntry tw_buf[32];
+    uint32_t chunk_c[32];
+    uint16_t chunk_qs[32];
+
+    for (uint32_t base = 0u; base < cnt; base += 32u) {
+        const uint32_t n = (cnt - base > 32u) ? 32u : (cnt - base);
+        const bool acc_chunk = accumulate || (base > 0u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t c = coeffs[base + i];
+            chunk_c[i] = c;
+            chunk_qs[i] = src_qsimd8[base + i];
+            if (c != 0u) {
+                const Tw32Entry e = avx2_gfni_make_tw32(c);
+                for (uint32_t k = 0u; k < 9u; ++k) {
+                    tw_buf[i].m[k] = static_cast<long long>(kAlpha.mul_mat[e.k[k]]);
+                }
+            }
+        }
+
+        size_t p_off = 0u;
+        for (; p_off + 32u <= dst_qwire; p_off += 32u) {
+            const size_t s_off = p_off << 2u;
+            const __m256i z = _mm256_setzero_si256();
+            __m256i y0 = acc_chunk ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + p_off)) : z;
+            __m256i y2 = acc_chunk ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + ps + p_off)) : z;
+            __m256i y1 = acc_chunk ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + ps2 + p_off)) : z;
+            __m256i y3 = acc_chunk ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + ps3 + p_off)) : z;
+
+            for (uint32_t i = 0u; i < n; ++i) {
+                const size_t qs_i = chunk_qs[i];
+                if (chunk_c[i] == 0u || qs_i <= s_off) continue;
+                const uint8_t* const sp = srcs[base + i] + s_off;
+                const size_t rem_s = qs_i - s_off;
+                __m256i z0, z1, z2, z3;
+                if (SERVAL_LIKELY(rem_s >= 128u)) {
+                    z0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+                    z1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u));
+                    z2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64u));
+                    z3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96u));
+                } else if (SERVAL_LIKELY((rem_s & 63u) == 0u)) {
+                    // rem_s == 64u
+                    z0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp));
+                    z1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32u));
+                    z2 = z;
+                    z3 = z;
+                } else {
+                    alignas(32) uint8_t pad[128]{};
+                    std::memcpy(pad, sp, rem_s);
+                    z0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pad));
+                    z1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pad + 32u));
+                    z2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pad + 64u));
+                    z3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pad + 96u));
+                }
+                const __m256i s0 = _mm256_shuffle_epi8(z0, shuf256);
+                const __m256i s1 = _mm256_shuffle_epi8(z1, shuf256);
+                const __m256i s2 = _mm256_shuffle_epi8(z2, shuf256);
+                const __m256i s3 = _mm256_shuffle_epi8(z3, shuf256);
+                __m256i v0, v2, v1, v3;
+                {
+                    const __m256i t01_lo = _mm256_unpacklo_epi32(s0, s1);
+                    const __m256i t23_lo = _mm256_unpacklo_epi32(s2, s3);
+                    v0 = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t01_lo, t23_lo), perm256);
+                    v2 = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t01_lo, t23_lo), perm256);
+                }
+                {
+                    const __m256i t01_hi = _mm256_unpackhi_epi32(s0, s1);
+                    const __m256i t23_hi = _mm256_unpackhi_epi32(s2, s3);
+                    v1 = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t01_hi, t23_hi), perm256);
+                    v3 = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t01_hi, t23_hi), perm256);
+                }
+
+                const Tw32MatEntry* twp = &tw_buf[i];
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : "+x"(y0), "+x"(y2), "+x"(y1), "+x"(y3),
+                                  "+x"(v0), "+x"(v2), "+x"(v1), "+x"(v3), "+r"(twp));
+#endif
+                {
+                    const __m256i m = gfmul256(v0, _mm256_set1_epi64x(twp->m[0]));
+                    const __m256i p0 = _mm256_xor_si256(m, gfmul256(v1, _mm256_set1_epi64x(twp->m[1])));
+                    y0 = _mm256_xor_si256(y0, p0);
+                    y2 = _mm256_xor_si256(y2, p0);
+                    const __m256i p1 = _mm256_xor_si256(
+                        m, gfmul256(_mm256_xor_si256(v0, v1), _mm256_set1_epi64x(twp->m[2])));
+                    y1 = _mm256_xor_si256(y1, p1);
+                    y3 = _mm256_xor_si256(y3, p1);
+                }
+                {
+                    const __m256i m = gfmul256(v2, _mm256_set1_epi64x(twp->m[3]));
+                    y0 = _mm256_xor_si256(y0, _mm256_xor_si256(m, gfmul256(v3, _mm256_set1_epi64x(twp->m[4]))));
+                    y1 = _mm256_xor_si256(
+                        y1, _mm256_xor_si256(m, gfmul256(_mm256_xor_si256(v2, v3), _mm256_set1_epi64x(twp->m[5]))));
+                }
+                {
+                    const __m256i u0 = _mm256_xor_si256(v0, v2);
+                    const __m256i u1 = _mm256_xor_si256(v1, v3);
+                    const __m256i m = gfmul256(u0, _mm256_set1_epi64x(twp->m[6]));
+                    y2 = _mm256_xor_si256(y2, _mm256_xor_si256(m, gfmul256(u1, _mm256_set1_epi64x(twp->m[7]))));
+                    y3 = _mm256_xor_si256(
+                        y3, _mm256_xor_si256(m, gfmul256(_mm256_xor_si256(u0, u1), _mm256_set1_epi64x(twp->m[8]))));
+                }
+            }
+
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + p_off), y0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + ps + p_off), y2);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + ps2 + p_off), y1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + ps3 + p_off), y3);
+        }
+
+        for (; p_off < dst_qwire; p_off += 16u) {
+            const size_t rem_q = (dst_qwire - p_off >= 16u) ? 16u : (dst_qwire - p_off);
+            const size_t s_off = p_off << 2u;
+            const __m128i z = _mm_setzero_si128();
+            __m128i y0 = (acc_chunk && rem_q == 16u)
+                             ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + p_off))
+                             : z;
+            __m128i y2 = (acc_chunk && rem_q == 16u)
+                             ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + ps + p_off))
+                             : z;
+            __m128i y1 = (acc_chunk && rem_q == 16u)
+                             ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + ps2 + p_off))
+                             : z;
+            __m128i y3 = (acc_chunk && rem_q == 16u)
+                             ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + ps3 + p_off))
+                             : z;
+
+            for (uint32_t i = 0u; i < n; ++i) {
+                const size_t qs_i = chunk_qs[i];
+                if (chunk_c[i] == 0u || qs_i <= s_off) continue;
+                const uint8_t* const sp = srcs[base + i] + s_off;
+                const size_t rem_s = qs_i - s_off;
+                __m128i z0, z1, z2, z3;
+                if (SERVAL_LIKELY(rem_s >= 64u)) {
+                    z0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
+                    z1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16u));
+                    z2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32u));
+                    z3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48u));
+                } else {
+                    alignas(16) uint8_t pad[64]{};
+                    std::memcpy(pad, sp, rem_s);
+                    z0 = _mm_load_si128(reinterpret_cast<const __m128i*>(pad));
+                    z1 = _mm_load_si128(reinterpret_cast<const __m128i*>(pad + 16u));
+                    z2 = _mm_load_si128(reinterpret_cast<const __m128i*>(pad + 32u));
+                    z3 = _mm_load_si128(reinterpret_cast<const __m128i*>(pad + 48u));
+                }
+                const __m128i s0 = _mm_shuffle_epi8(z0, shuf128);
+                const __m128i s1 = _mm_shuffle_epi8(z1, shuf128);
+                const __m128i s2 = _mm_shuffle_epi8(z2, shuf128);
+                const __m128i s3 = _mm_shuffle_epi8(z3, shuf128);
+                const __m128i t01_lo = _mm_unpacklo_epi32(s0, s1);
+                const __m128i t23_lo = _mm_unpacklo_epi32(s2, s3);
+                __m128i v0 = _mm_unpacklo_epi64(t01_lo, t23_lo);
+                __m128i v2 = _mm_unpackhi_epi64(t01_lo, t23_lo);
+                const __m128i t01_hi = _mm_unpackhi_epi32(s0, s1);
+                const __m128i t23_hi = _mm_unpackhi_epi32(s2, s3);
+                __m128i v1 = _mm_unpacklo_epi64(t01_hi, t23_hi);
+                __m128i v3 = _mm_unpackhi_epi64(t01_hi, t23_hi);
+
+                const Tw32MatEntry* twp = &tw_buf[i];
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : "+x"(y0), "+x"(y2), "+x"(y1), "+x"(y3),
+                                  "+x"(v0), "+x"(v2), "+x"(v1), "+x"(v3), "+r"(twp));
+#endif
+                {
+                    const __m128i m = gfmul128(v0, _mm_set1_epi64x(twp->m[0]));
+                    const __m128i p0 = _mm_xor_si128(m, gfmul128(v1, _mm_set1_epi64x(twp->m[1])));
+                    y0 = _mm_xor_si128(y0, p0);
+                    y2 = _mm_xor_si128(y2, p0);
+                    const __m128i p1 = _mm_xor_si128(
+                        m, gfmul128(_mm_xor_si128(v0, v1), _mm_set1_epi64x(twp->m[2])));
+                    y1 = _mm_xor_si128(y1, p1);
+                    y3 = _mm_xor_si128(y3, p1);
+                }
+                {
+                    const __m128i m = gfmul128(v2, _mm_set1_epi64x(twp->m[3]));
+                    y0 = _mm_xor_si128(y0, _mm_xor_si128(m, gfmul128(v3, _mm_set1_epi64x(twp->m[4]))));
+                    y1 = _mm_xor_si128(
+                        y1, _mm_xor_si128(m, gfmul128(_mm_xor_si128(v2, v3), _mm_set1_epi64x(twp->m[5]))));
+                }
+                {
+                    const __m128i u0 = _mm_xor_si128(v0, v2);
+                    const __m128i u1 = _mm_xor_si128(v1, v3);
+                    const __m128i m = gfmul128(u0, _mm_set1_epi64x(twp->m[6]));
+                    y2 = _mm_xor_si128(y2, _mm_xor_si128(m, gfmul128(u1, _mm_set1_epi64x(twp->m[7]))));
+                    y3 = _mm_xor_si128(
+                        y3, _mm_xor_si128(m, gfmul128(_mm_xor_si128(u0, u1), _mm_set1_epi64x(twp->m[8]))));
+                }
+            }
+
+            if (rem_q == 16u) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + p_off), y0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ps + p_off), y2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ps2 + p_off), y1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ps3 + p_off), y3);
+            } else {
+                alignas(16) uint8_t td[64];
+                _mm_store_si128(reinterpret_cast<__m128i*>(td + 0u), y0);
+                _mm_store_si128(reinterpret_cast<__m128i*>(td + 16u), y2);
+                _mm_store_si128(reinterpret_cast<__m128i*>(td + 32u), y1);
+                _mm_store_si128(reinterpret_cast<__m128i*>(td + 48u), y3);
+                if (acc_chunk) {
+                    for (size_t j = 0u; j < rem_q; ++j) {
+                        dst[p_off + j] ^= td[0u + j];
+                        dst[ps + p_off + j] ^= td[16u + j];
+                        dst[ps2 + p_off + j] ^= td[32u + j];
+                        dst[ps3 + p_off + j] ^= td[48u + j];
+                    }
+                } else {
+                    std::memcpy(dst + p_off, td + 0u, rem_q);
+                    std::memcpy(dst + ps + p_off, td + 16u, rem_q);
+                    std::memcpy(dst + ps2 + p_off, td + 32u, rem_q);
+                    std::memcpy(dst + ps3 + p_off, td + 48u, rem_q);
+                }
             }
         }
     }

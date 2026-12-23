@@ -104,6 +104,9 @@ void stream_mul_add_gf32_1src_neon_sha3(uint8_t* const* dsts, uint32_t cnt, cons
 void stream_uep_dot_gf32_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t plane_stride, size_t q_simd, bool accumulate) noexcept {
     arm64_stream_uep_dot_gf32_1dst(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
 }
+void stream_uep_gf8_to_gf32_dot_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8, const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride, size_t dst_qwire, bool accumulate) noexcept {
+    arm64_stream_uep_gf8_to_gf32_dot_1dst(dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
+}
 
 }  // namespace serval::v2::stream
 

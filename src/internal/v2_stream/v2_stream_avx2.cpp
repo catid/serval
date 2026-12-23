@@ -25,6 +25,28 @@ struct Avx2NibbleOps {
     static constexpr uint32_t kLanes16 = 2u;
     static constexpr bool kLargeRegFile = false;
     static constexpr bool kHasMaskedTail = false;
+    static SERVAL_FORCE_INLINE void deinterleave4_store(uint8_t* dst4, const uint8_t* s) noexcept {
+        const __m256i shuf = _mm256_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 0u)), shuf);
+        const __m256i s1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 32u)), shuf);
+        const __m256i s2 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 64u)), shuf);
+        const __m256i s3 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 96u)), shuf);
+        {
+            const __m256i t01_lo = _mm256_unpacklo_epi32(s0, s1);
+            const __m256i t23_lo = _mm256_unpacklo_epi32(s2, s3);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst4 + 0u), _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t01_lo, t23_lo), perm));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst4 + 32u), _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t01_lo, t23_lo), perm));
+        }
+        {
+            const __m256i t01_hi = _mm256_unpackhi_epi32(s0, s1);
+            const __m256i t23_hi = _mm256_unpackhi_epi32(s2, s3);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst4 + 64u), _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t01_hi, t23_hi), perm));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst4 + 96u), _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t01_hi, t23_hi), perm));
+        }
+    }
 
     struct Lut {
         __m256i lo;
@@ -175,6 +197,9 @@ void stream_mul_add_gf32_1src_avx2(uint8_t* const* dsts, uint32_t cnt, const uin
 }
 void stream_uep_dot_gf32_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t plane_stride, size_t q_simd, bool accumulate) noexcept {
     impl_stream_uep_dot_gf32_1dst<Avx2NibbleOps>(dst, srcs, coeffs, cnt, plane_stride, q_simd, accumulate);
+}
+void stream_uep_gf8_to_gf32_dot_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* src_qsimd8, const uint32_t* coeffs, uint32_t cnt, size_t dst_plane_stride, size_t dst_qwire, bool accumulate) noexcept {
+    impl_stream_uep_gf8_to_gf32_dot_1dst<Avx2NibbleOps>(dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
 }
 
 void stream_deinterleave2_avx2(uint8_t* SERVAL_RESTRICT p0, uint8_t* SERVAL_RESTRICT p1,
