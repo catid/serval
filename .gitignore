@@ -47,3 +47,7 @@ bindings/python/.pytest_cache/
 bindings/python/serval/_libserval*.so
 bindings/python/serval/_libserval*.dylib
 bindings/python/serval/_libserval*.pyd
+bindings/rust/LICENSE
+bindings/rust/serval-sys/LICENSE
+bindings/rust/serval-sys/_csrc/
+bindings/python/_csrc/

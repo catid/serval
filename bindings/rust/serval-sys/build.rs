@@ -43,6 +43,17 @@ fn find_serval_root() -> PathBuf {
         env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
     );
 
+    let staged = manifest_dir.join("_csrc");
+    if is_serval_root(&staged) {
+        return staged;
+    }
+    if manifest_dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("package")) {
+        panic!(
+            "Bundled _csrc not found under {} during cargo package/publish verification. Run bindings/rust/stage_csrc.sh first.",
+            manifest_dir.display()
+        );
+    }
+
     for up in [3usize, 2, 4, 1] {
         let mut candidate = manifest_dir.clone();
         let mut ok = true;

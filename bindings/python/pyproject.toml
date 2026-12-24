@@ -1,15 +1,51 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "serval"
-version = "1.0.0"
-description = "Python bindings for Serval (SERVAL_1.0, 21 C99 exports) unified streaming erasure coding"
+name = "purrfec-serval"
+version = "2.0.0"
+description = "Unified causal sliding-window streaming forward error correction with built-in 3-tier Priority UEP and 67-byte Tiny framing (SERVAL_1.0)"
 readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
-license = { text = "BSD-3-Clause" }
+authors = [
+    { name = "Christopher A. Taylor" },
+]
+keywords = [
+    "serval",
+    "streaming-fec",
+    "erasure-coding",
+    "fec",
+    "forward-error-correction",
+    "uep",
+    "simd",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Networking",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://purrfec.com"
+Repository = "https://github.com/catid/serval"
+Issues = "https://github.com/catid/serval/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

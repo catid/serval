@@ -1,4 +1,4 @@
-use serval::{active_isa, version, Decoder, Encoder, Priority, Request, Scope, StreamParams};
+use purrfec_serval::{active_isa, version, Decoder, Encoder, Priority, Request, Scope, StreamParams};
 
 fn main() {
     println!("Serval {} (active ISA: {:?})", version(), active_isa());

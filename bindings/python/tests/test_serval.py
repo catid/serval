@@ -433,7 +433,7 @@ def test_header_enum_status_and_abi_parity() -> None:
     import re
     from pathlib import Path
 
-    hdr_path = Path(__file__).resolve().parents[3] / "include/serval/serval.h"
+    hdr_path = (Path(__file__).resolve().parents[1] / "_csrc/include/serval/serval.h" if (Path(__file__).resolve().parents[1] / "_csrc/include/serval/serval.h").is_file() else Path(__file__).resolve().parents[3] / "include/serval/serval.h")
     hdr = hdr_path.read_text(encoding="utf-8")
     vals = {
         m.group(1): int(m.group(2))

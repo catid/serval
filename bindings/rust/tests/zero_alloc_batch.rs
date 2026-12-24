@@ -1,7 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serval::{
+use purrfec_serval::{
     Decoder, DecoderLimits, Encoder, ErrorKind, Framing, Outcome, Packet, Priority, Request, Scope,
     StreamParams,
 };
@@ -54,7 +54,7 @@ fn batch_emit_and_add_zero_allocs_up_to_257_and_partial_drain() {
 
     // Preallocate all buffers outside the measured hot-path section.
     let mut wire_storage = vec![vec![0u8; max_rep]; 257];
-    let mut frames = vec![serval::Frame::default(); 257];
+    let mut frames = vec![purrfec_serval::Frame::default(); 257];
     let mut outcomes = vec![Outcome::Accepted; 257];
     let mut out_pkt = [0u8; 128];
 

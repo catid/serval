@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.sdist import sdist as _sdist
 
 
 def find_serval_root() -> Path:
@@ -25,7 +27,7 @@ def find_serval_root() -> Path:
         )
 
     here = Path(__file__).resolve().parent
-    for parent in (here.parent.parent, here.parent, here):
+    for parent in (here / "_csrc", here.parent.parent, here.parent, here):
         if (parent / "include/serval/serval.h").is_file() and (
             parent / "src/serval_c.cpp"
         ).is_file():
@@ -465,7 +467,40 @@ class ServalBuildExt(build_ext):
         subprocess.run(link_cmd, check=True)
 
 
+def _stage_serval_csrc(src_root: Path, stage_dir: Path) -> None:
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    ignore = shutil.ignore_patterns(
+        "*.o", "*.obj", "*.a", "*.so", "*.dylib", "*.dll", "*.pyd", "*.pyc", "__pycache__"
+    )
+    shutil.copytree(src_root / "include" / "serval", stage_dir / "include" / "serval", ignore=ignore)
+    shutil.copytree(src_root / "src", stage_dir / "src", ignore=ignore)
+    (stage_dir / "cmake").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        src_root / "cmake" / "native_sources.manifest",
+        stage_dir / "cmake" / "native_sources.manifest",
+    )
+
+
+class ServalSdist(_sdist):
+    def run(self) -> None:
+        here = Path(__file__).resolve().parent
+        stage_dir = here / "_csrc"
+        created = False
+        if not (stage_dir / "include" / "serval" / "serval.h").is_file():
+            root = find_serval_root()
+            if root != stage_dir:
+                _stage_serval_csrc(root, stage_dir)
+                created = True
+        try:
+            super().run()
+        finally:
+            if created and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 setup(
     ext_modules=[Extension("serval._libserval", sources=[])],
-    cmdclass={"build_ext": ServalBuildExt},
+    cmdclass={"build_ext": ServalBuildExt, "sdist": ServalSdist},
 )

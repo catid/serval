@@ -3,7 +3,7 @@ use core::fmt;
 use core::ptr::NonNull;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
-use serval_sys as ffi;
+use purrfec_serval_sys as ffi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {

@@ -1,13 +1,26 @@
 [package]
-name = "serval"
-version = "1.0.0"
+name = "purrfec-serval"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.77"
 license = "BSD-3-Clause"
-description = "Safe, zero-allocation Rust bindings for Serval (SERVAL_1.0) unified streaming erasure coding"
+repository = "https://github.com/catid/serval"
+homepage = "https://purrfec.com"
+documentation = "https://docs.rs/purrfec-serval"
+readme = "README.md"
+description = "Safe, zero-allocation Rust bindings for Serval (SERVAL_1.0) unified streaming forward error correction"
+keywords = ["fec", "erasure-coding", "streaming", "uep", "simd"]
+categories = ["algorithms", "encoding", "network-programming", "api-bindings"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "src/**",
+    "examples/**",
+]
 
 [workspace]
 members = ["serval-sys"]
 
 [dependencies]
-serval-sys = { path = "serval-sys" }
+purrfec-serval-sys = { version = "2.0.0", path = "serval-sys" }

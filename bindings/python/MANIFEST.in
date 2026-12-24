@@ -1,0 +1,9 @@
+include LICENSE
+include README.md
+include pyproject.toml
+include setup.py
+include demo.py
+recursive-include serval *.py *.pyi py.typed
+recursive-include tests *.py
+graft _csrc
+global-exclude *.o *.obj *.a *.so *.dylib *.dll *.pyd *.pyc __pycache__
