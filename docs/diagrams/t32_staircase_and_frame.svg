@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" role="img" aria-label="Tiny Mode T32 causal staircase trace-mismatch nonsingularity and 67-byte self-describing wire frame">
+  <rect x="2" y="2" width="996" height="416" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <text x="28" y="34" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#0F172A">Tiny Mode (T32): Causal Staircase Trace-Mismatch &amp; 67-Byte Self-Describing Frame</text>
+  <text x="28" y="54" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#475569">Auto-selected for max_packet_bytes &lt;= 64 and W &lt;= 128: 3 bytes total wire overhead in a 30.56 KiB caller workspace (W = 64).</text>
+
+  <!-- Left Card: Causal Staircase & Trace Mismatch -->
+  <rect x="24" y="72" width="468" height="328" rx="10" fill="#FFFFFF" stroke="#6366F1" stroke-width="1.8"/>
+  <rect x="24" y="72" width="468" height="28" rx="10" fill="#EEF2FF"/>
+  <text x="258" y="91" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#312E81">1. Causal Staircase Mask M_tridiag (e = 3 Lost Packets)</text>
+
+  <text x="42" y="118" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.2" fill="#334155">Inline repairs only see packets emitted so far — creating structural zeros (0):</text>
+
+  <!-- 3x3 Staircase Matrix -->
+  <rect x="42" y="128" width="432" height="92" rx="6" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="58" y="148" font-family="DejaVu Sans Mono, monospace" font-size="11.2" font-weight="bold" fill="#475569">          pkt s0          pkt s1          pkt s2</text>
+  <text x="58" y="168" font-family="DejaVu Sans Mono, monospace" font-size="11.2" fill="#0F172A">rep r0 [ 1/(T^x0^y0)   1/(T^x0^y1)       0       ]</text>
+  <text x="58" y="187" font-family="DejaVu Sans Mono, monospace" font-size="11.2" fill="#0F172A">rep r1 [ 1/(T^x1^y0)   1/(T^x1^y1)   1/(T^x1^y2) ]</text>
+  <text x="58" y="206" font-family="DejaVu Sans Mono, monospace" font-size="11.2" fill="#0F172A">rep r2 [     0         1/(T^x2^y1)   1/(T^x2^y2) ]</text>
+
+  <!-- Ordinary vs Shifted comparison -->
+  <rect x="42" y="232" width="432" height="66" rx="6" fill="#FEF2F2" stroke="#FCA5A5"/>
+  <text x="54" y="251" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#991B1B">Unshifted / GF(2^8) Cauchy fails on valid causal staircases:</text>
+  <text x="54" y="269" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#7F1D1D">x = (0x80,0x81,0x84), y = (0,2,7) -&gt; det(M * C_gf8) = 0x00 (SINGULAR!)</text>
+  <text x="54" y="286" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#991B1B">Clearing denominators gives monic degree-4 P_M(T) with [T^3]P_M = x0^x2^y0^y2.</text>
+
+  <rect x="42" y="308" width="432" height="78" rx="6" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="54" y="327" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#065F46">T32 Shift T = 0x80000000 in GF(2^32) (Lean: 30 / 30 e &lt;= 3 masks):</text>
+  <text x="54" y="345" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">minpoly(T) = X^4 + 0x80 X^3 + 0x8F X^2 + 0xC0 X + 0x28</text>
+  <text x="54" y="362" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#065F46">Labels x_r, y_s in W_128 = {0..127} =&gt; [T^3]P_M in W_128, but trace(T) = 0x80!</text>
+  <text x="54" y="378" font-family="DejaVu Sans Mono, monospace" font-size="10.8" font-weight="bold" fill="#047857">0x80 != x0^x2^y0^y2 =&gt; P_M(T) != 0 =&gt; det = 0x69FA69BC != 0</text>
+
+  <!-- Right Card: 67 B Wire Frame & Bijective Sentinel Framing -->
+  <rect x="508" y="72" width="468" height="328" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+  <rect x="508" y="72" width="468" height="28" rx="10" fill="#F0FDFA"/>
+  <text x="742" y="91" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#115E59">2. Exact 67-Byte Repair Frame &amp; Bijective 0..64 B Body</text>
+
+  <!-- 67B Bar -->
+  <rect x="526" y="116" width="96" height="48" rx="5" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.5"/>
+  <text x="574" y="137" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#1E3A8A">2 B Header</text>
+  <text x="574" y="153" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10" fill="#1E40AF">1|r_7|E_8</text>
+
+  <rect x="626" y="116" width="236" height="48" rx="5" fill="#CCFBF1" stroke="#0D9488" stroke-width="1.5"/>
+  <text x="744" y="137" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#115E59">64 B GF(2^32) Coded Body</text>
+  <text x="744" y="153" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10" fill="#0F766E">[p0(16B) | p2(16B) | p1(16B) | p3(16B)]</text>
+
+  <rect x="866" y="116" width="92" height="48" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.5"/>
+  <text x="912" y="137" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#92400E">1 B Flag</text>
+  <text x="912" y="153" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10" fill="#78350F">GF(2^8) inv</text>
+
+  <!-- 4 framing examples -->
+  <text x="526" y="188" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">Bijective Source Slot Mapping (64 B body B_s + 1-bit flag f_s):</text>
+  <rect x="526" y="198" width="432" height="106" rx="6" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="538" y="218" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#334155">0 B  (empty) : [0x01, 0x00 x 63]                  f_s = 0</text>
+  <text x="538" y="240" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#334155">12 B (short) : [D[0..11], 0x01, 0x00 x 51]        f_s = 0</text>
+  <text x="538" y="262" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#334155">63 B         : [D[0..62], 0x01]                   f_s = 0</text>
+  <text x="538" y="284" font-family="DejaVu Sans Mono, monospace" font-size="10.8" font-weight="bold" fill="#0F766E">64 B (full)  : [D[0..63]] (all 256^64 strings!)   f_s = 1</text>
+
+  <!-- Single-hole zero-inversion box -->
+  <rect x="526" y="314" width="432" height="72" rx="6" fill="#EFF6FF" stroke="#93C5FD"/>
+  <text x="538" y="334" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#1E3A8A">Zero-Inversion Single-Hole Solve &amp; Separate Flag System:</text>
+  <text x="538" y="352" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#1E40AF">((T ^ z)^-1)^-1 = T ^ z  =&gt;  B_s = (T * R') ^ (z * R')  (160 ns!)</text>
+  <text x="538" y="370" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#334155">Body rank (GF(2^32)) &amp; 1-bit flag rank (8 F_2 eqs/repair) checked jointly.</text>
+</svg>

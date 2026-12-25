@@ -1,44 +1,50 @@
 # <img src="docs/logo.svg" alt="Serval logo" width="64" height="64" align="absmiddle">&nbsp; Serval — Packet Recovery for Live Streams
 
-When packets drop during a voice call, live video broadcast, or multiplayer match, waiting on a retransmission round trip causes a visible stutter — while classical block erasure codes add their own buffering delay by waiting to collect a full batch of packets before sending parity.
+When packets drop during a voice call, live video broadcast, or multiplayer game, waiting on a retransmission round trip causes an audible pop or a frozen screen. Classical block erasure codes avoid retransmissions, but add their own delay by waiting to collect a full batch of packets before sending parity.
 
-**Serval** is a sliding-window streaming erasure-coding library that protects and rebuilds live packets in flight with **zero block-buffering delay**. It is written in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, Edge ARM64 for iOS/Android/Raspberry Pi, and freestanding WebAssembly `SIMD128`) with Rust, Go, Python, SwiftPM, and WebAssembly/TypeScript bindings.
+**Serval** is a zero-allocation sliding-window erasure-coding library in C99 and C++20 (`21`-function `SERVAL_1.0` ABI) that rebuilds live packets in flight with **zero block-buffering delay**. Source packets go on the wire immediately, while runtime-dispatched SIMD repairs (`x86-64`, Edge `ARM64`, and freestanding WebAssembly `SIMD128`, with Rust, Go, Python, SwiftPM, and TypeScript bindings) protect a trailing window of up to `16,384` packets.
 
 ![Serval streaming FEC animation: priority and standard packets flow through a sliding window with inline rolling repairs recovering burst losses in-flight](docs/charts/serval_stream_demo.gif)
 
-## How the Core Trick Works
+## How Serval Works
 
-Naive sliding-window codes avoid block delay, but re-scan hundreds or thousands of buffered packets every time they emit a repair. Serval eliminates that rescan behind one unified API (`<serval/serval.h>` / `<serval/serval.hpp>`), automatically choosing the right engine from your window size, packet size, and priority settings (**Priority → Tiny → General**):
+**Start with a rolling XOR.** Keep a running XOR of the last `W` packets: when packet `s` arrives, XOR `s` in and XOR evicted packet `s - W` out. Zero rescan of the window, and any single drop recovers immediately.
 
-- **General streaming (Tiered pure-XOR CRT + odd moments + Cauchy overflow):** Maintains three pairwise-coprime pure-XOR rolling residue banks (`(7, 8, 9)`, `(15, 16, 17)`, `(63, 64, 65)`, or `(127, 128, 129)`) paired with four global odd-power moments (`{y¹, y³, y⁵, y⁷}`, pure `GF(2⁸)` for `W <= 255` and `GF(2¹⁶)` for `W >= 256`) across sliding windows up to `16,384` packets (`0..65,536 B` payloads). Routine repair emission combines a small strided slice of pre-XORed buckets and moments in under a microsecond (`0` background bank warmups), while stationary loss bursts or `SERVAL_TAIL` flushes seamlessly switch to deterministic `GF(2³²)` Cauchy equations.
-- **3-tier priority video (`SERVAL_MODE_PRIORITY`):** Lets live media senders tag variable-length packets (`0..16,383 B`) as `SERVAL_HIGH`, `SERVAL_MED`, or `SERVAL_LOW` with zero padding. Under heavy congestion, the decoder solves `SERVAL_HIGH` keyframes before lower-tier traffic so video keeps playing instead of freezing on a broken reference frame.
-- **Tiny real-time packets (`SERVAL_MODE_TINY`):** Auto-selected for small VoIP, control, and game streams (`1..64 B` payloads, `W <= 128`). Packs variable-length recovery into self-describing `67`-byte frames inside a **`30.56 KiB`** (`31,296 B`) total encoder + decoder workspace at `W = 64`.
+**Generalize to small maintained summaries (`General` mode).** One XOR cannot separate two losses, while rescanning `W = 1,024` packets on every repair wastes cache bandwidth. Serval maintains three coprime pure-XOR residue banks (`(7,8,9)` up to `(127,128,129)`) plus four global odd moments (`{y¹, y³, y⁵, y⁷}`), updating them in one `SlideExact` pass per packet so routine repairs read just `10..28` summary slots in `351–631 ns`.
+
+**Why rolling isn't MDS — and Cauchy fallback.** Any fixed-size summary spans finite algebraic rank, so a long stationary burst can eventually exceed what summaries alone separate. After up to four rolling repairs at one endpoint — or on `SERVAL_TAIL` for a blackout or stream tail — Serval switches automatically to full-window `GF(2³²)` Cauchy equations with exact MDS rank.
+
+**Tiny packets without header bloat (`Tiny` mode, `67 B`).** On `0..64 B` VoIP or game ticks (`W <= 128`), multi-byte length headers waste bandwidth and inline repairs see a causal staircase where ordinary `GF(2⁸)` Cauchy can turn singular. Serval packs variable-length recovery into a `67`-byte frame (`3 B` overhead in `30.56 KiB` RAM at `W = 64`), shifting 7-bit labels by `T = 0x80000000` in `GF(2³²)` so trace mismatch keeps all `30` `1..3`-packet causal staircases nonsingular.
+
+**Keyframes before disposable leaves (`Priority` mode).** In live `H.264`/`HEVC`/`AV1` video, losing a keyframe freezes playback while losing a leaf frame barely registers. Serval weaves nested `HIGH`, `HIGH + MED`, and `ALL` repairs over unpadded packets — placing `W <= 128` coordinates in the `128`-element subgroup `{0..127}` of `GF(2⁸)` against coset poles `>= 128` so mixed-scope `3 × 3` systems never lose rank — and runs an `H`-first Schur solver that recovers keyframes before lower tiers are solvable.
+
+**One `[p0, p2, p1, p3]` tower & candid tradeoffs.** All three engines share one 32-bit binary tower (`GF(2⁸) ⊂ GF(2¹⁶) ⊂ GF(2³²)`) in four planar quarter-slices so byte, 16-bit, and 32-bit SIMD kernels run with zero byte transposes. Rolling summaries do not win everywhere: for narrow windows (`W < 64`, where Serval uses direct Cauchy automatically), fixed storage stripes ([`Cheetah`](https://github.com/catid/cheetah)), or finite file transfers ([`Wirehair`](https://github.com/catid/wirehair)), direct block or fountain coding does less total work.
+
+| Engine | Selection (`serval_stream_params_t`) | Bounds | Wire Frame | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **Priority** | `SERVAL_MODE_PRIORITY` (`_8` / `_16`) | `W = 16..256`, `0..16,383 B` | `20 B` `CRC-16` + unpadded data | Live video & SFU relays (`HIGH` recovers first) |
+| **Tiny (`T32`)** | `SERVAL_MODE_TINY`, or `AUTO` (`S<=64, W<=128`) | `W = 1..128`, `0..64 B` | Exact `67 B` (`3 B` overhead) | VoIP, game ticks & control (`30.56 KiB` RAM @ `W=64`) |
+| **General** | `SERVAL_MODE_GENERAL`, or `AUTO` (`S>64` or `W>128`) | `W = 1..16,384`, `0..65,536 B` | `8 B` + coded slot | UDP/QUIC tunnels, robotics & wide-window streams |
 
 ## Performance at a Glance
 
-Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`; single core unless noted). **Stream goodput** counts the full protected media stream per second; **output throughput** counts newly emitted repair bytes or reconstructed lost bytes per second:
+Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`, 1 core unless noted). **Stream goodput** counts protected source traffic/s; **output throughput** counts emitted repair bytes/s or rebuilt lost bytes/s:
 
 | Workload | Stream Goodput & Latency | Output Throughput & Impact |
 | :--- | :--- | :--- |
-| **Rolling Repair Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) · **`1.05 µs`** (`W = 4,096`) | **`4.01 GB/s`** (`W = 128`) · **`2.23 GB/s`** (`W = 1,024`) repair emit · **`2.9×–12.1×` faster** than [`Siamese`](https://github.com/catid/siamese) (`W = 128..4,096`) |
+| **Rolling Emit** (`1,408 B`, `1T`) | **`351 ns`** (`W = 128`) · **`631 ns`** (`W = 1,024`) · **`1.05 µs`** (`W = 4,096`) | **`4.01 GB/s`** (`W = 128`) · **`2.23 GB/s`** (`W = 1,024`) · **`2.9×–12.1×` faster** than [`Siamese`](https://github.com/catid/siamese) |
 | **Incremental Decode** (`1,408 B`, `W = 128`) | **`10.10 GB/s`** (`1T`, `5%`) · **`48.63 GB/s`** (`8T`, `10%`) | **`0.49 GB/s`** (`1T`, `5%`) · **`4.69 GB/s`** (`8T`, `10%`) rebuilt · **`18.73 GB/s`** (`8T`, `99%` loss) |
-| **3-Tier Priority Media & SFU** (`16T`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay (`16` warm streams) | **`261.4 GB/s`** warm wire · **`6.23 GB/s`** warm rebuilt · **`35.6` / `17.9 GB/s`** across `512` cold streams |
-| **`1080p60` Live Video Traces** (`<= 1.25×` wire) | **`8.55 s/min`** freeze vs. `13.52 s/min` equal FEC | **`37%` fewer freeze seconds** across `24` H.264/HEVC/AV1 traces with paid RTCP NACK |
+| **Priority Media & SFU** (`16T`, `W = 128`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay (`16` warm) | **`261.4 GB/s`** wire · **`6.23 GB/s`** rebuilt · **`35.6` / `17.9 GB/s`** across `512` cold streams |
+| **`1080p60` Live Video** (`<= 1.25×` wire) | **`8.55 s/min`** freeze vs. `13.52 s/min` equal protection | **`37%` fewer freeze seconds** across `24` H.264/HEVC/AV1 traces with paid RTCP NACK |
 | **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | **`0.61–0.67 GB/s`** `67 B` emit · `1`–`3` packet bursts in **`30.56 KiB`** workspace |
 
 ![Serval Causal Sliding-Window Streaming Multi-ISA Portability & External Competitors](docs/charts/mode2_isa_and_competitors.png)
 
-Full stream-goodput vs. output-throughput breakdowns, symmetric channel-loss results, `16`-core SFU scaling charts, and candid guidance on when to pick [`Cheetah`](https://github.com/catid/cheetah) or [`Wirehair`](https://github.com/catid/wirehair) instead live in **[BENCHMARKS.md](BENCHMARKS.md)**.
-
 ## Quick Start
-
-Build and run the test suite with CMake (`C99` + `C++20`, zero external dependencies):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure
 ```
-
-Send two variable-length packets in C++20, drop packet `1` in transit, and rebuild it immediately from one rolling repair frame:
 
 ```cpp
 #include <serval/serval.hpp>
@@ -68,8 +74,7 @@ int main() {
     if (!frame) return 1;
 
     if (dec.add_source(s0, p0) < 0) return 1;
-    /* Packet 1 is dropped on the network — feed the self-describing rolling repair frame: */
-    if (dec.add_repair({wire.data(), frame->bytes}) < 0) return 1;
+    if (dec.add_repair({wire.data(), frame->bytes}) < 0) return 1; // Packet 1 dropped in transit
     auto rebuilt = dec.pop(out);
     if (!rebuilt || rebuilt->seq != s1 || rebuilt->bytes != p1.size() ||
         std::memcmp(out.data(), p1.data(), p1.size()) != 0) return 1;
@@ -80,29 +85,16 @@ int main() {
 }
 ```
 
-For pure C99 zero-allocation caller workspaces (`serval_plan`, `serval_encoder_create`, `serval_decoder_create`), priority scopes, `SERVAL_TAIL` blackout bursts, mobile/Edge ARM64 packaging (SwiftPM, iOS XCFramework, Android NDK), and Rust/Go/Python/WebAssembly setup, see **[docs/USAGE.md](docs/USAGE.md)** and **[examples/stream_c_example.c](examples/stream_c_example.c)**.
+## Documentation Map
 
-## Documentation, Proofs & Whitepaper
+- **[code_details.md](code_details.md)** — **Visual & numerical walkthrough:** SVG diagrams, worked finite-field hex traces, pseudocode, and crossover guide (verified by `python3 -B scripts/verify_doc_examples.py`).
+- **[math.md](math.md)** & **[math_details.md](math_details.md)** — Progressive mathematical tour, 11-row recovery-guarantee matrix, split derivations ([`docs/math/`](docs/math/01-paradigms-and-tower.md)), and **`29` machine-checked Lean 4 theorems** ([`proofs/serval_v2_bounds/`](proofs/serval_v2_bounds/README.md)).
+- **[code_math.md](code_math.md)** — C99/C++20 ABI struct byte offsets, wire headers, workspace formulas, and SIMD dispatch tables.
+- **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99 caller workspaces, priority scopes, mobile ARM64, **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)**, and **[WebAssembly](bindings/wasm/serval.mjs)**.
+- **[BENCHMARKS.md](BENCHMARKS.md)**, **[simulations/README.md](simulations/README.md)** & **[Whitepaper](docs/papers/02_streaming_uep_fec.pdf)** ([TDCommons #14146](https://www.tdcommons.org/dpubs_series/14146), [Zenodo](https://doi.org/10.5281/zenodo.25472227)).
 
-- **[docs/USAGE.md](docs/USAGE.md)** & **[examples/](examples/)** — C99, C++20, caller workspaces, priority tiers, CMake (`serval::serval`), iOS/Android/Raspberry Pi Edge ARM64 (`Package.swift`, `scripts/build_android.sh`, `scripts/build_ios_xcframework.sh`), **[Rust](bindings/rust/README.md)**, **[Go](bindings/go/README.md)**, **[Python](bindings/python/README.md)**, and freestanding WebAssembly `SIMD128` (**[bindings/wasm/](bindings/wasm/serval.mjs)**).
-- **[BENCHMARKS.md](BENCHMARKS.md)** & **[simulations/README.md](simulations/README.md)** — Full `9980X` multi-ISA tables, competitor shootouts, `1080p60` priority video, `16`-core SFU relays, and UDP loopback simulations.
-- **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** — 5-minute math overview, split chapter derivations ([`docs/math/`](docs/math/01-paradigms-and-tower.md)), wire/kernel layouts, and `29` machine-checked Lean 4 theorems.
-- **[Whitepaper / Defensive Prior Art](docs/papers/02_streaming_uep_fec.pdf)** ([TDCommons #14146](https://www.tdcommons.org/dpubs_series/14146), [Zenodo DOI 10.5281/zenodo.25472227](https://doi.org/10.5281/zenodo.25472227), [LaTeX](docs/papers/02_streaming_uep_fec.tex)) — Causal sliding-window, rolling-moment, multi-tier priority UEP, and tiny-packet streaming FEC technical whitepaper.
+## Credits & License
 
-## Credits, Prior Art & References
+Built on [`catid/cheetah`](https://github.com/catid/cheetah)'s finite-field tower and work by **Artin & Schreier** (`1927`), **Schechter** (`1959`), **Reed & Solomon** (`1960`), **Cantor** (`1989`), **Blömer et al.** (`1995`), **Lin, Chung & Han** (`2014–2026`), **Roca & Teibi** ([RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681)), **Jeff Reid**, and **Christopher A. Taylor (`catid`, `<mrcatid@gmail.com>`)** ([Cheetah](https://github.com/catid/cheetah), [Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar)); bibliography in **[Ch. 5 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)**. *AI tools (Google Gemini, OpenAI) assisted with exploration, proof search, and benchmarking; all theorems are machine-checked in Lean 4 and all code is independently tested.*
 
-Serval builds on the finite-field tower transforms of [`catid/cheetah`](https://github.com/catid/cheetah) and foundational work in erasure coding and finite-field algebra:
-
-- **Lin, Chung, Han, Al-Naffouri, Chen, Tang, et al.** (`2014–2026`) — Novel polynomial basis LCH-FFT and fast binary-field transforms over Cantor towers.
-- **Artin & Schreier** (`1927`), **Cantor** (`1989`), **Bostan, Lecerf & Schost** (`2003`), **Didier** (`2009`), and **Gao & Mateer** (`2010`) — Artin–Schreier quadratic towers, additive binary-field transforms, and subproduct-tree evaluation algorithms.
-- **Reed & Solomon** (`1960`), **Blömer, Kalfane, Karp, Karpinski, Luby & Zuckerman** (`1995`, XOR-based Cauchy Reed–Solomon erasure codes), and **Roca & Teibi** ([IETF RFC 8681](https://datatracker.ietf.org/doc/html/rfc8681) Sliding-Window Random Linear Code FEC / [`irtf-nwcrg/swif-codec`](https://github.com/irtf-nwcrg/swif-codec), `2020`).
-- **Jeff Reid** — Correspondence on self-reciprocal Reed–Solomon generator polynomials and paired-vector SIMD recurrence scheduling.
-- **Christopher A. Taylor (`catid`, `<mrcatid@gmail.com>`)** — [Cheetah](https://github.com/catid/cheetah), [Wirehair](https://github.com/catid/wirehair), [Siamese](https://github.com/catid/siamese), and [CauchyCaterpillar](https://github.com/catid/CauchyCaterpillar) (earlier multi-profile Serval generation preserved on branch `archive/serval-v1`).
-
-Full bibliographic citations live in **[Ch. 5 §7](docs/math/08-calibration-references-and-map.md#7-primary-literature-and-references)** (indexed via **[math_details.md](math_details.md)**), alongside **[math.md](math.md)**.
-
-*Note: AI research tools (including Google Gemini and OpenAI models) assisted with algorithm exploration, proof search, and benchmarking; all formal theorems are machine-checked in Lean 4 and all implementations are independently tested and verified.*
-
-## License
-
-BSD-3-Clause — see **[License.md](License.md)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
+BSD-3-Clause — **[License.md](License.md)** & **[PATENTS.md](PATENTS.md)**.

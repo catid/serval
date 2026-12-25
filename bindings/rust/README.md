@@ -9,7 +9,7 @@ Safe, zero-allocation hot-path Rust bindings for the `SERVAL_1.0` 21-symbol C99 
 
 ```toml
 [dependencies]
-purrfec-serval = "2.0"
+purrfec-serval = "3.0"
 ```
 
 ```bash

@@ -34,7 +34,7 @@ project:
     L = 85, B_period = 24 across all rolling ordinals (<= 2044 for R4, <= 2046
     for R6), and full-rank (m + 2) restoration via sticky-tail top-bit Cauchy
     overflow (with an explicit GF(2^16) -> GF(2^32) witness at W = 2048, L = 85,
-    m = 4); and (4) purely symbolic characteristic-2 hyperplane nonsingularity
+    m = 4); (4) purely symbolic characteristic-2 hyperplane nonsingularity
     (det != 0 <-> IsPriorityHallAdmissible) for the sharp width-128 3-row
     (2 ALL + 1 SCOPED) byte priority code (1, z_j, z_j^2) / (1, z_j, 0) with
     z_j = (tau + y_j)^{-1} (instantiated at |F| = 256, |H| = 128), a matching
@@ -43,7 +43,12 @@ project:
     linear codes over any finite field of size 2^m (m >= 2), and strict +1
     matrix-rank increment of a single promoted GF(2^32) scoped tail row on any
     GF(2^8) nullvector supported on <= 4 scoped unknowns with distinct
-    coordinates.
+    coordinates; and (5) Serval 3.0.0 tiered pure-XOR CRT-bucket coprimality and
+    bijection on (2k - 1, 2k, 2k + 1), three-bank (M - 2) rank ceiling and
+    lossless parity folding, bare-CRT stopping-set singularity on T_4(2k),
+    odd-functional nonzero guard, characteristic-2 Frobenius even-power trap
+    versus cubic odd-moment cure, and crtOddMom4Coeff rank-4 restoration plus
+    64 x 64 GF(2^32) top-bit Cauchy overflow nonsingularity.
   authors:
     - "Christopher Taylor"
   license: "Apache-2.0"
@@ -55,7 +60,7 @@ classification:
   msc2020: ["94B05", "15A15", "12E20", "05D05", "68P30"]
 
 sources:
-  - title: "Serval Constant-Read Rateless MDS Impossibility Bounds, Shifted-Cauchy Trace-Mismatch Nonsingularity, Specified R4/R6 Rolling Rank Ceilings, and Sharp Width-128 Priority Code Theorems"
+  - title: "Serval Constant-Read Rateless MDS Bounds, Shifted-Cauchy Trace-Mismatch Nonsingularity, Rolling & Tiered Pure-XOR CRT + Odd-Moment Bounds, and Sharp Width-128 Priority Code Theorems"
     authors:
       - "Christopher Taylor"
     type: "original-proof"
@@ -65,10 +70,10 @@ sources:
       with zero sorrys outside Challenge.lean and zero native_decide) of
       constant-read rateless MDS impossibility bounds, masked shifted-Cauchy
       trace-mismatch nonsingularity theorems (T32 and historical T64),
-      specified R4/R6 rolling-window coefficient rank ceilings and sticky-tail
-      Cauchy overflow restoration, and sharp width-128 3-row byte priority code
-      nonsingularity, involution optimality, and promoted GF(2^32) scoped tail
-      rank increment.
+      R4/R6 rolling-window rank ceilings and sticky-tail Cauchy overflow
+      restoration, sharp width-128 3-row byte priority code nonsingularity,
+      involution optimality, and promoted GF(2^32) scoped tail rank increment,
+      and Serval 3.0.0 tiered pure-XOR CRT-bucket and odd-moment bounds.
     license: "Apache-2.0"
     author_endorsement: "participated"
   - title: "Serval: Causal Sliding-Window Streaming Erasure Codes"
@@ -79,11 +84,11 @@ sources:
     location: "https://github.com/catid/serval"
     relationship: "background"
     note: >-
-      Upstream BSD-3-Clause C++ repository for the Serval causal sliding-window
-      streaming erasure-coding library (shipping R4/R6 rolling parity with
-      sticky-tail GF(2^32) Cauchy overflow in v2_primitives.cpp, T32 shifted
-      Cauchy parity, and UEP priority streaming with promoted GF(2^32) scoped
-      tail repair).
+      Upstream BSD-3-Clause C++ repository for the Serval 3.0.0 causal
+      sliding-window streaming erasure-coding library (shipping tiered pure-XOR
+      CRT + 4 odd-moment rolling parity with sticky-tail GF(2^32) Cauchy
+      overflow, T32 67-byte shifted-Cauchy framing, and PriorityWidth128 UEP
+      streaming with promoted GF(2^32) scoped tail repair).
     license: "BSD-3-Clause"
     author_endorsement: "participated"
 
@@ -119,7 +124,7 @@ status:
     every 2048 x 2048 full-window rolling matrix for m <= 7), and sticky-tail
     top-bit Cauchy overflow full-rank (m + 2) restoration on the same in-window
     stride-L schedule together with a concrete GF(2^16) -> GF(2^32) witness
-    (|K| = 65536, |L_ext| = 2^32, g != 1, g^65535 = 1); and
+    (|K| = 65536, |L_ext| = 2^32, g != 1, g^65535 = 1);
     (4) symbolic characteristic-2 hyperplane nonsingularity equivalence
     (det != 0 <-> IsPriorityHallAdmissible) for all k x k minors (k <= 3) of
     priorityWidth128Generator plus concrete |F| = 256, |H| = 128 instantiation,
@@ -128,7 +133,12 @@ status:
     cardinality 2^m (m >= 2) with full Hall-admissible recovery across dynamic
     priority masks, and strict +1 rank increment of one promoted extension-field
     scoped tail row (4 <= deg minpoly_K(tau)) against any base-field nullvector
-    supported on <= 4 scoped unknowns with distinct coordinates.
+    supported on <= 4 scoped unknowns with distinct coordinates; and
+    (5) universal (2k - 1, 2k, 2k + 1) CRT coprimality and bijection, three-bank
+    M - 2 rank ceiling and lossless parity fold, T_4(2k) bare-CRT singularity,
+    odd-functional 3-bank nonzero guard, Frobenius even-power collapse versus
+    cubic odd-moment cure, and crtOddMom4Coeff rank-4 restoration plus GF(2^32)
+    top-bit Cauchy overflow witness.
   sorry_count: 0
   sorry_in_definitions: 0
   axioms: ["propext", "Quot.sound", "Classical.choice"]
@@ -207,16 +217,15 @@ review:
   reviewers:
     - "Independent cross-model statement-fidelity, witness non-degeneracy, and multi-kernel proof audit"
   notes: >-
-    Updated in response to Palomar editorial feedback to remove standalone
-    standalone block-code lemmas that had no attached streaming encoder, covering
-    29 pure Serval streaming erasure-coding theorems across five
+    Covers all 29 pure Serval streaming erasure-coding theorems across five
     cohesive pillars (constant-read rateless MDS impossibility motivating
     sliding-window streaming, masked shifted-Cauchy T32/T64 causal staircase
-    nonsingularity, specified r4_coeff rolling rank ceilings with sticky-tail
-    Cauchy overflow restoration, and sharp width-128 3-row byte priority code
-    nonsingularity, projective-line involution optimality n <= 2^(m - 1), and
-    promoted GF(2^32) scoped tail rank increment; 0 native_decide), verified
-    across Lean's default kernel, leanchecker, nanoda, and con-ron.
+    nonsingularity, R4/R6 rolling rank ceilings with sticky-tail Cauchy overflow
+    restoration, sharp width-128 3-row byte priority code nonsingularity,
+    involution optimality n <= 2^(m - 1), and promoted GF(2^32) scoped tail rank
+    increment, and Serval 3.0.0 tiered pure-XOR CRT-bucket and odd-moment
+    bounds; 0 native_decide), verified across Lean's default kernel,
+    leanchecker, nanoda, and con-ron.
 
 alignment:
   namespace: "ServalV2Bounds"

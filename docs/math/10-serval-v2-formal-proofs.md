@@ -1,6 +1,6 @@
 # Chapter 4: Machine-Checked Lean 4 Formalization (`29` Proved Theorems)
 
-[← Ch. 3: Multi-Tier Priority Streaming](11-serval-v2-uep-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 5: Calibration, Limits & Bibliography →](08-calibration-references-and-map.md)
+[← Ch. 3: Multi-Tier Priority Streaming](11-serval-v2-uep-streaming.md) · [**Chapter Index**](../../math_details.md) · [Visual Walkthrough](../../code_details.md) · [5-Min Overview & Guarantee Matrix](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 5: Calibration, Limits & Bibliography →](08-calibration-references-and-map.md)
 
 > [!NOTE]
 > **What you'll learn in this chapter:** The complete **`29`-theorem** Lean 4 + Mathlib (`leanprover/lean4:v4.35.0-rc2`) formalization in **[`proofs/serval_v2_bounds/`](../../proofs/serval_v2_bounds/README.md)** — spanning constant-read rateless MDS impossibility (`8` theorems), masked shifted-Cauchy trace-mismatch nonsingularity for `T32` and historical `T64` (`8` theorems), historical `R4`/`R6` rolling-window structural rank ceilings & sticky-tail Cauchy overflow restoration (`4` theorems), sharp width-`128` 3-row byte priority coding, $`n \le 2^{m - 1}`$ projective involution optimality & promoted $`\mathbb{F}_{2^{32}}`$ scoped tail rank increments (`3` theorems), and `Serval 3.0.0` tiered pure-XOR CRT-bucket, odd-moment & $`\mathbb{F}_{2^{32}}`$ Cauchy bounds (`6` theorems), verified at compile time by `AxiomAudit.lean` (`0` `sorry` in the `Solution` proof closure, `29` statement-only stubs in `914`-line `Challenge.lean` per Palomar convention, `0` custom axioms, `0` `native_decide`).
@@ -109,4 +109,4 @@ c_{r, s} = w_{r, 0}(s \bmod m_0) + w_{r, 1}(s \bmod m_1) + w_{r, 2}(s \bmod m_2)
 
 ---
 
-[← Ch. 3: Multi-Tier Priority Streaming](11-serval-v2-uep-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 5: Calibration, Limits & Bibliography →](08-calibration-references-and-map.md)
+[← Ch. 3: Multi-Tier Priority Streaming](11-serval-v2-uep-streaming.md) · [**Chapter Index**](../../math_details.md) · [Visual Walkthrough](../../code_details.md) · [5-Min Overview & Guarantee Matrix](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 5: Calibration, Limits & Bibliography →](08-calibration-references-and-map.md)

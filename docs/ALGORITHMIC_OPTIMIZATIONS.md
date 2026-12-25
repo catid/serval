@@ -1,6 +1,6 @@
 # Serval Streaming Algorithmic & SIMD Optimizations
 
-This technical note documents the production algorithmic and microarchitectural optimizations active in **Serval** ([`README.md`](../README.md), [`BENCHMARKS.md`](../BENCHMARKS.md), [`code_math.md`](../code_math.md)). Empirical crossover and throughput numbers below were calibrated on an x86-64 AMD Ryzen Threadripper 9980X (Zen 5), while per-TU SIMD kernel dispatch covers all x86-64 tiers (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` (`ARMv8.0-A` baseline + runtime `PMULL` & `ARMv8.2-A+SHA3` `EOR3`), freestanding `WebAssembly SIMD128`, and portable `Scalar` C++20.
+This technical note documents the production algorithmic and microarchitectural optimizations active in **Serval 3.0.0** ([`README.md`](../README.md), [`code_details.md`](../code_details.md), [`BENCHMARKS.md`](../BENCHMARKS.md), [`code_math.md`](../code_math.md)). Empirical crossover and throughput numbers below were calibrated on an x86-64 AMD Ryzen Threadripper 9980X (Zen 5), while per-TU SIMD kernel dispatch covers all x86-64 tiers (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `AVX-128`, `SSSE3`), `ARM64 NEON` (`ARMv8.0-A` baseline + runtime `PMULL` & `ARMv8.2-A+SHA3` `EOR3`), freestanding `WebAssembly SIMD128`, and portable `Scalar` C++20.
 
 ---
 

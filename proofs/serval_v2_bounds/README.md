@@ -20,7 +20,7 @@ Clears denominators in masked shifted-Cauchy matrices $`G_{i,j} = (T + x_i + y_j
 
 ### Pillar 3 — Specified `R4`/`R6` Rolling-Window Rank Ceilings & Sticky-Tail Cauchy Overflow (`ServalV2Bounds/R4RollingBounds.lean`, `4` theorems)
 
-Directly formalizes Serval's specified `R4`/`R6` rolling-window coefficient rule (`src/internal/v2_common/v2_primitives.cpp:411-496`),
+Formalizes the historical `v2` folded cyclic-exponential `R4`/`R6` rolling-window design model alongside Serval's shipped sticky-tail `HybridStickyState` top-bit `GF(2^32)` Cauchy overflow state machine (shipped `Serval 3.0.0` General rolling coefficients use Pillar 5's tiered pure-XOR CRT + 4 odd-moment law in `src/internal/v2_common/v2_primitives.hpp` and `src/internal/v2_stream/r4_stream.cpp`):
 
 ```math
 c_{r, s} = g^{(f_r \cdot (s \bmod 65535)) \bmod 65535} + \sum_{i \lt m} a_{r, i}\,\bigl(\mathrm{coord}(s \bmod W)\bigr)^i, \qquad f_r = f_{\mathrm{bank}}(\lfloor r / L \rfloor) + (r \bmod L)\cdot \frac{65535}{L},

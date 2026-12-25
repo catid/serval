@@ -21,7 +21,7 @@ This directory contains the live-video trace evaluation harness and the `1` to `
 B_{\mathrm{src}}(t) + B_{\mathrm{rep}}(t) + B_{\mathrm{rtcp\_nack}}(t) + B_{\mathrm{rtcp\_pli}}(t) + B_{\mathrm{retx}}(t) \;\le\; B_{\mathrm{wire,max}}(t) = (1 + \rho_{\mathrm{fec}}) \sum_{i \le t} L_{\mathrm{media}}(i),
 ```
 
-  deducting every systematic framing byte, length prefix, `CRC-16/CCITT`-protected priority repair header (`20 B` `kUepWireHeaderBytes` in the current unified runtime; `16 B` in the historical `483d87d95b01` trace-shootout artifact `results/r4_stage2_full_shootout_summary.csv`, plus runner repair framing in `serval_uep_eval_runner.cpp`), `16`-byte reverse-path RTCP `NACK` feedback packet ($`B_{\mathrm{rtcp\_nack}}(t)`$), `16`-byte reverse-path RTCP `PLI` keyframe-recovery request ($`B_{\mathrm{rtcp\_pli}}(t)`$), and `NACK` retransmission packet from $`B_{\mathrm{wire,max}}(t)`$ (`wire_ratio <= 1.250000`, `0` overshoots).
+  deducting every systematic framing byte, length prefix, `CRC-16/CCITT`-protected priority repair header (`20 B` `kUepWireHeaderBytes` in the unified runtime; `16 B` in the committed trace-evaluation artifact `results/r4_stage2_full_shootout_summary.csv`, plus simulator repair framing), `16`-byte reverse-path RTCP `NACK` feedback packet ($`B_{\mathrm{rtcp\_nack}}(t)`$), `16`-byte reverse-path RTCP `PLI` keyframe-recovery request ($`B_{\mathrm{rtcp\_pli}}(t)`$), and `NACK` retransmission packet from $`B_{\mathrm{wire,max}}(t)`$ (`wire_ratio <= 1.250000`, `0` overshoots).
 - **Payload Verification:** Serval arms verify every reconstructed packet via `memcmp == 0` against ground truth (`libserval_verified_pkts`), while baseline expanding-window Reed–Solomon arms verify recovery in the simulator (`sim_verified_pkts`).
 
 ## 3. Reproduction Commands
@@ -35,9 +35,8 @@ cmake --build build --parallel
 ./build/serval_uep_sfu_bench --out-csv build/r4_stage1_sfu_multistream.csv
 ./build/serval_uep_sfu_bench --multi-isa-sr-ab build/r4_stage3_multi_isa_sr_ab.csv
 
-# 3. Run the baseline 1080p60 video evaluation driver (writes simulations/uep_eval/results/m1_baselines_raw.csv,
-#    routing legacy baseline IDs via serval_uep_eval_runner.cpp's unified fallback;
-#    results/r4_stage2_full_shootout_summary.csv is the committed 483d87d95b01 shootout artifact):
+# 3. Run the 1080p60 video trace evaluation driver (results/r4_stage2_full_shootout_summary.csv
+#    is the committed 24-trace shootout summary artifact):
 python3 -B simulations/uep_eval/run_uep_eval.py --build-dir build --threads 16 --seeds 8
 
 # 4. Regenerate the 2 publication UEP PNG charts in docs/charts/ from committed CSVs (0 warnings):

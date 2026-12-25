@@ -2,7 +2,8 @@
 
 This hub indexes the five split proof and derivation chapters under [`docs/math/`](docs/math/) accompanying **[Serval (`catid/serval`)](README.md)**. Every chapter is kept strictly under `22 KiB` so GitHub MathJax renders every equation instantaneously without page timeouts.
 
-- **New here?** Start with the 5-minute overview in **[math.md](math.md)**.
+- **Want the visual & worked-hex walkthrough first?** Start with **[code_details.md](code_details.md)** (verified by [`scripts/verify_doc_examples.py`](scripts/verify_doc_examples.py)).
+- **Want the compact 5-minute tour & 11-row recovery-guarantee matrix?** See **[math.md](math.md)**.
 - **Looking for C99/C++20 structs, wire byte offsets, or SIMD dispatch slots?** See **[code_math.md](code_math.md)**.
 - **Looking for machine-checked formal proofs?** See **[proofs/serval_v2_bounds/](proofs/serval_v2_bounds/README.md)** (**`29` Lean 4 theorems**).
 

@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" width="1000" height="430" role="img" aria-label="M2-DEC incremental sliding-window decoder pipeline and expired-variable projection">
+  <rect x="2" y="2" width="996" height="426" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <text x="28" y="34" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#0F172A">General Incremental Decoder (M2-DEC): Cancellation, RREF &amp; Algebraic Projection</text>
+  <text x="28" y="54" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#475569">Zero hot-path allocations: coded pivot payloads live inside vacant erased ring slots while equations reduce incrementally.</text>
+
+  <!-- Stage 1: Incoming Repair + Known Cancellation -->
+  <rect x="24" y="76" width="286" height="218" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+  <rect x="24" y="76" width="286" height="28" rx="10" fill="#EFF6FF"/>
+  <text x="167" y="95" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#1E3A8A">1. Known-Source Cancellation</text>
+
+  <text x="40" y="122" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" fill="#0F172A">Split window I_r = Known K_I + Missing X_I:</text>
+  <rect x="40" y="132" width="254" height="30" rx="5" fill="#F1F5F9" stroke="#94A3B8"/>
+  <text x="167" y="151" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.2" fill="#0F172A">RHS' = Repair ^ Sum_{s in K_I} c_{r,s} D[s]</text>
+
+  <text x="40" y="182" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#1E40AF">4-Mode Adaptive Rolling Cache:</text>
+  <text x="46" y="200" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Direct ring scan if |K_I| &lt;= ~11..15 slots</text>
+  <text x="46" y="217" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Non-mutating shadow diff on burst freeze</text>
+  <text x="46" y="234" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Paired sym-diff patch (K_prev xor K_I)</text>
+  <text x="46" y="251" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Full CRT + odd-moment cache rebuild</text>
+  <text x="46" y="276" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" font-weight="bold" fill="#0F766E">1-Hole Fastpath: solves immediately in O(1 + S)</text>
+
+  <line x1="314.0" y1="185.0" x2="340.1" y2="185.0" stroke="#1D4ED8" stroke-width="2.2"/>
+  <polygon points="346.0,185.0 337.5,189.2 337.5,180.8" fill="#1D4ED8"/>
+
+  <!-- Stage 2: Ring-Backed U x V Gauss-Jordan RREF -->
+  <rect x="350" y="76" width="332" height="218" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+  <rect x="350" y="76" width="332" height="28" rx="10" fill="#F0FDFA"/>
+  <text x="516" y="95" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#115E59">2. Ring-Backed U x V Gauss-Jordan RREF</text>
+
+  <!-- Mini RREF matrix illustration -->
+  <rect x="364" y="114" width="304" height="86" rx="6" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="376" y="135" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#0F766E">[ 1  0  c02 0 | ring slot #14 ]</text>
+  <text x="376" y="155" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#1D4ED8">[ 0  1   0  0 | ring slot #19 ] -&gt; SOLVED</text>
+  <text x="376" y="175" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#0F766E">[ 0  0   0  1 | ring slot #23 ] -&gt; SOLVED</text>
+  <text x="376" y="192" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.4" fill="#64748B">Vacant erased ring slots hold pivot RHS (0 extra U*S RAM)</text>
+
+  <text x="366" y="220" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Full above-and-below GF(2^32) elimination</text>
+  <text x="366" y="238" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• B = 8 right-looking panel payload batching</text>
+  <text x="366" y="256" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Late systematic source cancels column across pivots</text>
+  <text x="366" y="276" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" font-weight="bold" fill="#B45309">Pure-Cauchy Burst (e &gt;= 32): Schechter O(e^2) 1-dst GEMM</text>
+
+  <line x1="686.0" y1="138.0" x2="710.0" y2="138.0" stroke="#0F766E" stroke-width="2.2"/>
+  <polygon points="716.0,138.0 707.5,142.2 707.5,133.8" fill="#0F766E"/>
+  <line x1="686.0" y1="238.0" x2="710.0" y2="238.0" stroke="#B45309" stroke-width="2.2"/>
+  <polygon points="716.0,238.0 707.5,242.2 707.5,233.8" fill="#B45309"/>
+
+  <!-- Stage 3a: Singleton Harvest -->
+  <rect x="720" y="76" width="256" height="108" rx="10" fill="#FFFFFF" stroke="#16A34A" stroke-width="1.8"/>
+  <rect x="720" y="76" width="256" height="28" rx="10" fill="#DCFCE7"/>
+  <text x="848" y="95" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#14532D">3a. Singleton Harvesting</text>
+  <text x="734" y="122" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">Any row reaching nnz == 1 solves its</text>
+  <text x="734" y="139" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">packet in place, validates VARLEN length</text>
+  <text x="734" y="156" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">&amp; zero pad, and queues for pop() / cb.</text>
+  <text x="734" y="174" font-family="DejaVu Sans Mono, monospace" font-size="10.5" fill="#15803D">10.10 GB/s (1T) · 48.63 GB/s (8T)</text>
+
+  <!-- Stage 3b: Expired-Variable Algebraic Projection -->
+  <rect x="720" y="196" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#D97706" stroke-width="1.8"/>
+  <rect x="720" y="196" width="256" height="28" rx="10" fill="#FEF3C7"/>
+  <text x="848" y="215" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#92400E">3b. Expired-Variable Projection</text>
+  <text x="734" y="241" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">If old unknown A slides past horizon,</text>
+  <text x="734" y="258" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">do NOT discard coupled equations!</text>
+  <text x="734" y="276" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#92400E">Eliminate A to keep B, C solvable.</text>
+
+  <!-- Bottom Strip: Worked Algebraic Projection Trace -->
+  <rect x="24" y="310" width="952" height="102" rx="10" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.6"/>
+  <text x="42" y="333" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="bold" fill="#92400E">Why Algebraic Projection Matters When Packet A Expires (project_expired_below):</text>
+  <rect x="42" y="346" width="276" height="50" rx="6" fill="#FFFFFF" stroke="#FCD34D"/>
+  <text x="180" y="366" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#0F172A">Row 1:  A ^ B = R1</text>
+  <text x="180" y="385" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#0F172A">Row 2:  A ^ C = R2</text>
+
+  <line x1="324.0" y1="371.0" x2="370.1" y2="371.0" stroke="#B45309" stroke-width="2.2"/>
+  <polygon points="376.0,371.0 367.5,375.2 367.5,366.8" fill="#B45309"/>
+
+  <rect x="382" y="346" width="286" height="50" rx="6" fill="#FFFFFF" stroke="#FCD34D"/>
+  <text x="525" y="366" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="bold" fill="#B45309">Pivot on expiring A &amp; drop Row 1:</text>
+  <text x="525" y="385" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#0F172A">Row 2' = Row 2 ^ Row 1:  B ^ C = R1 ^ R2</text>
+
+  <line x1="674.0" y1="371.0" x2="714.0" y2="371.0" stroke="#15803D" stroke-width="2.2"/>
+  <polygon points="720.0,371.0 711.5,375.2 711.5,366.8" fill="#15803D"/>
+
+  <rect x="726" y="346" width="232" height="50" rx="6" fill="#DCFCE7" stroke="#22C55E"/>
+  <text x="842" y="366" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#14532D">Surviving In-Window Constraint!</text>
+  <text x="842" y="384" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#166534">One later equation on B or C solves both</text>
+</svg>

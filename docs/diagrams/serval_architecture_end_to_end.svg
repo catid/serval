@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-label="Serval 3.0.0 unified streaming architecture and automatic mode routing">
+  <rect x="2" y="2" width="996" height="436" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <text x="28" y="34" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#0F172A">Serval 3.0.0 End-to-End Architecture &amp; Mode Routing (SERVAL_1.0 ABI)</text>
+  <text x="28" y="54" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#475569">One zero-allocation C99/C++20 API (21 exports) routing automatically across three causal sliding-window engines.</text>
+
+  <!-- Top Bar: Public API -->
+  <rect x="24" y="70" width="952" height="52" rx="9" fill="#1E293B"/>
+  <text x="500" y="92" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="bold" fill="#F8FAFC">Unified Public Surface: &lt;serval/serval.h&gt; (C99) · &lt;serval/serval.hpp&gt; (C++20) · Rust · Go · Python · SwiftPM · WASM</text>
+  <text x="500" y="111" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#93C5FD">serval_plan() -&gt; resolve_config(): Priority -&gt; Tiny (AUTO: S_max &lt;= 64 &amp; W &lt;= 128) -&gt; General (W = 1..16,384, S_max &lt;= 65,536)</text>
+
+  <line x1="176.0" y1="122.0" x2="176.0" y2="143.1" stroke="#475569" stroke-width="2.2"/>
+  <polygon points="176.0,149.0 171.8,140.5 180.2,140.5" fill="#475569"/>
+  <line x1="500.0" y1="122.0" x2="500.0" y2="143.1" stroke="#475569" stroke-width="2.2"/>
+  <polygon points="500.0,149.0 495.8,140.5 504.2,140.5" fill="#475569"/>
+  <line x1="824.0" y1="122.0" x2="824.0" y2="143.1" stroke="#475569" stroke-width="2.2"/>
+  <polygon points="824.0,149.0 819.8,140.5 828.2,140.5" fill="#475569"/>
+
+  <!-- Column 1: Priority Mode -->
+  <rect x="24" y="152" width="304" height="196" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+  <rect x="24" y="152" width="304" height="28" rx="10" fill="#EFF6FF"/>
+  <text x="176" y="171" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#1E3A8A">1. Priority Mode (UEP Media)</text>
+  <text x="38" y="196" font-family="DejaVu Sans Mono, monospace" font-size="10.5" fill="#1D4ED8">W = 16..256, S_max = 1..16,383 B</text>
+  <text x="38" y="215" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Unpadded HIGH / MED / LOW slots</text>
+  <text x="38" y="233" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• W&lt;=128: PriorityWidth128 (74 GF8</text>
+  <text x="38" y="249" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">  rows + 0xAC GF16 4th + GF32 tail)</text>
+  <text x="38" y="267" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• W=129..176 (224): 15x240 + GF32</text>
+  <text x="38" y="285" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• W=177..256: PRIORITY_16 Cauchy</text>
+  <text x="38" y="303" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• 20 B CRC-16/CCITT support header</text>
+  <text x="38" y="324" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#1E3A8A">Decoder: 2-Stage H-First Schur RREF</text>
+  <text x="38" y="340" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#475569">209.3 GB/s 16T enc · 37% less freeze</text>
+
+  <!-- Column 2: Tiny Mode -->
+  <rect x="348" y="152" width="304" height="196" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>
+  <rect x="348" y="152" width="304" height="28" rx="10" fill="#F0FDFA"/>
+  <text x="500" y="171" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#115E59">2. Tiny Mode (T32, 67 B)</text>
+  <text x="362" y="196" font-family="DejaVu Sans Mono, monospace" font-size="10.5" fill="#0F766E">W = 1..128, S_max = 1..64 B (AUTO)</text>
+  <text x="362" y="215" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Exact 67 B self-describing frame:</text>
+  <text x="362" y="232" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">  2 B hdr + 64 B body + 1 B flag</text>
+  <text x="362" y="250" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Shifted Cauchy (T = 0x80000000)</text>
+  <text x="362" y="268" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Trace mismatch: 30/30 e&lt;=3 masks</text>
+  <text x="362" y="286" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• 0..64 B via 0x01 sentinel + f_s bit</text>
+  <text x="362" y="304" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• (T ^ z) 0-inversion 1-hole fastpath</text>
+  <text x="362" y="324" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#115E59">Decoder: Joint GF(2^32) + F_2 Preflight</text>
+  <text x="362" y="340" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#475569">100-110 ns emit · 30.56 KiB @ W=64</text>
+
+  <!-- Column 3: General Mode -->
+  <rect x="672" y="152" width="304" height="196" rx="10" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
+  <rect x="672" y="152" width="304" height="28" rx="10" fill="#F5F3FF"/>
+  <text x="824" y="171" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#4C1D95">3. General Mode (R4 + Cauchy)</text>
+  <text x="686" y="196" font-family="DejaVu Sans Mono, monospace" font-size="10.5" fill="#5B21B6">W = 1..16,384, S_max = 1..65,536 B</text>
+  <text x="686" y="215" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• W&lt;64: Direct top-bit GF(2^32) Cauchy</text>
+  <text x="686" y="233" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• W&gt;=64: 3-bank pure-XOR CRT + 4</text>
+  <text x="686" y="249" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">  odd moments (SlideExact, 0 warmups)</text>
+  <text x="686" y="267" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Top-bit Cauchy overflow &amp; sticky</text>
+  <text x="686" y="283" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">  SERVAL_TAIL (8 + S B wire frame)</text>
+  <text x="686" y="303" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• Schechter O(e^2) burst + projection</text>
+  <text x="686" y="324" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#4C1D95">Decoder: Ring-Backed M2-DEC U x V</text>
+  <text x="686" y="340" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#475569">351 ns emit · 10.10 GB/s 1T decode</text>
+
+  <!-- Bottom Bar: Shared Tower & SIMD Dispatch -->
+  <rect x="24" y="364" width="952" height="58" rx="9" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1.6"/>
+  <text x="500" y="386" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#0F172A">Shared Foundation: 0x11D GF(2^8) ⊂ GF(2^16) ⊂ GF(2^32) Planar [p0, p2, p1, p3] Tower + 29 Lean 4 Proofs</text>
+  <text x="500" y="406" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#334155">9 KernelTable Slots + 17 Stream Leaves: AVX-512+GFNI · AVX-512 · AVX2+GFNI · AVX2 · AVX-128 · SSSE3 · NEON (v8.0/PMULL/SHA3) · WASM SIMD128 · Scalar</text>
+</svg>

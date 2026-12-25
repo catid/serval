@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 410" width="1000" height="410" role="img" aria-label="Shared 32-bit Artin-Schreier finite-field tower and zero-transpose planar quarter-slice packet layout">
+  <rect x="2" y="2" width="996" height="406" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <text x="28" y="34" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#0F172A">Shared 32-Bit Artin-Schreier Tower &amp; Zero-Transpose [p0, p2, p1, p3] Layout</text>
+  <text x="28" y="54" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#475569">One packet buffer simultaneously aligns bytewise GF(2^8), 2-plane GF(2^16), and 4-plane GF(2^32) SIMD kernels.</text>
+
+  <!-- Left Card: 3-Rung Tower -->
+  <rect x="24" y="72" width="430" height="318" rx="10" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
+  <rect x="24" y="72" width="430" height="28" rx="10" fill="#F5F3FF"/>
+  <text x="239" y="91" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#4C1D95">1. Iterated Quadratic Artin-Schreier Field Tower</text>
+
+  <!-- Rung 3: GF(2^32) -->
+  <rect x="44" y="114" width="390" height="68" rx="7" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.5"/>
+  <text x="239" y="134" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#4C1D95">Rung 3: GF(2^32) = GF(2^16)[v] / (v^2 + v + 0x2000)</text>
+  <text x="239" y="152" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#5B21B6">A = A_0 + A_1*v = (b0 + b1*u) + (b2 + b3*u)*v</text>
+  <text x="239" y="170" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#4C1D95">beta = 0x20*u, Tr(beta)=1 · 9 byte-muls / 4 B (vs 16 naive)</text>
+
+  <line x1="239.0" y1="204.0" x2="239.0" y2="189.9" stroke="#6D28D9" stroke-width="2.2"/>
+  <polygon points="239.0,184.0 243.2,192.5 234.8,192.5" fill="#6D28D9"/>
+
+  <!-- Rung 2: GF(2^16) -->
+  <rect x="44" y="206" width="390" height="68" rx="7" fill="#CCFBF1" stroke="#0D9488" stroke-width="1.5"/>
+  <text x="239" y="226" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#115E59">Rung 2: GF(2^16) = GF(2^8)[u] / (u^2 + u + 0x20)</text>
+  <text x="239" y="244" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#0F766E">k = w0 + w1*u,  k*(A_0 + A_1*v) = (k*A_0) + (k*A_1)*v</text>
+  <text x="239" y="262" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#134E4A">Tr(0x20)=1, g_16=0x0104 · 3 Karatsuba byte-muls / 2 B (= 6 / 4 B)</text>
+
+  <line x1="239.0" y1="296.0" x2="239.0" y2="281.9" stroke="#0F766E" stroke-width="2.2"/>
+  <polygon points="239.0,276.0 243.2,284.5 234.8,284.5" fill="#0F766E"/>
+
+  <!-- Rung 1: GF(2^8) -->
+  <rect x="44" y="298" width="390" height="74" rx="7" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.5"/>
+  <text x="239" y="318" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#1E3A8A">Rung 1: GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) [0x11D]</text>
+  <text x="239" y="336" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#1E40AF">g_8 = 0x02 (order 255) · 1 byte-mul / B (= 4 / 4 B; 0 for XOR)</text>
+  <text x="239" y="355" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#334155">1-insn VGF2P8AFFINEQB (x86 GFNI) · PMULL.P8 + split-nibble (NEON)</text>
+
+  <!-- Right Card: Planar Quarter-Slice Memory Layout -->
+  <rect x="470" y="72" width="506" height="318" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+  <rect x="470" y="72" width="506" height="28" rx="10" fill="#EFF6FF"/>
+  <text x="723" y="91" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#1E3A8A">2. Coded Slot Memory Order: [p0 | p2 | p1 | p3] (S = 4P Bytes)</text>
+
+  <text x="488" y="120" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.2" fill="#334155">Notice p2 sits BEFORE p1 so u-low bytes (b0, b2) and u-high bytes (b1, b3) stay contiguous:</text>
+
+  <!-- 4 Quarter Planes -->
+  <rect x="488" y="134" width="112" height="54" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="544" y="156" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="bold" fill="#1E3A8A">p0 (P B)</text>
+  <text x="544" y="175" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#1E40AF">b0 (1)</text>
+
+  <rect x="606" y="134" width="112" height="54" rx="6" fill="#BFDBFE" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="662" y="156" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="bold" fill="#1E3A8A">p2 (P B)</text>
+  <text x="662" y="175" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#1E40AF">b2 (v)</text>
+
+  <rect x="728" y="134" width="112" height="54" rx="6" fill="#CCFBF1" stroke="#0D9488" stroke-width="1.6"/>
+  <text x="784" y="156" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="bold" fill="#115E59">p1 (P B)</text>
+  <text x="784" y="175" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#0F766E">b1 (u)</text>
+
+  <rect x="846" y="134" width="112" height="54" rx="6" fill="#99F6E4" stroke="#0D9488" stroke-width="1.6"/>
+  <text x="902" y="156" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="bold" fill="#115E59">p3 (P B)</text>
+  <text x="902" y="175" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#0F766E">b3 (u*v)</text>
+
+  <!-- Span bars showing how each field sees the buffer -->
+  <!-- GF(2^8) bar -->
+  <rect x="488" y="204" width="470" height="38" rx="6" fill="#EFF6FF" stroke="#3B82F6"/>
+  <text x="723" y="221" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.3" font-weight="bold" fill="#1D4ED8">GF(2^8) Scale (CRT taps, Priority_8): 1 contiguous 4P-byte sweep</text>
+  <text x="723" y="235" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.3" fill="#1E40AF">1.0 byte-mul/B (4 per 4 B; 0 for pure-XOR buckets &amp; Row 0)</text>
+
+  <!-- GF(2^16) two half bars -->
+  <rect x="488" y="252" width="230" height="44" rx="6" fill="#F0FDFA" stroke="#0D9488"/>
+  <text x="603" y="270" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#115E59">GF(2^16) Low Half lo (2P B)</text>
+  <text x="603" y="286" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#0F766E">[p0 || p2] = [b0, b2]</text>
+
+  <rect x="728" y="252" width="230" height="44" rx="6" fill="#F0FDFA" stroke="#0D9488"/>
+  <text x="843" y="270" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#115E59">GF(2^16) High Half hi (2P B)</text>
+  <text x="843" y="286" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#0F766E">[p1 || p3] = [b1, b3]</text>
+
+  <text x="723" y="313" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#0F766E">Because k*(A_0 + A_1*v) = k*A_0 + (k*A_1)*v, GF(2^16) runs 1 2P-byte Karatsuba call (1.5 muls/B)!</text>
+
+  <!-- GF(2^32) bar -->
+  <rect x="488" y="324" width="470" height="50" rx="6" fill="#F5F3FF" stroke="#8B5CF6"/>
+  <text x="723" y="344" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.3" font-weight="bold" fill="#5B21B6">GF(2^32) Scale (Cauchy overflow, M2-DEC RREF, T32 body): 4 x P-byte planes</text>
+  <text x="723" y="362" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.3" fill="#4C1D95">2-level Karatsuba on (p0,p1), (p2,p3), (p0^p2, p1^p3) -&gt; 2.25 byte-muls/B (9 / 4 B)</text>
+</svg>

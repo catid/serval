@@ -1,6 +1,6 @@
 # Serval: Code <-> Math Cross-Reference
 
-This document maps the mathematical structures and streaming algorithms in **[math.md](math.md)** and **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-paradigms-and-tower.md)) directly to their C99/C++20 realization: public ABI structs and exports, unified routing rules, wire frame formats, finite-field tower tables, multi-ISA SIMD dispatch tables, workspace layouts, and machine-checked Lean 4 theorems.
+This document maps the streaming algorithms and mathematical structures in **[code_details.md](code_details.md)**, **[math.md](math.md)**, and **[math_details.md](math_details.md)** ([`docs/math/`](docs/math/01-paradigms-and-tower.md)) directly to their C99/C++20 realization: public ABI structs and exports, unified routing rules, wire frame formats, finite-field tower tables, multi-ISA SIMD dispatch tables, workspace layouts, and machine-checked Lean 4 theorems.
 
 ## Table of Contents
 1. [Public C99 / C++20 Surface & ABI Struct Layouts](#1-public-c99--c20-surface--abi-struct-layouts)
@@ -144,4 +144,5 @@ Every SIMD translation unit is compiled in strict per-TU isolation ([`cmake/nati
 | `tests/test_*.cpp`, `tests/test_abi_c99.c`, `tests/audit_isa.py` | Configuration-dependent CTest suite (`10` C++ verification binaries + `1..3` C99 ABI targets = `13` default CTests covering tower algebra, cross-ISA kernel parity, headers, C99/C++20 ABI, adversarial inputs, frozen-window Cauchy/tail recovery, differential fuzzing, and namespace coexistence; `+3` `fuzz_*_smoke` targets when `SERVAL_BUILD_FUZZERS=ON`) + ELF/ISA/spill/ABI auditor. |
 | `fuzz/fuzz_{stream,headers,c_api}.cpp` | 3 Clang `libFuzzer + ASan + UBSan` targets (`cmake/fuzz.cmake`) covering stateful streaming, malformed wire headers/CRC-16, and C99/C++20 batch & option contracts. |
 | `bindings/{rust,go,python,wasm}/` | Self-contained Rust (`purrfec-serval` / `purrfec-serval-sys`), Go (`cgo`), Python (`purrfec-serval`, `ctypes` PEP 3118 buffer-protocol), and zero-import freestanding WebAssembly `SIMD128` bindings with zero native codec allocations after handle creation. |
+| `docs/diagrams/*.svg`, `scripts/verify_doc_examples.py` | 6 light/dark-safe architectural & algebraic SVG diagrams embedded in [`code_details.md`](code_details.md) plus the standalone executable Python finite-field verifier checking every worked numerical example and `PriorityWidth128` / `T32` / GFNI identity. |
 | `proofs/serval_v2_bounds/` | **`29` machine-checked Lean 4 theorems** (`RatelessMdsBound.lean` `8`, `ShiftedCauchy.lean` `8`, `R4RollingBounds.lean` `4`, `PriorityWidth128.lean` `3`, `CrtBucketBounds.lean` `6`) + `AxiomAudit.lean` ([Ch. 4](docs/math/10-serval-v2-formal-proofs.md)). |
