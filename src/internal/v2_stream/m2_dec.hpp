@@ -30,9 +30,6 @@ struct M2DecStats {
     uint64_t total_recovered = 0u;
     uint64_t late_free_sources = 0u;
     uint64_t late_piv_sources = 0u;
-    uint64_t horizon_staged = 0u;
-    uint64_t horizon_replayed = 0u;
-    uint32_t horizon_max_staged = 0u;
     uint32_t active_pivots = 0u;
     uint32_t active_vars = 0u;
     uint32_t deferred_count = 0u;
@@ -95,8 +92,9 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept;
                                                            bool& out_fast_empty,
                                                            bool prevalidated = false) noexcept;
 
-[[nodiscard]] serval_status_t m2_decoder_peek_packet(const M2Decoder* dec,
-                                                     serval_packet_t* out_pkt) noexcept;
+[[nodiscard]] serval_status_t m2_decoder_peek_packet(M2Decoder* dec,
+                                                     serval_packet_t* out_pkt,
+                                                     bool& out_fast_empty) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_pop_packet(M2Decoder* dec,
                                                     uint8_t* out_data,

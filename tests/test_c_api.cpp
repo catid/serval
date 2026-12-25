@@ -1008,6 +1008,31 @@ int main() {
         std::printf("[PASS] Tri-Audit C API regressions (TA-S19 empty-pop parity & TA-S20 fixed-size NULL/0)\n");
     };
     test_tri_audit_c_api_regressions();
+
+    // Round 3 Quad-Model Audit C API regression (SV-BUG-04: SERVAL_MODE_PRIORITY auto-promotion with pending_repairs)
+    {
+        serval_stream_params_t p1{};
+        serval_stream_params_default(&p1);
+        p1.mode = SERVAL_MODE_PRIORITY;
+        p1.window_packets = 176u;
+        p1.max_packet_bytes = 1200u;
+        serval_decoder_limits_t l1{};
+        serval_decoder_limits_default(&l1);
+        l1.pending_repairs = 33u;  // 176 + 2 * 33 = 242 > 240 -> auto-promotes to SERVAL_MODE_PRIORITY_16
+        serval_plan_t pl1{};
+        CHECK(serval_plan(&p1, &l1, &pl1) == SERVAL_OK);
+        CHECK(pl1.resolved_mode == SERVAL_MODE_PRIORITY_16);
+
+        serval_stream_params_t p2 = p1;
+        p2.window_packets = 224u;
+        serval_decoder_limits_t l2 = l1;
+        l2.pending_repairs = 16u;  // W=224 > 176 -> SERVAL_MODE_PRIORITY_16 with pending_repairs=16
+        serval_plan_t pl2{};
+        CHECK(serval_plan(&p2, &l2, &pl2) == SERVAL_OK);
+        CHECK(pl2.resolved_mode == SERVAL_MODE_PRIORITY_16);
+        std::printf("[PASS] Round 3 C API regression (SV-BUG-04 SERVAL_MODE_PRIORITY pending_repairs auto-promotion)\n");
+    }
+
     std::printf("ALL C API TESTS PASSED!\n");
     return 0;
 }

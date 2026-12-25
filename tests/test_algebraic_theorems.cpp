@@ -117,54 +117,137 @@ void test_phi_8_to_32_subfield_linearity() {
     std::printf("[PASS] Exact Phi_{8->32} GF(2^8)-linearity subfield promotion theorem (65,536 checks)\n");
 }
 
+uint32_t gf16_rank(std::vector<std::vector<uint16_t>> mat) {
+    const size_t rows = mat.size();
+    if (rows == 0u) return 0u;
+    const size_t cols = mat[0].size();
+    uint32_t rank = 0u;
+    for (size_t c = 0u; c < cols && rank < rows; ++c) {
+        size_t piv = rank;
+        while (piv < rows && mat[piv][c] == 0u) ++piv;
+        if (piv == rows) continue;
+        std::swap(mat[rank], mat[piv]);
+        const uint16_t inv = gf16_inv(mat[rank][c]);
+        for (size_t j = c; j < cols; ++j) {
+            mat[rank][j] = gf16_mul(mat[rank][j], inv);
+        }
+        for (size_t r = 0u; r < rows; ++r) {
+            if (r != rank && mat[r][c] != 0u) {
+                const uint16_t f = mat[r][c];
+                for (size_t j = c; j < cols; ++j) {
+                    mat[r][j] ^= gf16_mul(f, mat[rank][j]);
+                }
+            }
+        }
+        ++rank;
+    }
+    return rank;
+}
+
 void test_r4_profiles_and_bank_rollovers() {
-    const uint32_t kProfiles[9] = {64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u};
     const auto& tbl16 = gf16_log_exp_tables();
 
-    for (uint32_t W : kProfiles) {
+    // 1. Verify universal W in [64, 16384] profile eligibility (including non-power-of-two W=100, W=1000!)
+    for (uint32_t W : {64u, 100u, 128u, 256u, 300u, 512u, 1000u, 1024u, 2048u, 4096u, 8192u, 16384u}) {
         R4ProfileParams pp{};
         CHECK(r4_get_profile_params(W, pp));
         CHECK(pp.w == W);
-        CHECK(pp.L == pp.A * pp.d);
-        CHECK((pp.d == 3u || pp.d == 5u));
-        CHECK(65535u % pp.L == 0u);
-        CHECK(pp.B_period > 0u);
-        CHECK(pp.scan_steps > 0u && pp.scan_steps <= pp.L);
+    }
+    R4ProfileParams bad{};
+    CHECK(!r4_get_profile_params(0u, bad));
+    CHECK(!r4_get_profile_params(32u, bad));
+    CHECK(!r4_get_profile_params(63u, bad));
+    CHECK(!r4_get_profile_params(16385u, bad));
 
-        // Verify GF(2^8) d-th root of unity powers: rho^0 == 1, rho != 1, rho^d == 1!
-        const uint32_t step_exp = 65535u / pp.d;
-        for (uint32_t k = 0u; k < pp.d; ++k) {
-            const uint16_t e16 = tbl16.exp_table[(k * step_exp) % 65535u];
-            CHECK((e16 >> 8u) == 0u);  // Strictly in subfield GF(2^8)!
-        }
-
-        // Verify full bank-period rollover uniqueness: all B_period * L frequencies in [1..65534] are distinct
-        // and strictly periodic with period B_period * L!
-        const uint64_t full_cycle = static_cast<uint64_t>(pp.B_period) * static_cast<uint64_t>(pp.L);
-        std::set<uint32_t> freqs;
-        for (uint64_t ord = 0u; ord < full_cycle; ++ord) {
-            const uint32_t f0 = r4_freq(pp, ord);
-            const uint32_t f1 = r4_freq(pp, ord + full_cycle);
-            CHECK(f0 >= 1u && f0 < 65535u);
-            CHECK(f0 == f1);
-            freqs.insert(f0);
-        }
-        CHECK(freqs.size() == full_cycle);
-
-        // Verify bank base step consistency across 4 bank rollovers
-        for (uint64_t q = 0u; q <= static_cast<uint64_t>(pp.B_period) + 4u; ++q) {
-            const uint32_t bq = r4_bank_base_freq(pp, q);
-            CHECK(bq == r4_freq(pp, q * static_cast<uint64_t>(pp.L)));
-            for (uint32_t j = 0u; j < pp.L; ++j) {
-                CHECK(r4_freq(pp, q * static_cast<uint64_t>(pp.L) + j) == bq + j * (65535u / pp.L));
-            }
+    // 2. Verify division-free mod65535_u64 and v3_crt_residues across 64-bit boundary values
+    for (uint64_t s : {uint64_t{0}, uint64_t{1}, uint64_t{65534}, uint64_t{65535}, uint64_t{65536},
+                       uint64_t{0xFFFFFFFFULL}, uint64_t{0x123456789ABCDEF0ULL}, uint64_t{0x7FFFFFFFFFFFFFFFULL}}) {
+        CHECK(mod65535_u64(s) == static_cast<uint32_t>(s % UINT64_C(65535)));
+        for (uint32_t w : {128u, 1024u, 8192u}) {
+            const V3CrtTier ct = v3_crt_tier_for_w(w);
+            uint32_t r0 = 0u, r1 = 0u, r2 = 0u;
+            v3_crt_residues(ct, s, r0, r1, r2);
+            CHECK(r0 == static_cast<uint32_t>(s % ct.m0));
+            CHECK(r1 == static_cast<uint32_t>(s % ct.m1));
+            CHECK(r2 == static_cast<uint32_t>(s % ct.m2));
         }
     }
 
-    R4ProfileParams bad{};
-    CHECK(!r4_get_profile_params(100u, bad));
-    CHECK(!r4_get_profile_params(32u, bad));
-    std::printf("[PASS] All 9 R4 rolling profile parameterizations & full bank-period rollovers verified\n");
+    // 3. Verify Tier 0/1/2 strided evaluation & O(1) modular-inverse 1-unknown coefficient equivalence
+    for (uint32_t test_w : {128u, 1024u, 8192u}) {
+        const V3CrtTier ct = v3_crt_tier_for_w(test_w);
+        const uint32_t eval_cnt = static_cast<uint32_t>(ct.taps) * 3u;
+        uint8_t seed[32]{};
+        for (uint32_t i = 0u; i < 32u; ++i) seed[i] = static_cast<uint8_t>(i * 7u + 3u);
+        V3RowPlan plan{};
+        v3_make_row_coeffs(ct, seed, 42u, 7u, tbl16, plan);
+        uint16_t e_slots[48]{};
+        uint8_t e_coeffs[48]{};
+        uint16_t e_wm16[4]{};
+        v3_make_emit_coeffs(ct, seed, 42u, 7u, e_slots, e_coeffs, e_wm16);
+        for (uint32_t i = 0u; i < eval_cnt; ++i) {
+            CHECK(plan.eval_slots[i] == e_slots[i]);
+            CHECK(plan.eval_coeffs[i] == e_coeffs[i]);
+        }
+        for (uint32_t j = 0u; j < 4u; ++j) CHECK(plan.wm16[j] == e_wm16[j]);
+
+        for (uint32_t s = 0u; s < 4080u; ++s) {
+            uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
+            v3_crt_stored_slots(ct, s, s0, s1, s2);
+            uint8_t strided_eval = 0u;
+            for (uint32_t i = 0u; i < eval_cnt; ++i) {
+                if (e_slots[i] == s0 || e_slots[i] == s1 || e_slots[i] == s2) {
+                    strided_eval ^= e_coeffs[i];
+                }
+            }
+            const uint8_t direct_eval = static_cast<uint8_t>(
+                plan.slot_w0[s % ct.m0] ^ plan.slot_w1[s % ct.m1] ^ plan.slot_w2[s % ct.m2]);
+            CHECK(strided_eval == direct_eval);
+
+            uint16_t e1_slots[48]{};
+            uint8_t e1_coeffs[48]{};
+            uint16_t e1_wm16[4]{};
+            const uint16_t c1 = v3_make_emit_and_1coeff(ct, seed, 42u, 7u, s, tbl16, e1_slots, e1_coeffs, e1_wm16);
+            CHECK(c1 == v3_eval_coeff16(ct, plan, tbl16, s));
+        }
+    }
+
+    // 4. Verify Best4 {0, 120, 136, 256} and 2x2x2 / 3x2x2 Frobenius subfield cubes achieve FULL RANK!
+    {
+        uint8_t seed[32]{};
+        R4ProfileParams pp1024{};
+        CHECK(r4_get_profile_params(1024u, pp1024));
+
+        // Best4 = {0, 120, 136, 256} (destroyed any 3-bank CRT + <=2 moments, solved 4/4 by 4 odd GF(2^16) moments!)
+        const uint64_t best4[4] = {0u, 120u, 136u, 256u};
+        std::vector<std::vector<uint16_t>> m_best4(4u, std::vector<uint16_t>(4u));
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                m_best4[r][c] = static_cast<uint16_t>(r4_coeff(4u, pp1024, seed, 0u, r, best4[c]));
+            }
+        }
+        CHECK(gf16_rank(m_best4) == 4u);
+
+        // 2x2x2 GF(2^8)-affine cube {1,2,3,4,5,6,7,8} - 1 = {0..7} (y_s = s + 1 in GF(2^8)!)
+        // and 3x2x2 cube {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+        std::vector<std::vector<uint16_t>> m_cube8(8u, std::vector<uint16_t>(8u));
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            for (uint32_t c = 0u; c < 8u; ++c) {
+                m_cube8[r][c] = static_cast<uint16_t>(r4_coeff(4u, pp1024, seed, 0u, r, c));
+            }
+        }
+        CHECK(gf16_rank(m_cube8) == 8u);
+
+        std::vector<std::vector<uint16_t>> m_cube12(12u, std::vector<uint16_t>(12u));
+        for (uint32_t r = 0u; r < 12u; ++r) {
+            for (uint32_t c = 0u; c < 12u; ++c) {
+                m_cube12[r][c] = static_cast<uint16_t>(r4_coeff(4u, pp1024, seed, 0u, r, c));
+            }
+        }
+        CHECK(gf16_rank(m_cube12) == 12u);
+    }
+
+    std::printf("[PASS] Serval v3 Tier 0/1/2 CRT periods, parity-fold identity, Best4 & Frobenius cubes verified\n");
 }
 
 }  // namespace

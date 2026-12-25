@@ -682,8 +682,8 @@ async function main() {
   // 1. Zero-import & C99 ABI introspection verification
   assert.equal(WebAssembly.Module.imports(simdMod.module).length, 0, "serval_simd128.wasm must have 0 host imports");
   assert.equal(WebAssembly.Module.imports(scalarMod.module).length, 0, "serval_scalar.wasm must have 0 host imports");
-  assert.equal(simdMod.version(), "1.0.0");
-  assert.equal(scalarMod.version(), "1.0.0");
+  assert.equal(simdMod.version(), "3.0.0");
+  assert.equal(scalarMod.version(), "3.0.0");
   assert.equal(simdMod.activeIsa(), SERVAL_ISA.WASM_SIMD128);
   assert.equal(scalarMod.activeIsa(), SERVAL_ISA.SCALAR);
   assert.equal(simdMod.isaSupported(SERVAL_ISA.WASM_SIMD128), true);
@@ -758,6 +758,40 @@ async function main() {
       seed: 0x404,
     },
   ];
+
+
+  // SV-BUG-10 [P2]: Single-call WASM throws attach err.status === SERVAL_STATUS.<CODE>
+  {
+    const enc = scalarMod.createEncoder({
+      mode: SERVAL_MODE.GENERAL,
+      framing: SERVAL_FRAMING.FIXED_SIZE,
+      windowPackets: 16,
+      maxPacketBytes: 64,
+    });
+    try {
+      let caught = null;
+      try {
+        // Emitting repair before any source packet triggers SERVAL_EMPTY / status error
+        enc.emitRepairView();
+      } catch (e) {
+        caught = e;
+      }
+      assert(caught instanceof Error, "expected emitRepair on empty encoder to throw");
+      assert.strictEqual(caught.status, SERVAL_STATUS.EMPTY, `expected err.status === EMPTY, got ${caught?.status}`);
+
+      let caughtInvalid = null;
+      try {
+        enc.addSource(new Uint8Array(32)); // wrong fixed size -> SERVAL_SIZE
+      } catch (e) {
+        caughtInvalid = e;
+      }
+      assert(caughtInvalid instanceof Error, "expected wrong fixed-size addSource to throw");
+      assert.strictEqual(caughtInvalid.status, SERVAL_STATUS.SIZE, `expected err.status === SIZE, got ${caughtInvalid?.status}`);
+      console.log("  [PASS] SV-BUG-10 single-call WASM err.status property");
+    } finally {
+      enc.destroy();
+    }
+  }
 
   for (const suite of paritySuites) {
     verifyStreamingParity(simdMod, scalarMod, suite);

@@ -194,6 +194,7 @@ int main() { return (int)f(1, 2); }
 EOF
     then
         CORE_DEFS+=(-DSERVAL_HAS_NEON_PMULL_KERNELS=1)
+        add_tier_jobs "NEON_PMULL" "-DSERVAL_TU_NEON_PMULL=1 -DSERVAL_HAS_NEON_PMULL_KERNELS=1 ${ARM64_BASE_STR}"
     fi
     add_tier_jobs "NEON" "-DSERVAL_TU_NEON=1 ${ARM64_BASE_STR}"
     if supports_flags "${ARM64_SHA3_FL[@]}"; then

@@ -14,7 +14,7 @@
 //         Schur RREF decoding, and automatic lossless GF(2^8) -> GF(2^32) tail/overflow promotion
 //         (up to 65,536 promoted GF(2^32) repairs per endpoint).
 //       * `SERVAL_V2_LAW_UEP_GF16_CAUCHY`: 2-plane GF(2^16) Cauchy (`W <= 256`, 32,768 rows/endpoint).
-//       * `SERVAL_V2_LAW_UEP_2TIER_EGS` / `SERVAL_V2_LAW_UEP_3TIER_EGS`: 4-plane GF(2^32) EGS Cauchy.
+//       * `SERVAL_V2_LAW_DEFAULT`: 4-plane GF(2^32) Cauchy.
 //   - Self-describing 20-byte CRC-16/CCITT-protected wire header (`kUepWireHeaderBytes = 20`)
 //     carrying field family, scope bit, `epoch_lo8`, `wire_qwire`, `avail_span`, canonical
 //     `All` / `Mask64` / `Runs4` / `AnchorMask48` support descriptor, `crc16_le`, `ord16`, and `end_lo16`.
@@ -63,9 +63,6 @@ struct UepDecoderStats {
            static_cast<uint64_t>(ord31 & 0x7FFFFFFFu);
 }
 
-[[nodiscard]] uint32_t uep_test_cauchy_x_r(uint64_t session_epoch, uint32_t ord31) noexcept;
-[[nodiscard]] uint32_t uep_test_cauchy_coeff_gf32(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
-[[nodiscard]] uint16_t uep_test_cauchy_coeff_gf16(uint64_t session_epoch, uint32_t ord31, uint64_t source_seq) noexcept;
 [[nodiscard]] uint8_t uep_test_norm_cauchy_coeff_gf8(uint32_t row_label, uint64_t source_seq, uint32_t w) noexcept;
 [[nodiscard]] UepDecoderStats uep_decoder_get_stats(const UepDecoder* dec) noexcept;
 #if defined(SERVAL_ENABLE_TEST_HOOKS)
@@ -158,8 +155,6 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept;
                                                        size_t out_cap,
                                                        size_t* out_written,
                                                        bool prevalidated = false) noexcept;
-
-[[nodiscard]] uint64_t uep_encoder_source_count(const UepEncoder* enc) noexcept;
 
 // Unwraps 16-bit `end_lo16` relative to `opts.source_id` before any packet is observed
 // (`newest_seq in [source_id .. source_id + 32767]`) and within `[-32768, +32767]` of

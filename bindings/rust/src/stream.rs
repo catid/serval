@@ -267,7 +267,7 @@ pub fn version() -> &'static str {
     unsafe {
         CStr::from_ptr(ffi::serval_version())
             .to_str()
-            .unwrap_or("1.0.0")
+            .unwrap_or("3.0.0")
     }
 }
 

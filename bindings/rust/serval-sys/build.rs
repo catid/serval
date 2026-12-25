@@ -642,6 +642,14 @@ fn main() {
             && compiler_supports_arm64_pmull(&compiler, is_msvc, &arm64_baseline_flags)
         {
             core_global_defs.push("SERVAL_HAS_NEON_PMULL_KERNELS");
+            leaves.push(LeafGroup {
+                lib_name: "serval_isa_neon_pmull",
+                tier: "NEON_PMULL",
+                core_defs: &["SERVAL_HAS_NEON_PMULL_KERNELS"],
+                tu_defs: &["SERVAL_TU_NEON_PMULL", "SERVAL_HAS_NEON_PMULL_KERNELS"],
+                req_flags: Vec::new(),
+                extra_flags: arm64_baseline_flags.clone(),
+            });
         }
         leaves.push(LeafGroup {
             lib_name: "serval_isa_neon",

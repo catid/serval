@@ -89,16 +89,10 @@ struct Arm64NibbleOps {
     static SERVAL_FORCE_INLINE Vec load_pkt_lanes16(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
         return vld1q_u8(srcs[0] + off);
     }
-    static SERVAL_FORCE_INLINE Vec load_pkt_lanes8(const uint8_t* const* srcs, uint32_t, size_t off) noexcept {
-        return vcombine_u8(vld1_u8(srcs[0] + off), vdup_n_u8(0u));
-    }
-    static SERVAL_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept { return v; }
+static SERVAL_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept { return v; }
     static SERVAL_FORCE_INLINE Vec16 loadu16(const uint8_t* p) noexcept { return vld1q_u8(p); }
     static SERVAL_FORCE_INLINE void storeu16(uint8_t* p, Vec16 v) noexcept { vst1q_u8(p, v); }
-    static SERVAL_FORCE_INLINE Vec16 pack_lo64(Vec16 a, Vec16 b) noexcept {
-        return vcombine_u8(vget_low_u8(a), vget_low_u8(b));
-    }
-    static SERVAL_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return veorq_u8(a, b); }
+static SERVAL_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return veorq_u8(a, b); }
 };
 
 #include "internal/v2_stream/v2_stream_nibble_impl.hpp"
@@ -174,12 +168,6 @@ static SERVAL_FORCE_INLINE uint8x16_t arm64_reduce_pmull_p8(uint8x16_t acc_lo,
     const uint8x16_t r_lo = vqtbl1q_u8(red_lo_tbl, vandq_u8(hi_bytes, mask_0f));
     const uint8x16_t r_hi = vqtbl1q_u8(red_hi_tbl, vshrq_n_u8(hi_bytes, 4));
     return arm64_xor3(lo_bytes, r_lo, r_hi);
-}
-
-template <int Lane>
-static SERVAL_FORCE_INLINE uint8x16_t arm64_pmull8_lane(uint8x8_t x, uint8x16_t tw_v) noexcept {
-    const poly8x8_t pc = vreinterpret_p8_u8(vdup_laneq_u8(tw_v, Lane));
-    return vreinterpretq_u8_p16(vmull_p8(vreinterpret_p8_u8(x), pc));
 }
 
 template <int Lane>
@@ -385,36 +373,7 @@ static SERVAL_NOINLINE void arm64_tiny_dot_gf32_64b_indexed(uint8_t* dst,
                                 accumulate);
 }
 
-// Unreduced 8-lane GF(2^32) Karatsuba MAC on 8-byte planes (`poly8x8_t -> poly16x8_t`),
-// taking all 9 Karatsuba bytes packed in ONE Q-register `tw_v` (1 vector load, 0 spills!).
-static SERVAL_FORCE_INLINE void arm64_gf32_mac8_pmull_vec(
-    uint8x16_t& y0, uint8x16_t& y1,
-    uint8x16_t& y2, uint8x16_t& y3,
-    uint8x8_t v0, uint8x8_t v1,
-    uint8x8_t v2, uint8x8_t v3,
-    uint8x16_t tw_v) noexcept {
-    {
-        const uint8x16_t m = arm64_pmull8_lane<0>(v0, tw_v);
-        const uint8x16_t p0 = veorq_u8(m, arm64_pmull8_lane<1>(v1, tw_v));
-        y0 = veorq_u8(y0, p0);
-        y2 = veorq_u8(y2, p0);
-        const uint8x16_t p1 = veorq_u8(m, arm64_pmull8_lane<2>(veor_u8(v0, v1), tw_v));
-        y1 = veorq_u8(y1, p1);
-        y3 = veorq_u8(y3, p1);
-    }
-    {
-        const uint8x16_t m = arm64_pmull8_lane<3>(v2, tw_v);
-        y0 = arm64_xor3(y0, m, arm64_pmull8_lane<4>(v3, tw_v));
-        y1 = arm64_xor3(y1, m, arm64_pmull8_lane<5>(veor_u8(v2, v3), tw_v));
-    }
-    {
-        const uint8x8_t u0 = veor_u8(v0, v2);
-        const uint8x8_t u1 = veor_u8(v1, v3);
-        const uint8x16_t m = arm64_pmull8_lane<6>(u0, tw_v);
-        y2 = arm64_xor3(y2, m, arm64_pmull8_lane<7>(u1, tw_v));
-        y3 = arm64_xor3(y3, m, arm64_pmull8_lane<8>(veor_u8(u0, u1), tw_v));
-    }
-}
+
 
 
 
@@ -1101,4 +1060,595 @@ static inline void arm64_stream_dot_gf16_1dst(uint8_t* dst,
     if (!any_written && !accumulate) {
         std::memset(dst, 0, coded_bytes);
     }
+}
+
+
+static SERVAL_NOINLINE void arm64_stream_dot_gf8_pmull_batch(
+    uint8_t* dst,
+    const uint8_t* const* unit_srcs,
+    uint32_t n_unit,
+    const uint8_t* const* mul_srcs,
+    const uint8_t* mul_cs,
+    uint32_t n_mul,
+    size_t coded_bytes,
+    bool accumulate) noexcept {
+    size_t off = 0u;
+    for (; off + 32u <= coded_bytes; off += 32u) {
+        uint8x16_t x0, x1;
+        if (n_mul > 0u) {
+            uint8x16_t y0_lo = vdupq_n_u8(0u), y0_hi = vdupq_n_u8(0u);
+            uint8x16_t y1_lo = vdupq_n_u8(0u), y1_hi = vdupq_n_u8(0u);
+            for (uint32_t m = 0u; m < n_mul; ++m) {
+                const uint8_t* const sp = mul_srcs[m] + off;
+                const poly8x16_t pc = vreinterpretq_p8_u8(vdupq_n_u8(mul_cs[m]));
+                arm64_pmull16_acc_c8(y0_lo, y0_hi, vld1q_u8(sp), pc);
+                arm64_pmull16_acc_c8(y1_lo, y1_hi, vld1q_u8(sp + 16u), pc);
+            }
+            const NibblePair* red_p = &kNibble.entry[0x1Du];
+#if defined(__GNUC__) || defined(__clang__)
+            asm("" : "+r"(red_p));
+#endif
+            const uint8x16_t red_lo = vld1q_u8(red_p->lo);
+            const uint8x16_t red_hi = vld1q_u8(red_p->hi);
+            const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+            x0 = arm64_reduce_pmull_p8(y0_lo, y0_hi, red_lo, red_hi, mask_0f);
+            x1 = arm64_reduce_pmull_p8(y1_lo, y1_hi, red_lo, red_hi, mask_0f);
+        } else {
+            x0 = vdupq_n_u8(0u);
+            x1 = vdupq_n_u8(0u);
+        }
+        if (accumulate) {
+            x0 = veorq_u8(x0, vld1q_u8(dst + off));
+            x1 = veorq_u8(x1, vld1q_u8(dst + off + 16u));
+        }
+        for (uint32_t u = 0u; u < n_unit; ++u) {
+            const uint8_t* const sa = unit_srcs[u] + off;
+            x0 = veorq_u8(x0, vld1q_u8(sa));
+            x1 = veorq_u8(x1, vld1q_u8(sa + 16u));
+        }
+        vst1q_u8(dst + off, x0);
+        vst1q_u8(dst + off + 16u, x1);
+    }
+    for (; off < coded_bytes; ++off) {
+        uint8_t acc = accumulate ? dst[off] : 0u;
+        for (uint32_t u = 0u; u < n_unit; ++u) acc ^= unit_srcs[u][off];
+        for (uint32_t m = 0u; m < n_mul; ++m) acc ^= gf8_mul_rt(mul_srcs[m][off], mul_cs[m]);
+        dst[off] = acc;
+    }
+}
+
+static inline void arm64_stream_dot_gf8_1dst(uint8_t* dst,
+                                             const uint8_t* const* srcs,
+                                             const uint8_t* coeffs,
+                                             uint32_t cnt,
+                                             size_t coded_bytes,
+                                             bool accumulate) noexcept {
+    if (coded_bytes < 32u || cnt <= 1u) {
+        impl_stream_dot_gf8_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+        return;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (srcs[i] == dst) {
+            impl_stream_dot_gf8_1dst<Arm64NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
+            return;
+        }
+    }
+    static constexpr uint32_t kBatch = 64u;
+    bool acc_cur = accumulate;
+    bool any_written = false;
+    for (uint32_t i0 = 0u; i0 < cnt; i0 += kBatch) {
+        const uint32_t end = (cnt - i0 > kBatch) ? (i0 + kBatch) : cnt;
+        const uint8_t* unit_srcs[kBatch];
+        const uint8_t* mul_srcs[kBatch];
+        uint8_t mul_cs[kBatch];
+        uint32_t n_unit = 0u, n_mul = 0u;
+        for (uint32_t i = i0; i < end; ++i) {
+            const uint8_t c = coeffs[i];
+            if (c == 0u) continue;
+            if (c == 1u) unit_srcs[n_unit++] = srcs[i];
+            else { mul_srcs[n_mul] = srcs[i]; mul_cs[n_mul] = c; ++n_mul; }
+        }
+        if (n_unit + n_mul == 0u) continue;
+        arm64_stream_dot_gf8_pmull_batch(dst, unit_srcs, n_unit, mul_srcs, mul_cs, n_mul, coded_bytes, acc_cur);
+        acc_cur = true;
+        any_written = true;
+    }
+    if (!any_written && !accumulate) {
+        std::memset(dst, 0, coded_bytes);
+    }
+}
+
+static inline void arm64_stream_v3_patch_cache_batch(uint8_t* crt_base,
+                                                     uint8_t* mom_base,
+                                                     const uint8_t* const* srcs,
+                                                     const uint16_t* slot0s,
+                                                     const uint16_t* slot1s,
+                                                     const uint16_t* slot2s,
+                                                     const uint16_t* ypows4_flat,
+                                                     uint32_t cnt,
+                                                     size_t coded_bytes) noexcept {
+    if (coded_bytes == 0u || cnt == 0u) return;
+    const bool any_crt = (crt_base != nullptr) && (slot0s != nullptr || slot1s != nullptr || slot2s != nullptr);
+    auto ptr_of = [&](const uint16_t* sl, uint32_t idx) noexcept -> uint8_t* {
+        return (sl != nullptr && sl[idx] != 0xFFFFu) ? (crt_base + static_cast<size_t>(sl[idx]) * coded_bytes) : nullptr;
+    };
+    for (uint32_t i = 0u; any_crt && i < cnt; ) {
+        if (i + 2u < cnt) Arm64NibbleOps::prefetch_r(srcs[i + 2u]);
+        uint8_t* const b0a = ptr_of(slot0s, i);
+        uint8_t* const b1a = ptr_of(slot1s, i);
+        uint8_t* const b2a = ptr_of(slot2s, i);
+        if (i + 1u < cnt) {
+            uint8_t* const b0b = ptr_of(slot0s, i + 1u);
+            uint8_t* const b1b = ptr_of(slot1s, i + 1u);
+            uint8_t* const b2b = ptr_of(slot2s, i + 1u);
+            if ((b0a != nullptr && b0a == b0b) || (b1a != nullptr && b1a == b1b) || (b2a != nullptr && b2a == b2b)) {
+                const uint8_t* const sa = srcs[i];
+                const uint8_t* const sb = srcs[i + 1u];
+                size_t off = 0u;
+                for (; off + 16u <= coded_bytes; off += 16u) {
+                    const uint8x16_t va = vld1q_u8(sa + off);
+                    const uint8x16_t vb = vld1q_u8(sb + off);
+                    const uint8x16_t vx = veorq_u8(va, vb);
+                    if (b0a != nullptr && b0a == b0b) vst1q_u8(b0a + off, veorq_u8(vld1q_u8(b0a + off), vx));
+                    else {
+                        if (b0a) vst1q_u8(b0a + off, veorq_u8(vld1q_u8(b0a + off), va));
+                        if (b0b) vst1q_u8(b0b + off, veorq_u8(vld1q_u8(b0b + off), vb));
+                    }
+                    if (b1a != nullptr && b1a == b1b) vst1q_u8(b1a + off, veorq_u8(vld1q_u8(b1a + off), vx));
+                    else {
+                        if (b1a) vst1q_u8(b1a + off, veorq_u8(vld1q_u8(b1a + off), va));
+                        if (b1b) vst1q_u8(b1b + off, veorq_u8(vld1q_u8(b1b + off), vb));
+                    }
+                    if (b2a != nullptr && b2a == b2b) vst1q_u8(b2a + off, veorq_u8(vld1q_u8(b2a + off), vx));
+                    else {
+                        if (b2a) vst1q_u8(b2a + off, veorq_u8(vld1q_u8(b2a + off), va));
+                        if (b2b) vst1q_u8(b2b + off, veorq_u8(vld1q_u8(b2b + off), vb));
+                    }
+                }
+                for (; off < coded_bytes; ++off) {
+                    const uint8_t va = sa[off], vb = sb[off], vx = static_cast<uint8_t>(va ^ vb);
+                    if (b0a != nullptr && b0a == b0b) b0a[off] ^= vx; else { if (b0a) b0a[off] ^= va; if (b0b) b0b[off] ^= vb; }
+                    if (b1a != nullptr && b1a == b1b) b1a[off] ^= vx; else { if (b1a) b1a[off] ^= va; if (b1b) b1b[off] ^= vb; }
+                    if (b2a != nullptr && b2a == b2b) b2a[off] ^= vx; else { if (b2a) b2a[off] ^= va; if (b2b) b2b[off] ^= vb; }
+                }
+                i += 2u;
+                continue;
+            }
+        }
+        const uint8_t* const sp = srcs[i];
+        if (b0a != nullptr) vec_xor_range<Arm64NibbleOps>(b0a, sp, coded_bytes);
+        if (b1a != nullptr) vec_xor_range<Arm64NibbleOps>(b1a, sp, coded_bytes);
+        if (b2a != nullptr) vec_xor_range<Arm64NibbleOps>(b2a, sp, coded_bytes);
+        ++i;
+    }
+    if (mom_base == nullptr) return;
+    static constexpr uint32_t kChunk = 32u;
+    for (uint32_t i0 = 0u; i0 < cnt; i0 += kChunk) {
+        const uint32_t sub = (cnt - i0 > kChunk) ? kChunk : (cnt - i0);
+        uint16_t c_mom[kChunk];
+        uint8_t c_mom8[kChunk];
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint16_t hi_or = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+            for (uint32_t k = 0u; k < sub; ++k) {
+                const uint16_t yv = ypows4_flat[4u * (i0 + k) + j];
+                c_mom[k] = yv;
+                c_mom8[k] = static_cast<uint8_t>(yv & 0xFFu);
+                hi_or = static_cast<uint16_t>(hi_or | yv);
+            }
+            if ((hi_or >> 8u) == 0u) {
+                arm64_stream_dot_gf8_1dst(mom_base + static_cast<size_t>(j) * coded_bytes,
+                                          srcs + i0, c_mom8, sub, coded_bytes, true);
+            } else {
+                arm64_stream_dot_gf16_1dst(mom_base + static_cast<size_t>(j) * coded_bytes,
+                                           srcs + i0, c_mom, sub, coded_bytes, true);
+            }
+        }
+    }
+}
+
+static inline void arm64_stream_v3_eval_cache(uint8_t* dst,
+                                              const uint8_t* wire_or_null,
+                                              uint8_t* crt_base,
+                                              const uint8_t* const* crt_ptrs_or_null,
+                                              const uint8_t* crt_coeffs,
+                                              uint32_t crt_cnt,
+                                              uint8_t* mom_base,
+                                              const uint16_t* wm16,
+                                              const uint8_t* const* patch_srcs,
+                                              const uint16_t* patch_s0,
+                                              const uint16_t* patch_s1,
+                                              const uint16_t* patch_s2,
+                                              const uint16_t* patch_yp4,
+                                              uint32_t patch_cnt,
+                                              size_t coded_bytes,
+                                              bool reverse_strips) noexcept {
+    if (coded_bytes == 0u) return;
+    if (patch_cnt > 0u) {
+        arm64_stream_v3_patch_cache_batch(
+            crt_base, mom_base, patch_srcs, patch_s0, patch_s1, patch_s2, patch_yp4, patch_cnt, coded_bytes);
+    }
+    const uint8_t* const crt_contig_or_null = crt_base;
+    const size_t half = coded_bytes >> 1u;
+    if (half < 16u) {
+        impl_stream_v3_eval_cache<Arm64NibbleOps>(
+            dst, wire_or_null, crt_base, crt_ptrs_or_null,
+            crt_coeffs, crt_cnt, mom_base, wm16,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, coded_bytes, reverse_strips);
+        return;
+    }
+
+    const uint8_t* ptr_buf[96];
+    const uint8_t* const* c_ptrs = crt_ptrs_or_null;
+    if (c_ptrs == nullptr && crt_cnt > 0u) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        for (uint32_t i = 0u; i < crt_cnt; ++i) {
+            ptr_buf[i] = crt_contig_or_null + static_cast<size_t>(i) * coded_bytes;
+        }
+        c_ptrs = ptr_buf;
+    }
+
+    uint8_t km[12];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint8_t b0 = static_cast<uint8_t>(wm16[j] & 0xFFu);
+        const uint8_t b1 = static_cast<uint8_t>(wm16[j] >> 8u);
+        km[3u * j + 0u] = b0;
+        km[3u * j + 1u] = kNibble.a20[b1];
+        km[3u * j + 2u] = static_cast<uint8_t>(b0 ^ b1);
+    }
+
+    auto run_full = [&](size_t off) noexcept {
+        uint8x16_t lo_p0 = vdupq_n_u8(0u), lo_p1 = vdupq_n_u8(0u);
+        uint8x16_t hi_p0 = vdupq_n_u8(0u), hi_p1 = vdupq_n_u8(0u);
+
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (wm16[j] == 0u) continue;
+            const uint8_t* const mp = mom_base + static_cast<size_t>(j) * coded_bytes;
+            const uint8x16_t v0 = vld1q_u8(mp + off);
+            const uint8x16_t v1 = vld1q_u8(mp + half + off);
+            const uint8x16_t vs = veorq_u8(v0, v1);
+
+            uint8x16_t m_lo = vdupq_n_u8(0u), m_hi = vdupq_n_u8(0u);
+            arm64_pmull16_acc_c8(m_lo, m_hi, v0, vreinterpretq_p8_u8(vdupq_n_u8(km[3u * j + 0u])));
+            lo_p0 = veorq_u8(lo_p0, m_lo); lo_p1 = veorq_u8(lo_p1, m_hi);
+            hi_p0 = veorq_u8(hi_p0, m_lo); hi_p1 = veorq_u8(hi_p1, m_hi);
+
+            arm64_pmull16_acc_c8(lo_p0, lo_p1, v1, vreinterpretq_p8_u8(vdupq_n_u8(km[3u * j + 1u])));
+            arm64_pmull16_acc_c8(hi_p0, hi_p1, vs, vreinterpretq_p8_u8(vdupq_n_u8(km[3u * j + 2u])));
+        }
+
+        for (uint32_t i = 0u; i < crt_cnt; ++i) {
+            const uint8_t c = crt_coeffs[i];
+            if (c == 0u) continue;
+            const uint8_t* const p0 = c_ptrs[i];
+            const poly8x16_t pc = vreinterpretq_p8_u8(vdupq_n_u8(c));
+            arm64_pmull16_acc_c8(lo_p0, lo_p1, vld1q_u8(p0 + off), pc);
+            arm64_pmull16_acc_c8(hi_p0, hi_p1, vld1q_u8(p0 + half + off), pc);
+        }
+
+        const NibblePair* red_p = &kNibble.entry[0x1Du];
+#if defined(__GNUC__) || defined(__clang__)
+        asm("" : "+r"(red_p));
+#endif
+        const uint8x16_t red_lo = vld1q_u8(red_p->lo);
+        const uint8x16_t red_hi = vld1q_u8(red_p->hi);
+        const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+        uint8x16_t r_lo = arm64_reduce_pmull_p8(lo_p0, lo_p1, red_lo, red_hi, mask_0f);
+        uint8x16_t r_hi = arm64_reduce_pmull_p8(hi_p0, hi_p1, red_lo, red_hi, mask_0f);
+        if (wire_or_null != nullptr) {
+            r_lo = veorq_u8(r_lo, vld1q_u8(wire_or_null + off));
+            r_hi = veorq_u8(r_hi, vld1q_u8(wire_or_null + half + off));
+        }
+        vst1q_u8(dst + off, r_lo);
+        vst1q_u8(dst + half + off, r_hi);
+    };
+
+    const size_t n_full = half >> 4u;
+    const size_t tail_off = n_full << 4u;
+    auto run_tail = [&]() noexcept {
+        if (tail_off >= half) return;
+        for (size_t off = tail_off; off < half; ++off) {
+            uint8_t alo = (wire_or_null != nullptr) ? wire_or_null[off] : 0u;
+            uint8_t ahi = (wire_or_null != nullptr) ? wire_or_null[half + off] : 0u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (wm16[j] == 0u) continue;
+                const uint8_t* const mp = mom_base + static_cast<size_t>(j) * coded_bytes;
+                const uint8_t v0 = mp[off], v1 = mp[half + off];
+                const uint8_t m = gf8_mul_rt(v0, km[3u * j + 0u]);
+                alo ^= static_cast<uint8_t>(m ^ gf8_mul_rt(v1, km[3u * j + 1u]));
+                ahi ^= static_cast<uint8_t>(m ^ gf8_mul_rt(static_cast<uint8_t>(v0 ^ v1), km[3u * j + 2u]));
+            }
+            for (uint32_t i = 0u; i < crt_cnt; ++i) {
+                const uint8_t c = crt_coeffs[i];
+                if (c == 0u) continue;
+                const uint8_t* const p0 = c_ptrs[i];
+                alo ^= gf8_mul_rt(p0[off], c);
+                ahi ^= gf8_mul_rt(p0[half + off], c);
+            }
+            dst[off] = alo;
+            dst[half + off] = ahi;
+        }
+    };
+
+    if (!reverse_strips) {
+        for (size_t s = 0u; s < n_full; ++s) run_full(s << 4u);
+        run_tail();
+    } else {
+        run_tail();
+        for (size_t s = n_full; s > 0u; --s) run_full((s - 1u) << 4u);
+    }
+}
+
+
+
+static SERVAL_NOINLINE void arm64_stream_uep_xor_1dst(uint8_t* dst,
+                                                      const uint8_t* const* srcs,
+                                                      uint32_t cnt,
+                                                      size_t nbytes,
+                                                      bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+    size_t off = 0u;
+    for (; off + 64u <= nbytes; off += 64u) {
+        uint8x16_t a0, a1, a2, a3;
+        uint32_t i = 0u;
+        if (accumulate) {
+            a0 = vld1q_u8(dst + off);
+            a1 = vld1q_u8(dst + off + 16u);
+            a2 = vld1q_u8(dst + off + 32u);
+            a3 = vld1q_u8(dst + off + 48u);
+        } else {
+            const uint8_t* const s0 = srcs[0] + off;
+            a0 = vld1q_u8(s0);
+            a1 = vld1q_u8(s0 + 16u);
+            a2 = vld1q_u8(s0 + 32u);
+            a3 = vld1q_u8(s0 + 48u);
+            i = 1u;
+        }
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
+        for (; i + 2u <= cnt; i += 2u) {
+            const uint8_t* const s0 = srcs[i] + off;
+            const uint8_t* const s1 = srcs[i + 1u] + off;
+            a0 = veor3q_u8(a0, vld1q_u8(s0), vld1q_u8(s1));
+            a1 = veor3q_u8(a1, vld1q_u8(s0 + 16u), vld1q_u8(s1 + 16u));
+            a2 = veor3q_u8(a2, vld1q_u8(s0 + 32u), vld1q_u8(s1 + 32u));
+            a3 = veor3q_u8(a3, vld1q_u8(s0 + 48u), vld1q_u8(s1 + 48u));
+        }
+#endif
+        for (; i < cnt; ++i) {
+            const uint8_t* const si = srcs[i] + off;
+            a0 = veorq_u8(a0, vld1q_u8(si));
+            a1 = veorq_u8(a1, vld1q_u8(si + 16u));
+            a2 = veorq_u8(a2, vld1q_u8(si + 32u));
+            a3 = veorq_u8(a3, vld1q_u8(si + 48u));
+        }
+        vst1q_u8(dst + off, a0);
+        vst1q_u8(dst + off + 16u, a1);
+        vst1q_u8(dst + off + 32u, a2);
+        vst1q_u8(dst + off + 48u, a3);
+    }
+    for (; off + 16u <= nbytes; off += 16u) {
+        uint8x16_t a0 = accumulate ? vld1q_u8(dst + off) : vld1q_u8(srcs[0] + off);
+        uint32_t i = accumulate ? 0u : 1u;
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
+        for (; i + 2u <= cnt; i += 2u) {
+            a0 = veor3q_u8(a0, vld1q_u8(srcs[i] + off), vld1q_u8(srcs[i + 1u] + off));
+        }
+#endif
+        for (; i < cnt; ++i) {
+            a0 = veorq_u8(a0, vld1q_u8(srcs[i] + off));
+        }
+        vst1q_u8(dst + off, a0);
+    }
+    for (; off < nbytes; ++off) {
+        uint8_t acc = accumulate ? dst[off] : 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) acc ^= srcs[i][off];
+        dst[off] = acc;
+    }
+}
+
+static SERVAL_FORCE_INLINE void arm64_uep_gf8_mac64(uint8x16_t& a0,
+                                                    uint8x16_t& a1,
+                                                    uint8x16_t& a2,
+                                                    uint8x16_t& a3,
+                                                    const uint8_t* sp,
+                                                    uint8x16_t llo,
+                                                    uint8x16_t lhi,
+                                                    uint8x16_t m0f) noexcept {
+    const uint8x16_t v0 = vld1q_u8(sp);
+    const uint8x16_t v1 = vld1q_u8(sp + 16u);
+    const uint8x16_t v2 = vld1q_u8(sp + 32u);
+    const uint8x16_t v3 = vld1q_u8(sp + 48u);
+    a0 = arm64_xor3(a0, vqtbl1q_u8(llo, vandq_u8(v0, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v0, 4)));
+    a1 = arm64_xor3(a1, vqtbl1q_u8(llo, vandq_u8(v1, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v1, 4)));
+    a2 = arm64_xor3(a2, vqtbl1q_u8(llo, vandq_u8(v2, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v2, 4)));
+    a3 = arm64_xor3(a3, vqtbl1q_u8(llo, vandq_u8(v3, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v3, 4)));
+}
+
+static SERVAL_NOINLINE void arm64_stream_uep_gf8_varlen_dot_1dst(
+    uint8_t* dst, const uint8_t* const* srcs,
+    const uint16_t* src_qsimd8, const uint8_t* coeffs,
+    uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
+    if (nbytes == 0u) return;
+    if (cnt == 0u) {
+        if (!accumulate) std::memset(dst, 0, nbytes);
+        return;
+    }
+
+    uint16_t qs_or_all = 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) qs_or_all |= src_qsimd8[i];
+    if (SERVAL_UNLIKELY((qs_or_all & 63u) != 0u)) {
+        ::serval::v2::stream::stream_uep_gf8_varlen_dot_1dst_scalar(
+            dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
+        return;
+    }
+
+    if (coeffs == nullptr) {
+        const uint8x16_t z = vdupq_n_u8(0u);
+        size_t off = 0u;
+        for (; off + 64u <= nbytes; off += 64u) {
+            uint8x16_t a0 = accumulate ? vld1q_u8(dst + off) : z;
+            uint8x16_t a1 = accumulate ? vld1q_u8(dst + off + 16u) : z;
+            uint8x16_t a2 = accumulate ? vld1q_u8(dst + off + 32u) : z;
+            uint8x16_t a3 = accumulate ? vld1q_u8(dst + off + 48u) : z;
+            const uint8_t* act[16];
+            uint32_t na = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (src_qsimd8[i] <= off) continue;
+                act[na++] = srcs[i] + off;
+                if (na == 16u) {
+                    uint32_t k = 0u;
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
+                    for (; k + 2u <= 16u; k += 2u) {
+                        a0 = veor3q_u8(a0, vld1q_u8(act[k]), vld1q_u8(act[k + 1u]));
+                        a1 = veor3q_u8(a1, vld1q_u8(act[k] + 16u), vld1q_u8(act[k + 1u] + 16u));
+                        a2 = veor3q_u8(a2, vld1q_u8(act[k] + 32u), vld1q_u8(act[k + 1u] + 32u));
+                        a3 = veor3q_u8(a3, vld1q_u8(act[k] + 48u), vld1q_u8(act[k + 1u] + 48u));
+                    }
+#endif
+                    for (; k < 16u; ++k) {
+                        a0 = veorq_u8(a0, vld1q_u8(act[k]));
+                        a1 = veorq_u8(a1, vld1q_u8(act[k] + 16u));
+                        a2 = veorq_u8(a2, vld1q_u8(act[k] + 32u));
+                        a3 = veorq_u8(a3, vld1q_u8(act[k] + 48u));
+                    }
+                    na = 0u;
+                }
+            }
+            uint32_t k = 0u;
+#if defined(__ARM_FEATURE_SHA3) && !defined(SERVAL_NEON_NO_SHA3)
+            for (; k + 2u <= na; k += 2u) {
+                a0 = veor3q_u8(a0, vld1q_u8(act[k]), vld1q_u8(act[k + 1u]));
+                a1 = veor3q_u8(a1, vld1q_u8(act[k] + 16u), vld1q_u8(act[k + 1u] + 16u));
+                a2 = veor3q_u8(a2, vld1q_u8(act[k] + 32u), vld1q_u8(act[k + 1u] + 32u));
+                a3 = veor3q_u8(a3, vld1q_u8(act[k] + 48u), vld1q_u8(act[k + 1u] + 48u));
+            }
+#endif
+            for (; k < na; ++k) {
+                a0 = veorq_u8(a0, vld1q_u8(act[k]));
+                a1 = veorq_u8(a1, vld1q_u8(act[k] + 16u));
+                a2 = veorq_u8(a2, vld1q_u8(act[k] + 32u));
+                a3 = veorq_u8(a3, vld1q_u8(act[k] + 48u));
+            }
+            vst1q_u8(dst + off, a0);
+            vst1q_u8(dst + off + 16u, a1);
+            vst1q_u8(dst + off + 32u, a2);
+            vst1q_u8(dst + off + 48u, a3);
+        }
+        for (; off + 16u <= nbytes; off += 16u) {
+            uint8x16_t a0 = accumulate ? vld1q_u8(dst + off) : z;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (src_qsimd8[i] <= off) continue;
+                a0 = veorq_u8(a0, vld1q_u8(srcs[i] + off));
+            }
+            vst1q_u8(dst + off, a0);
+        }
+        for (; off < nbytes; ++off) {
+            uint8_t acc = accumulate ? dst[off] : 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (src_qsimd8[i] > off) acc ^= srcs[i][off];
+            }
+            dst[off] = acc;
+        }
+        return;
+    }
+
+    const uint8_t* sp_act[4];
+    uint16_t qs_act[4];
+    uint8_t c_act[4];
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    bool any_written = accumulate;
+    uint32_t cur = 0u;
+    while (cur < cnt) {
+        uint32_t n = 0u;
+        uint16_t qs_min = 0xFFFFu;
+        for (; cur < cnt && n < 4u; ++cur) {
+            const uint8_t c = coeffs[cur];
+            const uint16_t qs = src_qsimd8[cur];
+            if (c == 0u || qs == 0u) continue;
+            sp_act[n] = srcs[cur];
+            qs_act[n] = qs;
+            c_act[n] = c;
+            if (qs < qs_min) qs_min = qs;
+            ++n;
+        }
+        if (n == 0u) break;
+        for (uint32_t k = n; k < 4u; ++k) {
+            sp_act[k] = sp_act[0];
+            qs_act[k] = 0u;
+            c_act[k] = 0u;
+        }
+
+        // Hoist 4 (llo, lhi) nibble LUT pairs into 8 Q-registers outside the 64 B loop (<= 21 Q-regs total, 0 spills!).
+        const uint8x16_t llo0 = vld1q_u8(kNibble.entry[c_act[0]].lo), lhi0 = vld1q_u8(kNibble.entry[c_act[0]].hi);
+        const uint8x16_t llo1 = vld1q_u8(kNibble.entry[c_act[1]].lo), lhi1 = vld1q_u8(kNibble.entry[c_act[1]].hi);
+        const uint8x16_t llo2 = vld1q_u8(kNibble.entry[c_act[2]].lo), lhi2 = vld1q_u8(kNibble.entry[c_act[2]].hi);
+        const uint8x16_t llo3 = vld1q_u8(kNibble.entry[c_act[3]].lo), lhi3 = vld1q_u8(kNibble.entry[c_act[3]].hi);
+
+        const bool acc_sub = any_written;
+        any_written = true;
+        size_t off = 0u;
+        const size_t full_lim = (static_cast<size_t>(qs_min) < nbytes) ? static_cast<size_t>(qs_min) : nbytes;
+        auto mac16 = [&](uint8x16_t& a, const uint8_t* sp, uint8x16_t llo, uint8x16_t lhi) noexcept {
+            const uint8x16_t v = vld1q_u8(sp);
+            a = arm64_xor3(a, vqtbl1q_u8(llo, vandq_u8(v, m0f)), vqtbl1q_u8(lhi, vshrq_n_u8(v, 4)));
+        };
+        auto mac32 = [&](uint8x16_t& a0, uint8x16_t& a1, const uint8_t* sp, uint8x16_t llo, uint8x16_t lhi) noexcept {
+            mac16(a0, sp, llo, lhi);
+            mac16(a1, sp + 16u, llo, lhi);
+        };
+        if (n == 4u) {
+            for (; off + 32u <= full_lim; off += 32u) {
+                const uint8x16_t z = vdupq_n_u8(0u);
+                uint8x16_t a0 = acc_sub ? vld1q_u8(dst + off) : z;
+                uint8x16_t a1 = acc_sub ? vld1q_u8(dst + off + 16u) : z;
+                mac32(a0, a1, sp_act[0] + off, llo0, lhi0);
+                mac32(a0, a1, sp_act[1] + off, llo1, lhi1);
+                mac32(a0, a1, sp_act[2] + off, llo2, lhi2);
+                mac32(a0, a1, sp_act[3] + off, llo3, lhi3);
+                vst1q_u8(dst + off, a0);
+                vst1q_u8(dst + off + 16u, a1);
+            }
+        }
+        for (; off + 32u <= nbytes; off += 32u) {
+            const uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16_t a0 = acc_sub ? vld1q_u8(dst + off) : z;
+            uint8x16_t a1 = acc_sub ? vld1q_u8(dst + off + 16u) : z;
+            if (qs_act[0] > off) mac32(a0, a1, sp_act[0] + off, llo0, lhi0);
+            if (qs_act[1] > off) mac32(a0, a1, sp_act[1] + off, llo1, lhi1);
+            if (qs_act[2] > off) mac32(a0, a1, sp_act[2] + off, llo2, lhi2);
+            if (qs_act[3] > off) mac32(a0, a1, sp_act[3] + off, llo3, lhi3);
+            vst1q_u8(dst + off, a0);
+            vst1q_u8(dst + off + 16u, a1);
+        }
+        for (; off + 16u <= nbytes; off += 16u) {
+            const uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16_t a0 = acc_sub ? vld1q_u8(dst + off) : z;
+            if (qs_act[0] > off) mac16(a0, sp_act[0] + off, llo0, lhi0);
+            if (qs_act[1] > off) mac16(a0, sp_act[1] + off, llo1, lhi1);
+            if (qs_act[2] > off) mac16(a0, sp_act[2] + off, llo2, lhi2);
+            if (qs_act[3] > off) mac16(a0, sp_act[3] + off, llo3, lhi3);
+            vst1q_u8(dst + off, a0);
+        }
+        for (; off < nbytes; ++off) {
+            uint8_t acc = acc_sub ? dst[off] : 0u;
+            for (uint32_t k = 0u; k < n; ++k) {
+                if (qs_act[k] > off) {
+                    const uint8_t sb = sp_act[k][off]; acc ^= static_cast<uint8_t>(kNibble.entry[c_act[k]].lo[sb & 0x0Fu] ^ kNibble.entry[c_act[k]].hi[sb >> 4u]);
+                }
+            }
+            dst[off] = acc;
+        }
+    }
+    if (!any_written) std::memset(dst, 0, nbytes);
 }

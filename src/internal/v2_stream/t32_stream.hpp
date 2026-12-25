@@ -91,7 +91,6 @@ void t32_encoder_destroy(T32Encoder* enc) noexcept;
                                                            size_t* out_written,
                                                            bool prevalidated = false) noexcept;
 
-[[nodiscard]] uint64_t t32_encoder_source_count(const T32Encoder* enc) noexcept;
 
 // T32 Decoder API
 [[nodiscard]] serval_status_t t32_decoder_workspace_bytes(const InternalStreamOptions* opts,
@@ -110,11 +109,6 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
                                                      const uint8_t* data,
                                                      size_t data_bytes) noexcept;
 
-[[nodiscard]] serval_status_t t32_decoder_add_repair(T32Decoder* dec,
-                                                     uint64_t repair_ord,
-                                                     uint64_t newest_seq,
-                                                     const uint8_t* wire_data,
-                                                     size_t wire_bytes) noexcept;
 
 [[nodiscard]] serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
                                                         uint64_t* out_seq,
@@ -142,6 +136,5 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept;
 
 // Existentially project any active variable strictly older than ring horizon (`seq < high_end - ring_cap`)
 // out of BOTH the GF(2^32) body RREF and the GF(2) flag RREF, returning projected count.
-[[nodiscard]] uint32_t t32_decoder_project_expired(T32Decoder* dec) noexcept;
 
 }  // namespace serval::v2::stream

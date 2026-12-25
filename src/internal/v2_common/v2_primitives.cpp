@@ -13,10 +13,6 @@ namespace {
     return (x << b) | (x >> (64u - b));
 }
 
-[[nodiscard]] inline uint32_t rotr32(uint32_t x, uint32_t b) noexcept {
-    return (x >> b) | (x << (32u - b));
-}
-
 inline void sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
     v0 += v1;
     v1 = rotl64(v1, 13u);
@@ -32,215 +28,6 @@ inline void sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noe
     v1 = rotl64(v1, 17u);
     v1 ^= v2;
     v2 = rotl64(v2, 32u);
-}
-
-inline constexpr uint64_t kKeccakRC[24] = {
-    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808AULL, 0x8000000080008000ULL,
-    0x000000000000808BULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
-    0x000000000000008AULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000AULL,
-    0x000000008000808BULL, 0x800000000000008BULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
-    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800AULL, 0x800000008000000AULL,
-    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
-};
-
-inline constexpr uint32_t kKeccakRot[24] = {
-    1u, 3u, 6u, 10u, 15u, 21u, 28u, 36u, 45u, 55u, 2u, 14u,
-    27u, 41u, 56u, 8u, 25u, 43u, 62u, 18u, 39u, 61u, 20u, 44u,
-};
-
-inline constexpr uint32_t kKeccakPi[24] = {
-    10u, 7u, 11u, 17u, 18u, 3u, 5u, 16u, 8u, 21u, 24u, 4u,
-    15u, 23u, 19u, 13u, 12u, 2u, 20u, 14u, 22u, 9u, 6u, 1u,
-};
-
-void keccak_f1600(uint64_t st[25]) noexcept {
-    for (uint32_t round = 0u; round < 24u; ++round) {
-        uint64_t bc[5];
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            bc[i] = st[i] ^ st[i + 5u] ^ st[i + 10u] ^ st[i + 15u] ^ st[i + 20u];
-        }
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            const uint64_t t = bc[(i + 4u) % 5u] ^ rotl64(bc[(i + 1u) % 5u], 1u);
-            for (uint32_t j = 0u; j < 25u; j += 5u) {
-                st[j + i] ^= t;
-            }
-        }
-        uint64_t t = st[1];
-        for (uint32_t i = 0u; i < 24u; ++i) {
-            const uint32_t j = kKeccakPi[i];
-            bc[0] = st[j];
-            st[j] = rotl64(t, kKeccakRot[i]);
-            t = bc[0];
-        }
-        for (uint32_t j = 0u; j < 25u; j += 5u) {
-            for (uint32_t i = 0u; i < 5u; ++i) {
-                bc[i] = st[j + i];
-            }
-            for (uint32_t i = 0u; i < 5u; ++i) {
-                st[j + i] ^= (~bc[(i + 1u) % 5u]) & bc[(i + 2u) % 5u];
-            }
-        }
-        st[0] ^= kKeccakRC[round];
-    }
-}
-
-inline constexpr uint32_t kSha256K[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-
-struct Sha256Ctx {
-    uint32_t h[8]{
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-    };
-    uint8_t buf[64]{};
-    size_t buf_len = 0u;
-    uint64_t total_len = 0u;
-};
-
-void sha256_compress(uint32_t h[8], const uint8_t block[64]) noexcept {
-    uint32_t w[64];
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        w[i] = (static_cast<uint32_t>(block[4u * i + 0u]) << 24u) |
-               (static_cast<uint32_t>(block[4u * i + 1u]) << 16u) |
-               (static_cast<uint32_t>(block[4u * i + 2u]) << 8u) |
-               static_cast<uint32_t>(block[4u * i + 3u]);
-    }
-    for (uint32_t i = 16u; i < 64u; ++i) {
-        const uint32_t s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
-        const uint32_t s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
-        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-    }
-    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
-    uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        const uint32_t S1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
-        const uint32_t ch = (e & f) ^ ((~e) & g);
-        const uint32_t temp1 = hh + S1 + ch + kSha256K[i] + w[i];
-        const uint32_t S0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t temp2 = S0 + maj;
-        hh = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
-    }
-    h[0] += a;
-    h[1] += b;
-    h[2] += c;
-    h[3] += d;
-    h[4] += e;
-    h[5] += f;
-    h[6] += g;
-    h[7] += hh;
-}
-
-void sha256_update(Sha256Ctx& ctx, const uint8_t* data, size_t len) noexcept {
-    if (len == 0u) {
-        return;
-    }
-    ctx.total_len += static_cast<uint64_t>(len);
-    size_t off = 0u;
-    if (ctx.buf_len > 0u) {
-        const size_t take = (64u - ctx.buf_len < len) ? (64u - ctx.buf_len) : len;
-        std::memcpy(ctx.buf + ctx.buf_len, data, take);
-        ctx.buf_len += take;
-        off += take;
-        if (ctx.buf_len == 64u) {
-            sha256_compress(ctx.h, ctx.buf);
-            ctx.buf_len = 0u;
-        }
-    }
-    while (off + 64u <= len) {
-        sha256_compress(ctx.h, data + off);
-        off += 64u;
-    }
-    if (off < len) {
-        ctx.buf_len = len - off;
-        std::memcpy(ctx.buf, data + off, ctx.buf_len);
-    }
-}
-
-void sha256_final(Sha256Ctx& ctx, uint8_t out[32]) noexcept {
-    const uint64_t bit_len = ctx.total_len << 3u;
-    ctx.buf[ctx.buf_len++] = 0x80u;
-    if (ctx.buf_len > 56u) {
-        std::memset(ctx.buf + ctx.buf_len, 0, 64u - ctx.buf_len);
-        sha256_compress(ctx.h, ctx.buf);
-        ctx.buf_len = 0u;
-    }
-    std::memset(ctx.buf + ctx.buf_len, 0, 56u - ctx.buf_len);
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        ctx.buf[56u + i] = static_cast<uint8_t>((bit_len >> (56u - 8u * i)) & 0xFFu);
-    }
-    sha256_compress(ctx.h, ctx.buf);
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        out[4u * i + 0u] = static_cast<uint8_t>((ctx.h[i] >> 24u) & 0xFFu);
-        out[4u * i + 1u] = static_cast<uint8_t>((ctx.h[i] >> 16u) & 0xFFu);
-        out[4u * i + 2u] = static_cast<uint8_t>((ctx.h[i] >> 8u) & 0xFFu);
-        out[4u * i + 3u] = static_cast<uint8_t>(ctx.h[i] & 0xFFu);
-    }
-}
-
-void hmac_sha256_parts(const uint8_t* key,
-                       size_t key_len,
-                       const uint8_t* p1,
-                       size_t p1_len,
-                       const uint8_t* p2,
-                       size_t p2_len,
-                       const uint8_t* p3,
-                       size_t p3_len,
-                       uint8_t out[32]) noexcept {
-    uint8_t kblock[64]{};
-    if (key_len > 64u) {
-        sha256(key, key_len, kblock);
-    } else if (key_len > 0u) {
-        std::memcpy(kblock, key, key_len);
-    }
-    uint8_t pad[64];
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        pad[i] = static_cast<uint8_t>(kblock[i] ^ 0x36u);
-    }
-    Sha256Ctx inner{};
-    sha256_update(inner, pad, 64u);
-    sha256_update(inner, p1, p1_len);
-    sha256_update(inner, p2, p2_len);
-    sha256_update(inner, p3, p3_len);
-    uint8_t inner_hash[32];
-    sha256_final(inner, inner_hash);
-
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        pad[i] = static_cast<uint8_t>(kblock[i] ^ 0x5Cu);
-    }
-    Sha256Ctx outer{};
-    sha256_update(outer, pad, 64u);
-    sha256_update(outer, inner_hash, 32u);
-    sha256_final(outer, out);
-}
-
-// Decimal formatter for SHAKE128 reference label "R{m}/41789/{r}" (zero stdio/locale overhead).
-size_t format_u64_dec(uint64_t v, char* buf) noexcept {
-    char tmp[24];
-    size_t n = 0u;
-    do {
-        tmp[n++] = static_cast<char>('0' + (v % 10u));
-        v /= 10u;
-    } while (v != 0u);
-    for (size_t i = 0u; i < n; ++i) {
-        buf[i] = tmp[n - 1u - i];
-    }
-    return n;
 }
 
 }  // namespace
@@ -290,116 +77,33 @@ uint64_t siphash24_key16(const uint8_t key[16], const uint8_t* msg, size_t len) 
     return siphash24(load_le64(key), load_le64(key + 8u), msg, len);
 }
 
-void shake128(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_len) noexcept {
-    constexpr size_t kRate = 168u;
-    uint64_t st[25]{};
-    uint8_t block[kRate]{};
-    size_t pos = 0u;
-
-    for (size_t i = 0u; i < in_len; ++i) {
-        block[pos++] = in[i];
-        if (pos == kRate) {
-            for (size_t w = 0u; w < kRate / 8u; ++w) {
-                st[w] ^= load_le64(block + 8u * w);
-            }
-            keccak_f1600(st);
-            pos = 0u;
-        }
-    }
-    std::memset(block + pos, 0, kRate - pos);
-    block[pos] = 0x1Fu;
-    block[kRate - 1u] |= 0x80u;
-    for (size_t w = 0u; w < kRate / 8u; ++w) {
-        st[w] ^= load_le64(block + 8u * w);
-    }
-    keccak_f1600(st);
-
-    size_t out_off = 0u;
-    while (out_off < out_len) {
-        for (size_t w = 0u; w < kRate / 8u; ++w) {
-            store_le64(block + 8u * w, st[w]);
-        }
-        const size_t take = (out_len - out_off < kRate) ? (out_len - out_off) : kRate;
-        std::memcpy(out + out_off, block, take);
-        out_off += take;
-        if (out_off < out_len) {
-            keccak_f1600(st);
-        }
-    }
-}
-
-void sha256(const uint8_t* in, size_t in_len, uint8_t out[32]) noexcept {
-    Sha256Ctx ctx{};
-    sha256_update(ctx, in, in_len);
-    sha256_final(ctx, out);
-}
-
-void hkdf_sha256(const uint8_t* salt,
-                 size_t salt_len,
-                 const uint8_t* ikm,
-                 size_t ikm_len,
-                 const uint8_t* info,
-                 size_t info_len,
-                 uint8_t* okm,
-                 size_t okm_len) noexcept {
-    uint8_t zero_salt[32]{};
-    const uint8_t* eff_salt = (salt != nullptr && salt_len > 0u) ? salt : zero_salt;
-    const size_t eff_salt_len = (salt != nullptr && salt_len > 0u) ? salt_len : 32u;
-
-    uint8_t prk[32];
-    hmac_sha256_parts(eff_salt, eff_salt_len, ikm, ikm_len, nullptr, 0u, nullptr, 0u, prk);
-
-    uint8_t t[32]{};
-    size_t t_len = 0u;
-    size_t produced = 0u;
-    uint8_t ctr = 1u;
-    while (produced < okm_len) {
-        hmac_sha256_parts(prk, 32u, t, t_len, info, info_len, &ctr, 1u, t);
-        t_len = 32u;
-        const size_t take = (okm_len - produced < 32u) ? (okm_len - produced) : 32u;
-        std::memcpy(okm + produced, t, take);
-        produced += take;
-        ++ctr;
-    }
-}
-
 bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
-    switch (w) {
-        case 64u:
-        case 128u:
-            out.w = w;
-            out.L = 15u;
-            out.A = 5u;
-            out.d = 3u;
-            out.B_period = 16u;
-            out.base_scale = 257u;
-            out.scan_steps = 12u;  // last 3 steps fold 2,2,1 = 5 classes
-            break;
-        case 256u:
-        case 512u:
-        case 1024u:
-        case 2048u:  // L = 85, B = 24 -> 2040 freq rows (+4 R4 moments = 2044 rolling rank upper bound, +6 R6 = 2046; complemented by Cauchy overflow)
-            out.w = w;
-            out.L = 85u;
-            out.A = 17u;
-            out.d = 5u;
-            out.B_period = 24u;
-            out.base_scale = 1u;
-            out.scan_steps = 76u;  // last 9 steps fold 2*8 + 1 = 17 classes
-            break;
-        case 4096u:
-        case 8192u:
-        case 16384u:
-            out.w = w;
-            out.L = 255u;
-            out.A = 51u;
-            out.d = 5u;
-            out.B_period = 68u;
-            out.base_scale = 1u;
-            out.scan_steps = 229u; // last 26 steps fold <= 2 classes each (25*2 + 1 = 51)
-            break;
-        default:
-            return false;
+    if (w < 64u || w > 16384u) {
+        return false;
+    }
+    const V3CrtTier ct = v3_crt_tier_for_w(w);
+    out.w = w;
+    if (ct.tier == 0u) {
+        out.L = 15u;
+        out.A = 5u;
+        out.d = 3u;
+        out.B_period = 16u;
+        out.base_scale = 257u;
+        out.scan_steps = 46u;
+    } else if (ct.tier == 1u) {
+        out.L = 85u;
+        out.A = 17u;
+        out.d = 5u;
+        out.B_period = 24u;
+        out.base_scale = 1u;
+        out.scan_steps = 48u;
+    } else {
+        out.L = 255u;
+        out.A = 51u;
+        out.d = 5u;
+        out.B_period = 68u;
+        out.base_scale = 1u;
+        out.scan_steps = 48u;
     }
     const auto& tbl = serval::gf16_log_exp_tables();
     out.omega = tbl.exp_table[65535u / out.L];
@@ -409,88 +113,494 @@ bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
 }
 
 uint32_t r4_bank_base_freq(const R4ProfileParams& p, uint64_t q_bank) noexcept {
-    const uint32_t q_mod = static_cast<uint32_t>(q_bank % static_cast<uint64_t>(p.B_period));
+    if (p.B_period == 0u) {
+        return 0u;
+    }
+    uint32_t q_mod = 0u;
+    if (p.B_period == 16u) {
+        q_mod = static_cast<uint32_t>(q_bank) & 15u;
+    } else {
+        const uint32_t hi = static_cast<uint32_t>(q_bank >> 32u) % p.B_period;
+        const uint32_t rem_2_32 = static_cast<uint32_t>((UINT64_C(0x100000000)) % p.B_period);
+        const uint32_t lo = static_cast<uint32_t>(q_bank) % p.B_period;
+        q_mod = (hi * rem_2_32 + lo) % p.B_period;
+    }
     return p.base_scale * (1u + q_mod);
 }
 
 uint32_t r4_freq(const R4ProfileParams& p, uint64_t repair_ord) noexcept {
-    const uint64_t q = repair_ord / static_cast<uint64_t>(p.L);
-    const uint32_t j = static_cast<uint32_t>(repair_ord % static_cast<uint64_t>(p.L));
-    return r4_bank_base_freq(p, q) + j * (65535u / p.L);
+    if (p.L == 0u) {
+        return 0u;
+    }
+    const uint32_t j = mod65535_u64(repair_ord) % p.L;
+    const uint32_t period = p.L * p.B_period;
+    const uint32_t hi = static_cast<uint32_t>(repair_ord >> 32u) % period;
+    const uint32_t rem_2_32 = static_cast<uint32_t>((UINT64_C(0x100000000)) % period);
+    const uint32_t lo = static_cast<uint32_t>(repair_ord) % period;
+    const uint32_t ord_mod = (hi * rem_2_32 + lo) % period;
+    const uint32_t q_mod = ord_mod / p.L;
+    return p.base_scale * (1u + q_mod) + j * (65535u / p.L);
 }
 
-void r4_row_moments(bool ref_shake128,
-                    uint32_t m_mom,
-                    const uint8_t code_seed[32],
-                    uint64_t session_epoch,
-                    uint64_t repair_ord,
-                    uint32_t out_a[6]) noexcept {
-    for (uint32_t i = 0u; i < 6u; ++i) {
-        out_a[i] = 0u;
+namespace {
+
+// 4-way ILP SipHash-2-4 sharing the 2-block (session_epoch, repair_ord) prefix across 4 tags!
+// Bit-for-bit identical to 4 calls to siphash24_key16(key, LE64(m0)||LE64(m1)||tag_i, 17).
+SERVAL_FORCE_INLINE void siphash24_prefix16_4tags(const uint8_t key[16],
+                                                  uint64_t m0,
+                                                  uint64_t m1,
+                                                  uint8_t t0,
+                                                  uint8_t t1,
+                                                  uint8_t t2,
+                                                  uint8_t t3,
+                                                  uint64_t& out0,
+                                                  uint64_t& out1,
+                                                  uint64_t& out2,
+                                                  uint64_t& out3) noexcept {
+    const uint64_t k0 = load_le64(key);
+    const uint64_t k1 = load_le64(key + 8u);
+    uint64_t pv0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t pv1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t pv2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t pv3 = 0x7465646279746573ULL ^ k1;
+
+    pv3 ^= m0;
+    sipround(pv0, pv1, pv2, pv3);
+    sipround(pv0, pv1, pv2, pv3);
+    pv0 ^= m0;
+
+    pv3 ^= m1;
+    sipround(pv0, pv1, pv2, pv3);
+    sipround(pv0, pv1, pv2, pv3);
+    pv0 ^= m1;
+
+    const uint64_t b0 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t0);
+    const uint64_t b1 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t1);
+    const uint64_t b2 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t2);
+    const uint64_t b3 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t3);
+
+    uint64_t a0 = pv0, a1 = pv1, a2 = pv2, a3 = pv3 ^ b0;
+    uint64_t c0_s = pv0, c1_s = pv1, c2_s = pv2, c3_s = pv3 ^ b1;
+    uint64_t d0 = pv0, d1 = pv1, d2 = pv2, d3 = pv3 ^ b2;
+    uint64_t e0 = pv0, e1 = pv1, e2 = pv2, e3 = pv3 ^ b3;
+
+    for (int r = 0; r < 2; ++r) {
+        sipround(a0, a1, a2, a3);
+        sipround(c0_s, c1_s, c2_s, c3_s);
+        sipround(d0, d1, d2, d3);
+        sipround(e0, e1, e2, e3);
     }
-    if (ref_shake128) {
-        char label[48];
-        size_t pos = 0u;
-        label[pos++] = 'R';
-        label[pos++] = static_cast<char>('0' + m_mom);
-        label[pos++] = '/';
-        label[pos++] = '4';
-        label[pos++] = '1';
-        label[pos++] = '7';
-        label[pos++] = '8';
-        label[pos++] = '9';
-        label[pos++] = '/';
-        pos += format_u64_dec(repair_ord, label + pos);
-        uint8_t digest[24]{};
-        shake128(reinterpret_cast<const uint8_t*>(label), pos, digest, static_cast<size_t>(m_mom) * 4u);
-        for (uint32_t i = 0u; i < m_mom; ++i) {
-            out_a[i] = load_le32(digest + 4u * i);
+    a0 ^= b0; a2 ^= 0xFFULL;
+    c0_s ^= b1; c2_s ^= 0xFFULL;
+    d0 ^= b2; d2 ^= 0xFFULL;
+    e0 ^= b3; e2 ^= 0xFFULL;
+
+    for (int r = 0; r < 4; ++r) {
+        sipround(a0, a1, a2, a3);
+        sipround(c0_s, c1_s, c2_s, c3_s);
+        sipround(d0, d1, d2, d3);
+        sipround(e0, e1, e2, e3);
+    }
+    out0 = a0 ^ a1 ^ a2 ^ a3;
+    out1 = c0_s ^ c1_s ^ c2_s ^ c3_s;
+    out2 = d0 ^ d1 ^ d2 ^ d3;
+    out3 = e0 ^ e1 ^ e2 ^ e3;
+}
+
+inline void derive_v3_raw8_and_wm16(const V3CrtTier& ct,
+                                    const uint8_t code_seed[32],
+                                    uint64_t session_epoch,
+                                    uint64_t repair_ord,
+                                    uint8_t raw8[48],
+                                    uint16_t out_wm16[4]) noexcept {
+    const uint64_t pmask = UINT64_C(0x0101010101010101) << (static_cast<uint32_t>(repair_ord) & 7u);
+    uint64_t hm_lo = 0u, hm_hi = 0u;
+    if (ct.taps <= 5u) {
+        auto sip2 = [&](const uint8_t key[16], uint8_t t0, uint8_t t1, uint64_t& o0, uint64_t& o1) noexcept {
+            const uint64_t k0 = load_le64(key);
+            const uint64_t k1 = load_le64(key + 8u);
+            uint64_t pv0 = 0x736f6d6570736575ULL ^ k0;
+            uint64_t pv1 = 0x646f72616e646f6dULL ^ k1;
+            uint64_t pv2 = 0x6c7967656e657261ULL ^ k0;
+            uint64_t pv3 = 0x7465646279746573ULL ^ k1;
+            pv3 ^= session_epoch; sipround(pv0, pv1, pv2, pv3); sipround(pv0, pv1, pv2, pv3); pv0 ^= session_epoch;
+            pv3 ^= repair_ord;    sipround(pv0, pv1, pv2, pv3); sipround(pv0, pv1, pv2, pv3); pv0 ^= repair_ord;
+            const uint64_t b0 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t0);
+            const uint64_t b1 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t1);
+            uint64_t a0 = pv0, a1 = pv1, a2 = pv2, a3 = pv3 ^ b0;
+            uint64_t c0 = pv0, c1 = pv1, c2 = pv2, c3 = pv3 ^ b1;
+            for (int r = 0; r < 2; ++r) { sipround(a0, a1, a2, a3); sipround(c0, c1, c2, c3); }
+            a0 ^= b0; a2 ^= 0xFFULL;
+            c0 ^= b1; c2 ^= 0xFFULL;
+            for (int r = 0; r < 4; ++r) { sipround(a0, a1, a2, a3); sipround(c0, c1, c2, c3); }
+            o0 = a0 ^ a1 ^ a2 ^ a3;
+            o1 = c0 ^ c1 ^ c2 ^ c3;
+        };
+        auto sip1 = [&](const uint8_t key[16], uint8_t t0) noexcept -> uint64_t {
+            const uint64_t k0 = load_le64(key);
+            const uint64_t k1 = load_le64(key + 8u);
+            uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+            uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+            uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+            uint64_t v3 = 0x7465646279746573ULL ^ k1;
+            v3 ^= session_epoch; sipround(v0, v1, v2, v3); sipround(v0, v1, v2, v3); v0 ^= session_epoch;
+            v3 ^= repair_ord;    sipround(v0, v1, v2, v3); sipround(v0, v1, v2, v3); v0 ^= repair_ord;
+            const uint64_t b = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t0);
+            v3 ^= b;
+            sipround(v0, v1, v2, v3); sipround(v0, v1, v2, v3);
+            v0 ^= b; v2 ^= 0xFFULL;
+            for (int r = 0; r < 4; ++r) sipround(v0, v1, v2, v3);
+            return v0 ^ v1 ^ v2 ^ v3;
+        };
+        uint64_t h0 = 0u;
+        sip2(code_seed, 0x10u, 0x20u, h0, hm_lo);
+        store_le64(raw8 + 0u, h0 | pmask);
+        if (3u * static_cast<uint32_t>(ct.taps) <= 8u) {
+            hm_hi = sip1(code_seed + 16u, 0x21u);
+        } else {
+            uint64_t h1 = 0u;
+            sip2(code_seed + 16u, 0x11u, 0x21u, h1, hm_hi);
+            store_le64(raw8 + 8u, h1 | pmask);
+        }
+    } else if (3u * static_cast<uint32_t>(ct.taps) <= 24u) {
+        auto sip3 = [&](const uint8_t key[16], uint8_t t0, uint8_t t1, uint8_t t2,
+                        uint64_t& o0, uint64_t& o1, uint64_t& o2) noexcept {
+            const uint64_t k0 = load_le64(key);
+            const uint64_t k1 = load_le64(key + 8u);
+            uint64_t pv0 = 0x736f6d6570736575ULL ^ k0;
+            uint64_t pv1 = 0x646f72616e646f6dULL ^ k1;
+            uint64_t pv2 = 0x6c7967656e657261ULL ^ k0;
+            uint64_t pv3 = 0x7465646279746573ULL ^ k1;
+            pv3 ^= session_epoch; sipround(pv0, pv1, pv2, pv3); sipround(pv0, pv1, pv2, pv3); pv0 ^= session_epoch;
+            pv3 ^= repair_ord;    sipround(pv0, pv1, pv2, pv3); sipround(pv0, pv1, pv2, pv3); pv0 ^= repair_ord;
+            const uint64_t b0 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t0);
+            const uint64_t b1 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t1);
+            const uint64_t b2 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t2);
+            uint64_t a0 = pv0, a1 = pv1, a2 = pv2, a3 = pv3 ^ b0;
+            uint64_t c0 = pv0, c1 = pv1, c2 = pv2, c3 = pv3 ^ b1;
+            uint64_t d0 = pv0, d1 = pv1, d2 = pv2, d3 = pv3 ^ b2;
+            for (int r = 0; r < 2; ++r) { sipround(a0, a1, a2, a3); sipround(c0, c1, c2, c3); sipround(d0, d1, d2, d3); }
+            a0 ^= b0; a2 ^= 0xFFULL;
+            c0 ^= b1; c2 ^= 0xFFULL;
+            d0 ^= b2; d2 ^= 0xFFULL;
+            for (int r = 0; r < 4; ++r) { sipround(a0, a1, a2, a3); sipround(c0, c1, c2, c3); sipround(d0, d1, d2, d3); }
+            o0 = a0 ^ a1 ^ a2 ^ a3;
+            o1 = c0 ^ c1 ^ c2 ^ c3;
+            o2 = d0 ^ d1 ^ d2 ^ d3;
+        };
+        auto sip2 = [&](const uint8_t key[16], uint8_t t0, uint8_t t1, uint64_t& o0, uint64_t& o1) noexcept {
+            const uint64_t k0 = load_le64(key);
+            const uint64_t k1 = load_le64(key + 8u);
+            uint64_t pv0 = 0x736f6d6570736575ULL ^ k0;
+            uint64_t pv1 = 0x646f72616e646f6dULL ^ k1;
+            uint64_t pv2 = 0x6c7967656e657261ULL ^ k0;
+            uint64_t pv3 = 0x7465646279746573ULL ^ k1;
+            pv3 ^= session_epoch; sipround(pv0, pv1, pv2, pv3); sipround(pv0, pv1, pv2, pv3); pv0 ^= session_epoch;
+            pv3 ^= repair_ord;    sipround(pv0, pv1, pv2, pv3); sipround(pv0, pv1, pv2, pv3); pv0 ^= repair_ord;
+            const uint64_t b0 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t0);
+            const uint64_t b1 = (UINT64_C(17) << 56u) | static_cast<uint64_t>(t1);
+            uint64_t a0 = pv0, a1 = pv1, a2 = pv2, a3 = pv3 ^ b0;
+            uint64_t c0 = pv0, c1 = pv1, c2 = pv2, c3 = pv3 ^ b1;
+            for (int r = 0; r < 2; ++r) { sipround(a0, a1, a2, a3); sipround(c0, c1, c2, c3); }
+            a0 ^= b0; a2 ^= 0xFFULL;
+            c0 ^= b1; c2 ^= 0xFFULL;
+            for (int r = 0; r < 4; ++r) { sipround(a0, a1, a2, a3); sipround(c0, c1, c2, c3); }
+            o0 = a0 ^ a1 ^ a2 ^ a3;
+            o1 = c0 ^ c1 ^ c2 ^ c3;
+        };
+        uint64_t h0 = 0u, h2 = 0u, h1 = 0u;
+        sip3(code_seed, 0x10u, 0x12u, 0x20u, h0, h2, hm_lo);
+        sip2(code_seed + 16u, 0x11u, 0x21u, h1, hm_hi);
+        store_le64(raw8 + 0u,  h0 | pmask);
+        store_le64(raw8 + 8u,  h1 | pmask);
+        store_le64(raw8 + 16u, h2 | pmask);
+    } else {
+        uint64_t h0, h2, h4;
+        uint64_t h1, h3, h5;
+        siphash24_prefix16_4tags(code_seed, session_epoch, repair_ord,
+                                 0x10u, 0x12u, 0x14u, 0x20u, h0, h2, h4, hm_lo);
+        siphash24_prefix16_4tags(code_seed + 16u, session_epoch, repair_ord,
+                                 0x11u, 0x13u, 0x15u, 0x21u, h1, h3, h5, hm_hi);
+        store_le64(raw8 + 0u,  h0 | pmask);
+        store_le64(raw8 + 8u,  h1 | pmask);
+        store_le64(raw8 + 16u, h2 | pmask);
+        store_le64(raw8 + 24u, h3 | pmask);
+        store_le64(raw8 + 32u, h4 | pmask);
+        store_le64(raw8 + 40u, h5 | pmask);
+    }
+
+    const uint64_t hm = hm_lo ^ rotl64(hm_hi, 1u);
+    if (ct.tier == 0u) {
+        // Tier 0 Pure-GF(2^8) moments M_0..M_3 evaluated once per repair with Galois non-cube
+        // GF(2^16) weights wm16[j] = alpha_j | (beta_j << 8), guaranteeing 0 single-erasure zeros
+        // across all 255 coordinates and full GF(2^16) multi-repair rank.
+        const uint8_t beta  = serval::kGf8Tables.exp_table[static_cast<uint32_t>((hm >> 32u) & 0xFFu) % 255u];
+        const uint8_t gamma = static_cast<uint8_t>((hm >> 40u) & 0xFFu);
+        const uint32_t q    = static_cast<uint32_t>((hm >> 48u) & 0xFFu) % 85u;
+        const uint32_t rem  = 1u + static_cast<uint32_t>((hm >> 56u) & 1u);
+        const uint8_t delta = serval::kGf8Tables.exp_table[3u * q + rem];
+        const auto& mul8 = serval::detail::kSharedGf8Mul.row;
+        const uint8_t g2 = mul8[gamma][gamma];
+        const uint8_t g3 = mul8[g2][gamma];
+        const uint8_t bs[4] = {
+            mul8[beta][static_cast<uint8_t>(g3 ^ delta)],
+            mul8[beta][g2],
+            mul8[beta][gamma],
+            beta,
+        };
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint8_t a = static_cast<uint8_t>((hm >> (8u * j)) & 0xFFu);
+            out_wm16[j] = static_cast<uint16_t>(a) | (static_cast<uint16_t>(bs[j]) << 8u);
+        }
+    } else {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint16_t wm = static_cast<uint16_t>((hm >> (16u * j)) & 0xFFFFu);
+            if ((wm >> 8u) == 0u) wm = static_cast<uint16_t>(wm | static_cast<uint16_t>(0x0100u << (j & 7u)));
+            out_wm16[j] = wm;
+        }
+    }
+}
+
+}  // namespace
+
+static inline uint32_t v3_mod_m0(const V3CrtTier& ct, uint32_t x) noexcept {
+    if (ct.tier == 0u) return (ct.m0 == 7u) ? v3_barrett_mod7(x) : v3_barrett_mod15(x);
+    return (ct.tier == 1u) ? v3_barrett_mod63(x) : v3_barrett_mod127(x);
+}
+
+static inline uint32_t v3_mod_m2(const V3CrtTier& ct, uint32_t x) noexcept {
+    if (ct.tier == 0u) return (ct.m0 == 7u) ? v3_barrett_mod9(x) : v3_barrett_mod17(x);
+    return (ct.tier == 1u) ? v3_barrett_mod65(x) : v3_barrett_mod129(x);
+}
+
+static inline uint32_t v3_tier_step(const V3CrtTier& ct) noexcept {
+    return (ct.tier == 0u) ? ((ct.m0 == 7u) ? 5u : 7u) : 17u;
+}
+
+static inline uint32_t v3_ctz64(uint64_t x) noexcept {
+    return serval::baseline_ctz64(x);
+}
+
+static inline void v3_fill_sorted_emit_slots(const V3CrtTier& ct,
+                                             uint32_t base0,
+                                             uint32_t base1,
+                                             uint32_t base2,
+                                             const uint8_t* raw8,
+                                             uint16_t out_slots[48],
+                                             uint8_t out_coeffs[48],
+                                             uint8_t* opt_w0 = nullptr,
+                                             uint8_t* opt_w1 = nullptr,
+                                             uint8_t* opt_w2 = nullptr) noexcept {
+    const uint32_t taps = ct.taps;
+    const uint32_t m1_mask = static_cast<uint32_t>(ct.m1) - 1u;
+    if (ct.tier == 0u) {
+        std::memcpy(out_coeffs, raw8, 3u * taps);
+        for (uint32_t i = 0u; i < taps; ++i) {
+            const uint32_t s0 = v3_mod_m0(ct, (base0 + i) * ct.s0);
+            const uint32_t s1 = ((base1 + i) * ct.s1) & m1_mask;
+            const uint32_t s2 = v3_mod_m2(ct, (base2 + i) * ct.s2);
+            if (opt_w0 != nullptr) {
+                opt_w0[s0] = raw8[i];
+                opt_w1[s1] = raw8[taps + i];
+                opt_w2[s2] = raw8[2u * taps + i];
+            }
+            out_slots[i]             = static_cast<uint16_t>(s0);
+            out_slots[taps + i]      = static_cast<uint16_t>(ct.off1 + s1);
+            out_slots[2u * taps + i] = static_cast<uint16_t>(ct.off2 + s2);
         }
         return;
     }
-    uint8_t msg[17];
-    store_le64(msg, session_epoch);
-    store_le64(msg + 8u, repair_ord);
+    uint8_t stk_w0[128], stk_w1[128], stk_w2[130];
+    uint8_t* const w0 = (opt_w0 != nullptr) ? opt_w0 : stk_w0;
+    uint8_t* const w1 = (opt_w1 != nullptr) ? opt_w1 : stk_w1;
+    uint8_t* const w2 = (opt_w2 != nullptr) ? opt_w2 : stk_w2;
+    uint64_t bm0[2]{}, bm1[2]{}, bm2[3]{};
 
-    msg[16] = 0x00u;
-    const uint64_t h0 = siphash24_key16(code_seed, msg, 17u);
-    out_a[0] = static_cast<uint32_t>(h0);
-    out_a[1] = static_cast<uint32_t>(h0 >> 32u);
+    uint32_t s0 = v3_mod_m0(ct, base0 * ct.s0);
+    uint32_t s1 = (base1 * ct.s1) & m1_mask;
+    uint32_t s2 = v3_mod_m2(ct, base2 * ct.s2);
+    const uint32_t m0_u = ct.m0, m2_u = ct.m2, st0 = ct.s0, st1 = ct.s1, st2 = ct.s2;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (uint32_t i = 0u; i < taps; ++i) {
+        w0[s0] = raw8[i];
+        w1[s1] = raw8[taps + i];
+        w2[s2] = raw8[2u * taps + i];
+        bm0[s0 >> 6u] |= (UINT64_C(1) << (s0 & 63u));
+        bm1[s1 >> 6u] |= (UINT64_C(1) << (s1 & 63u));
+        bm2[s2 >> 6u] |= (UINT64_C(1) << (s2 & 63u));
+        s0 += st0; if (s0 >= m0_u) s0 -= m0_u;
+        s1 = (s1 + st1) & m1_mask;
+        s2 += st2; if (s2 >= m2_u) s2 -= m2_u;
+    }
 
-    msg[16] = 0x01u;
-    const uint64_t h1 = siphash24_key16(code_seed + 16u, msg, 17u);
-    out_a[2] = static_cast<uint32_t>(h1);
-    out_a[3] = static_cast<uint32_t>(h1 >> 32u);
+    uint32_t k = 0u;
+    auto drain = [&](const uint64_t* bm, uint32_t nw, const uint8_t* w, uint16_t off) noexcept {
+        for (uint32_t wi = 0u; wi < nw; ++wi) {
+            uint64_t b = bm[wi];
+            const uint32_t base = wi << 6u;
+            while (b != 0u) {
+                const uint32_t bit = v3_ctz64(b);
+                b &= (b - 1ULL);
+                const uint32_t idx = base + bit;
+                out_slots[k] = static_cast<uint16_t>(off + idx);
+                out_coeffs[k] = w[idx];
+                ++k;
+            }
+        }
+    };
+    const uint32_t nw01 = (ct.tier <= 1u) ? 1u : 2u;
+    const uint32_t nw2  = (ct.tier == 0u) ? 1u : ((ct.tier == 1u) ? 2u : 3u);
+    drain(bm0, nw01, w0, 0u);
+    drain(bm1, nw01, w1, ct.off1);
+    drain(bm2, nw2,  w2, ct.off2);
+}
 
-    if (m_mom > 4u) {
-        msg[16] = 0x02u;
-        const uint64_t h2 = siphash24_key16(code_seed, msg, 17u);
-        out_a[4] = static_cast<uint32_t>(h2);
-        out_a[5] = static_cast<uint32_t>(h2 >> 32u);
+SERVAL_NOINLINE_NOVEC void v3_make_emit_coeffs(const V3CrtTier& ct,
+                         const uint8_t code_seed[32],
+                         uint64_t session_epoch,
+                         uint64_t repair_ord,
+                         uint16_t out_slots[48],
+                         uint8_t out_coeffs[48],
+                         uint16_t out_wm16[4]) noexcept {
+    uint8_t raw8[48];
+    derive_v3_raw8_and_wm16(ct, code_seed, session_epoch, repair_ord, raw8, out_wm16);
+
+    uint32_t ord_r0 = 0u, ord_r1 = 0u, ord_r2 = 0u;
+    v3_crt_residues(ct, repair_ord, ord_r0, ord_r1, ord_r2);
+    const uint32_t taps = ct.taps;
+    const uint32_t m1_mask = static_cast<uint32_t>(ct.m1) - 1u;
+    const uint32_t base0 = v3_mod_m0(ct, ord_r0 * v3_tier_step(ct));
+    const uint32_t base1 = (ord_r1 * v3_tier_step(ct)) & m1_mask;
+    const uint32_t base2 = v3_mod_m2(ct, ord_r2 * v3_tier_step(ct));
+
+    (void)taps;
+    v3_fill_sorted_emit_slots(ct, base0, base1, base2, raw8, out_slots, out_coeffs);
+}
+
+SERVAL_NOINLINE_NOVEC uint16_t v3_make_emit_and_1coeff(const V3CrtTier& ct,
+                                 const uint8_t code_seed[32],
+                                 uint64_t session_epoch,
+                                 uint64_t repair_ord,
+                                 uint64_t target_seq,
+                                 const serval::Gf16LogExpTables& tbl,
+                                 uint16_t out_slots[48],
+                                 uint8_t out_coeffs[48],
+                                 uint16_t out_wm16[4]) noexcept {
+    uint8_t raw8[48];
+    derive_v3_raw8_and_wm16(ct, code_seed, session_epoch, repair_ord, raw8, out_wm16);
+
+    uint32_t ord_r0 = 0u, ord_r1 = 0u, ord_r2 = 0u;
+    v3_crt_residues(ct, repair_ord, ord_r0, ord_r1, ord_r2);
+    const uint32_t taps = ct.taps;
+    const uint32_t m1_mask = static_cast<uint32_t>(ct.m1) - 1u;
+    const uint32_t base0 = v3_mod_m0(ct, ord_r0 * v3_tier_step(ct));
+    const uint32_t base1 = (ord_r1 * v3_tier_step(ct)) & m1_mask;
+    const uint32_t base2 = v3_mod_m2(ct, ord_r2 * v3_tier_step(ct));
+
+    (void)taps;
+    v3_fill_sorted_emit_slots(ct, base0, base1, base2, raw8, out_slots, out_coeffs);
+
+    uint32_t r0 = 0u, r1 = 0u, r2 = 0u;
+    v3_crt_residues(ct, target_seq, r0, r1, r2);
+    const uint32_t u0 = v3_mod_m0(ct, r0 * ct.inv_s0);
+    const uint32_t u1 = (r1 * ct.inv_s1) & m1_mask;
+    const uint32_t u2 = v3_mod_m2(ct, r2 * ct.inv_s2);
+    const uint32_t d0 = (u0 >= base0) ? (u0 - base0) : (u0 + ct.m0 - base0);
+    const uint32_t d1 = (u1 - base1) & m1_mask;
+    const uint32_t d2 = (u2 >= base2) ? (u2 - base2) : (u2 + ct.m2 - base2);
+
+    uint8_t c_crt = 0u;
+    if (d0 < taps) c_crt ^= raw8[d0];
+    if (d1 < taps) c_crt ^= raw8[taps + d1];
+    if (d2 < taps) c_crt ^= raw8[2u * taps + d2];
+
+    if (ct.tier == 0u) {
+        const uint32_t pk = kV3Gf8OddPows.p[mod255_from_m16(mod65535_u64(target_seq)) + 1u];
+        return static_cast<uint16_t>(
+            static_cast<uint16_t>(c_crt) ^
+            v3_gf16_mul_gf8_fast(out_wm16[0], static_cast<uint8_t>(pk & 0xFFu)) ^
+            v3_gf16_mul_gf8_fast(out_wm16[1], static_cast<uint8_t>((pk >> 8u) & 0xFFu)) ^
+            v3_gf16_mul_gf8_fast(out_wm16[2], static_cast<uint8_t>((pk >> 16u) & 0xFFu)) ^
+            v3_gf16_mul_gf8_fast(out_wm16[3], static_cast<uint8_t>(pk >> 24u)));
+    }
+    uint16_t yp[4];
+    v3_ypows4(ct, tbl, target_seq, yp);
+    uint8_t c_lo = c_crt;
+    uint8_t c_hi = 0u;
+    const uint32_t l_a20 = kV3Gf16FastPow.log_z[0x20u];
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint16_t wv = out_wm16[j];
+        const uint16_t av = yp[j];
+        const uint8_t w0 = static_cast<uint8_t>(wv & 0xFFu), w1 = static_cast<uint8_t>(wv >> 8u);
+        const uint8_t a0 = static_cast<uint8_t>(av & 0xFFu), a1 = static_cast<uint8_t>(av >> 8u);
+        const uint8_t w1_a20 = kV3Gf16FastPow.exp_z[l_a20 + kV3Gf16FastPow.log_z[w1]];
+        const uint8_t p0 = kV3Gf16FastPow.exp_z[kV3Gf16FastPow.log_z[w0] + kV3Gf16FastPow.log_z[a0]];
+        const uint8_t p1 = kV3Gf16FastPow.exp_z[kV3Gf16FastPow.log_z[w1_a20] + kV3Gf16FastPow.log_z[a1]];
+        const uint8_t p2 = kV3Gf16FastPow.exp_z[kV3Gf16FastPow.log_z[static_cast<uint8_t>(w0 ^ w1)] +
+                                                kV3Gf16FastPow.log_z[static_cast<uint8_t>(a0 ^ a1)]];
+        c_lo ^= static_cast<uint8_t>(p0 ^ p1);
+        c_hi ^= static_cast<uint8_t>(p0 ^ p2);
+    }
+    return static_cast<uint16_t>(c_lo) | static_cast<uint16_t>(static_cast<uint16_t>(c_hi) << 8u);
+}
+
+SERVAL_NOINLINE_NOVEC void v3_make_row_coeffs(const V3CrtTier& ct,
+                        const uint8_t code_seed[32],
+                        uint64_t session_epoch,
+                        uint64_t repair_ord,
+                        const serval::Gf16LogExpTables& tbl,
+                        V3RowPlan& plan) noexcept {
+    uint8_t raw8[48];
+    derive_v3_raw8_and_wm16(ct, code_seed, session_epoch, repair_ord, raw8, plan.wm16);
+
+    uint32_t ord_r0 = 0u, ord_r1 = 0u, ord_r2 = 0u;
+    v3_crt_residues(ct, repair_ord, ord_r0, ord_r1, ord_r2);
+    const uint32_t taps = ct.taps;
+    const uint32_t m1_mask = static_cast<uint32_t>(ct.m1) - 1u;
+    const uint32_t base0 = v3_mod_m0(ct, ord_r0 * v3_tier_step(ct));
+    const uint32_t base1 = (ord_r1 * v3_tier_step(ct)) & m1_mask;
+    const uint32_t base2 = v3_mod_m2(ct, ord_r2 * v3_tier_step(ct));
+    plan.base0 = static_cast<uint16_t>(base0);
+    plan.base1 = static_cast<uint16_t>(base1);
+    plan.base2 = static_cast<uint16_t>(base2);
+
+    if (ct.tier == 0u) {
+        std::memset(plan.slot_w0, 0, 16u);
+        std::memset(plan.slot_w1, 0, 16u);
+        std::memset(plan.slot_w2, 0, 18u);
+    } else if (ct.tier == 1u) {
+        std::memset(plan.slot_w0, 0, 64u);
+        std::memset(plan.slot_w1, 0, 64u);
+        std::memset(plan.slot_w2, 0, 66u);
+    } else {
+        std::memset(plan.slot_w0, 0, 128u);
+        std::memset(plan.slot_w1, 0, 128u);
+        std::memset(plan.slot_w2, 0, 130u);
+    }
+    (void)taps;
+    v3_fill_sorted_emit_slots(ct, base0, base1, base2, raw8, plan.eval_slots, plan.eval_coeffs, plan.slot_w0, plan.slot_w1, plan.slot_w2);
+
+    if (ct.tier != 0u) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            plan.log_wm16[j] = tbl.log_table[plan.wm16[j]];
+        }
     }
 }
 
-uint32_t r4_coeff(bool ref_shake128,
-                  uint32_t m_mom,
+uint32_t r4_coeff(uint32_t m_mom,
                   const R4ProfileParams& p,
                   const uint8_t code_seed[32],
                   uint64_t session_epoch,
                   uint64_t repair_ord,
                   uint64_t source_seq) noexcept {
-    const uint32_t fr = r4_freq(p, repair_ord);
-    const uint32_t s_mod = static_cast<uint32_t>(source_seq % 65535ULL);
-    const uint32_t exp_idx = static_cast<uint32_t>((static_cast<uint64_t>(fr) * s_mod) % 65535ULL);
-    uint32_t v = static_cast<uint32_t>(serval::gf16_log_exp_tables().exp_table[exp_idx]);
-
-    uint32_t a[6];
-    r4_row_moments(ref_shake128, m_mom, code_seed, session_epoch, repair_ord, a);
-    const uint16_t y_s = static_cast<uint16_t>(source_seq % static_cast<uint64_t>(p.w));
-    uint16_t yp = 1u;
-    for (uint32_t i = 0u; i < m_mom; ++i) {
-        v ^= gf32_mul_gf16(a[i], yp);
-        yp = serval::gf16_mul_log(yp, y_s);
-    }
-    return v;
+    (void)m_mom;
+    const auto& tbl = serval::gf16_log_exp_tables();
+    const V3CrtTier ct = v3_crt_tier_for_w(p.w);
+    V3RowPlan plan{};
+    v3_make_row_coeffs(ct, code_seed, session_epoch, repair_ord, tbl, plan);
+    return static_cast<uint32_t>(v3_eval_coeff16(ct, plan, tbl, source_seq));
 }
 
 serval_status_t resolve_v2_kernels(uint32_t isa, const serval::KernelTable*& out_kt) noexcept {
@@ -516,139 +626,6 @@ SERVAL_NOINLINE void packet_xor(const serval::KernelTable& kt,
     kt.xor_buf(dst, src, coded_bytes);
 }
 
-SERVAL_NOINLINE void packet_scale_gf8(const serval::KernelTable& kt,
-                                      uint8_t* dst,
-                                      const uint8_t* src,
-                                      uint8_t c,
-                                      size_t coded_bytes) noexcept {
-    if (c == 0u) {
-        std::memset(dst, 0, coded_bytes);
-        return;
-    }
-    if (c == 1u) {
-        if (dst != src) {
-            std::memcpy(dst, src, coded_bytes);
-        }
-        return;
-    }
-    kt.scale_gf8(dst, src, c, coded_bytes);
-}
-
-SERVAL_NOINLINE void packet_mul_add_gf8(const serval::KernelTable& kt,
-                                        uint8_t* dst,
-                                        const uint8_t* src,
-                                        uint8_t c,
-                                        size_t coded_bytes) noexcept {
-    if (c == 0u) {
-        return;
-    }
-    if (c == 1u) {
-        kt.xor_buf(dst, src, coded_bytes);
-        return;
-    }
-    kt.mul_add_gf8(dst, src, c, coded_bytes);
-}
-
-SERVAL_NOINLINE void packet_scale_gf16(const serval::KernelTable& kt,
-                                       uint8_t* dst,
-                                       const uint8_t* src,
-                                       uint16_t c,
-                                       size_t coded_bytes) noexcept {
-    if (c == 0u) {
-        std::memset(dst, 0, coded_bytes);
-        return;
-    }
-    if (c == 1u) {
-        if (dst != src) {
-            std::memcpy(dst, src, coded_bytes);
-        }
-        return;
-    }
-    if (c < 256u) {
-        kt.scale_gf8(dst, src, static_cast<uint8_t>(c), coded_bytes);
-        return;
-    }
-    const size_t half = coded_bytes >> 1u;
-    kt.scale_gf16(dst, dst + half, src, src + half, c, half);
-}
-
-SERVAL_NOINLINE void packet_mul_add_gf16(const serval::KernelTable& kt,
-                                         uint8_t* dst,
-                                         const uint8_t* src,
-                                         uint16_t c,
-                                         size_t coded_bytes) noexcept {
-    if (c == 0u) {
-        return;
-    }
-    if (c == 1u) {
-        kt.xor_buf(dst, src, coded_bytes);
-        return;
-    }
-    if (c < 256u) {
-        kt.mul_add_gf8(dst, src, static_cast<uint8_t>(c), coded_bytes);
-        return;
-    }
-    const size_t half = coded_bytes >> 1u;
-    kt.mul_add_gf16(dst, dst + half, src, src + half, c, half);
-}
-
-SERVAL_NOINLINE void packet_scale_gf32(const serval::KernelTable& kt,
-                                       uint8_t* dst,
-                                       const uint8_t* src,
-                                       uint32_t c,
-                                       size_t coded_bytes) noexcept {
-    if (c == 0u) {
-        std::memset(dst, 0, coded_bytes);
-        return;
-    }
-    if (c == 1u) {
-        if (dst != src) {
-            std::memcpy(dst, src, coded_bytes);
-        }
-        return;
-    }
-    if (c < 256u) {
-        kt.scale_gf8(dst, src, static_cast<uint8_t>(c), coded_bytes);
-        return;
-    }
-    if (c < 65536u) {
-        const size_t half = coded_bytes >> 1u;
-        kt.scale_gf16(dst, dst + half, src, src + half, static_cast<uint16_t>(c), half);
-        return;
-    }
-    const size_t q = coded_bytes >> 2u;
-    uint8_t* const d[4] = {dst, dst + 2u * q, dst + q, dst + 3u * q};
-    const uint8_t* const s[4] = {src, src + 2u * q, src + q, src + 3u * q};
-    kt.scale_gf32(d, s, c, q);
-}
-
-SERVAL_NOINLINE void packet_mul_add_gf32(const serval::KernelTable& kt,
-                                         uint8_t* dst,
-                                         const uint8_t* src,
-                                         uint32_t c,
-                                         size_t coded_bytes) noexcept {
-    if (c == 0u) {
-        return;
-    }
-    if (c == 1u) {
-        kt.xor_buf(dst, src, coded_bytes);
-        return;
-    }
-    if (c < 256u) {
-        kt.mul_add_gf8(dst, src, static_cast<uint8_t>(c), coded_bytes);
-        return;
-    }
-    if (c < 65536u) {
-        const size_t half = coded_bytes >> 1u;
-        kt.mul_add_gf16(dst, dst + half, src, src + half, static_cast<uint16_t>(c), half);
-        return;
-    }
-    const size_t q = coded_bytes >> 2u;
-    uint8_t* const d[4] = {dst, dst + 2u * q, dst + q, dst + 3u * q};
-    const uint8_t* const s[4] = {src, src + 2u * q, src + q, src + 3u * q};
-    kt.mul_add_gf32(d, s, c, q);
-}
-
 serval_status_t validate_stream_options(const InternalStreamOptions* opts,
                                         uint32_t expected_role) noexcept {
     if (opts == nullptr) {
@@ -672,15 +649,11 @@ serval_status_t validate_stream_options(const InternalStreamOptions* opts,
 
     if (opts->profile == SERVAL_WIRE_V2_STREAM_R4) {
         constexpr uint32_t kValidFlags =
-            SERVAL_V2_FLAG_LAZY_FULL_SCAN | SERVAL_V2_FLAG_REF_SHAKE128 |
-            SERVAL_V2_FLAG_M2_LAZY_HORIZON |
             SERVAL_V2_FLAG_FRAMED_VARLEN | SERVAL_V2_FLAG_FIXED_PADDED;
         if ((opts->flags & ~kValidFlags) != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (opts->coding_law != SERVAL_V2_LAW_DEFAULT &&
-            opts->coding_law != SERVAL_V2_LAW_R4_D5 &&
-            opts->coding_law != SERVAL_V2_LAW_R6_ORTHO) {
+        if (opts->coding_law != SERVAL_V2_LAW_DEFAULT) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
         if (opts->w == 0u || opts->w > 16384u) {
@@ -698,15 +671,12 @@ serval_status_t validate_stream_options(const InternalStreamOptions* opts,
     }
 
     if (opts->profile == SERVAL_WIRE_V2_STREAM_UEP) {
-        constexpr uint32_t kValidUepFlags = SERVAL_V2_FLAG_UEP_STRICT_KNOWN_CHECK;
-        if ((opts->flags & ~kValidUepFlags) != 0u) {
+        if (opts->flags != 0u) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
         const uint32_t eff_law = effective_uep_law(opts->coding_law);
         const bool is_gf8_law = (eff_law == SERVAL_V2_LAW_UEP_GF8_NORM_CAUCHY);
-        if (eff_law != SERVAL_V2_LAW_UEP_2TIER_EGS &&
-            eff_law != SERVAL_V2_LAW_UEP_3TIER_EGS &&
-            eff_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
+        if (eff_law != SERVAL_V2_LAW_UEP_GF16_CAUCHY &&
             eff_law != SERVAL_V2_LAW_UEP_GF32_CAUCHY &&
             !is_gf8_law) {
             return SERVAL_STATUS_INVALID_ARGUMENT;

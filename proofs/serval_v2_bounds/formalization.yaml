@@ -4,7 +4,7 @@ version: "v0.4"
 project:
   name: "ServalV2Bounds"
   description: >-
-    Machine-checked algebraic and combinatorial bounds (23 theorems across four
+    Machine-checked algebraic and combinatorial bounds (29 theorems across five
     pillars) in Lean 4 and Mathlib for the Serval causal sliding-window
     streaming erasure-coding architecture. Establishes: (1) the double-counting
     impossibility bound R * C(K - 1, d) <= (K + t - 1) * C(M, d) on
@@ -61,7 +61,7 @@ sources:
     type: "original-proof"
     relationship: "other"
     note: >-
-      Machine-checked Lean 4 formalization (23 theorems across four modules,
+      Machine-checked Lean 4 formalization (29 theorems across five modules,
       with zero sorrys outside Challenge.lean and zero native_decide) of
       constant-read rateless MDS impossibility bounds, masked shifted-Cauchy
       trace-mismatch nonsingularity theorems (T32 and historical T64),
@@ -91,7 +91,7 @@ related_formalizations: []
 
 status:
   scope: >-
-    Formalizes all 23 advertised theorem declarations and all public domain
+    Formalizes all 29 advertised theorem declarations and all public domain
     definitions (with zero definition holes, zero sorrys outside Challenge.lean,
     and zero native_decide) under standard Lean axioms (propext, Quot.sound,
     Classical.choice):
@@ -158,7 +158,7 @@ automation:
         non-degeneracy, and multi-kernel audit.
   spend_usd: "subscription-based"
   notes: >-
-    All 23 proofs are purely symbolic algebraic and combinatorial proofs in
+    All 29 proofs are purely symbolic algebraic and combinatorial proofs in
     Lean 4 + Mathlib without native_decide or external SMT certificates,
     verified by Lean's default kernel (plus leanchecker fresh replay), nanoda,
     and con-ron.
@@ -193,6 +193,14 @@ fidelity:
     epochs), and proves the promoted GF(2^32) scoped tail +1 rank increment for
     base-field nullvectors supported on <= 4 scoped unknowns with distinct
     coordinates.
+    (5) Section 5 (CrtBucketBounds) formalizes Serval v3's tiered pure-XOR CRT
+    bank family (2k - 1, 2k, 2k + 1), three-bank (M - 2)-slot parity folding,
+    bare-CRT stopping-set singularity on T_4(2k), rotating odd-bit parity guard
+    via an arbitrary additive homomorphism into a nontrivial char-2 ring K, characteristic-2 Frobenius
+    even-moment collapse vs cubic odd-moment cure, and four-moment
+    crtOddMom4Coeff rank-4 restoration alongside 64 x 64 GF(2^32) top-bit Cauchy
+    overflow nonsingularity (abstracting per-repair PRF weights universally or
+    existentially as appropriate to each bound).
 
 review:
   status: "self-assessed"
@@ -200,8 +208,8 @@ review:
     - "Independent cross-model statement-fidelity, witness non-degeneracy, and multi-kernel proof audit"
   notes: >-
     Updated in response to Palomar editorial feedback to remove standalone
-    standalone block-code lemmas that had no attached streaming encoder, retaining
-    only the 23 pure Serval streaming erasure-coding theorems across four
+    standalone block-code lemmas that had no attached streaming encoder, covering
+    29 pure Serval streaming erasure-coding theorems across five
     cohesive pillars (constant-read rateless MDS impossibility motivating
     sliding-window streaming, masked shifted-Cauchy T32/T64 causal staircase
     nonsingularity, specified r4_coeff rolling rank ceilings with sticky-tail
@@ -328,6 +336,37 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "Cleared-denominator degree-3 (< 4 <= deg minpoly_K(tau)) proof that augmenting a base-field repair matrix M_prev by one promoted extension-field scoped tail row yields nonzero denominators, nonzero pairing against any base-field nullvector supported on <= 4 scoped unknowns with distinct coordinates, and rank = M_L.rank + 1."
+
+    - source: "Section 5: Universal (2k - 1, 2k, 2k + 1) Coprimality & CRT Bijection"
+      lean: "ServalV2Bounds.crt_tiered_triple_coprime_and_bijective"
+      module: "Challenge"
+      status: "proved"
+      note: "For every k >= 1 (covering Tier 0a (7, 8, 9), Tier 0b (15, 16, 17), Tier 1 (63, 64, 65), and Tier 2 (127, 128, 129)), proves pairwise coprimality and bijectivity of s |-> (s % (2k - 1), s % (2k), s % (2k + 1)) on Fin ((2k - 1)(2k)(2k + 1))."
+    - source: "Section 5: Three-Bank Characteristic-2 M - 2 Rank Ceiling & Lossless (M - 2)-Slot Parity Fold"
+      lean: "ServalV2Bounds.crt_three_bank_rank_le_and_parity_fold"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any characteristic-2 field F with m_b >= 1, proves rank(H) <= m0 + m1 + m2 - 2 and rank(W_rep * H) <= m0 + m1 + m2 - 2, and proves folding terminal slots m1 - 1 and m2 - 1 into Bank 0 zeroes w1'(m1 - 1) and w2'(m2 - 1) while preserving crtBareCoeff identically."
+    - source: "Section 5: Bare-CRT Stopping-Set Singularity on T_4(2k)"
+      lean: "ServalV2Bounds.crt_best4_kernel_singular_without_moments"
+      module: "Challenge"
+      status: "proved"
+      note: "For every k >= 1 over characteristic 2, proves T_4(2k) = (0, k(2k - 1), k(2k + 1), 4k^2) is strictly increasing, lies in the right kernel of crtIncidenceMatrix against (1, 1, 1, 1), and forces det = 0 on every 4 x 4 bare-CRT repair matrix."
+    - source: "Section 5: Rotating Odd-Functional Three-Bank u = 1 Nonzero Guard"
+      lean: "ServalV2Bounds.crt_odd_functional_three_bank_nonzero_guard"
+      module: "Challenge"
+      status: "proved"
+      note: "For any additive homomorphism phi : V ->+ K (Ring K, CharP K 2, Nontrivial K) evaluating to 1 on w0(s % m0), w1(s % m1), and w2(s % m2), proves phi(crtBareCoeff) = 1 and crtBareCoeff != 0."
+    - source: "Section 5: Characteristic-2 Frobenius Even-Power Trap & Cubic Odd-Moment Cure"
+      lean: "ServalV2Bounds.odd_power_moments_frobenius_trap_and_best4_cure"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any characteristic-2 field K, proves sum y_i = 0 implies sum y_i^(2^r) = 0 for all r >= 0, whereas for 4 distinct coordinates with y_0 + y_1 + y_2 + y_3 = 0, y_0^3 + y_1^3 + y_2^3 + y_3^3 = (y_0 + y_1)(y_0 + y_2)(y_1 + y_2) != 0 so {y^1, y^3} never simultaneously vanishes."
+    - source: "Section 5: Odd-Moment T_4(2k) Rank-4 Restoration & GF(2^16)->GF(2^32) CRT + Cauchy Overflow Witness"
+      lean: "ServalV2Bounds.crt_odd_moments_cure_best4_and_gf32_cauchy_witness"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves crtOddMom4Coeff restores det != 0 and rank = 4 on T_4(2k) (k >= 2) for distinct coordinates, and constructs an explicit |K| = 65536, |L_ext| = 2^32 witness with 4096 distinct nonzero GF(2^16) coordinates solving T_4(16) on (15, 16, 17) and guaranteeing det != 0 on every 64 x 64 GF(2^32) top-bit Cauchy overflow submatrix."
 
 acknowledgements: >-
   Built on Lean 4 (v4.35.0-rc2), Mathlib4, and the Palomar Registry comparator

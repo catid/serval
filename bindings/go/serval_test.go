@@ -653,3 +653,50 @@ func TestHeaderEnumStatusAndExportParity(t *testing.T) {
 	check("SERVAL_ALL", int64(ScopeAll))
 	check("SERVAL_TAIL", int64(ScopeTail))
 }
+
+
+func TestSVBug09EmitRepairBatchErrSizeFrames(t *testing.T) {
+	params := DefaultStreamParams()
+	params.Mode = ModeGeneral
+	params.Framing = FramingFixedSize
+	params.WindowPackets = 32
+	params.MaxPacketBytes = 128
+
+	plan, err := MakePlan(params, nil)
+	if err != nil {
+		t.Fatalf("MakePlan: %v", err)
+	}
+	enc, err := NewEncoder(params)
+	if err != nil {
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	defer enc.Close()
+
+	pay := make([]byte, 128)
+	for i := range pay {
+		pay[i] = byte(i ^ 0x5A)
+	}
+	if _, err := enc.AddSource(pay, PriorityHigh); err != nil {
+		t.Fatalf("AddSource: %v", err)
+	}
+
+	req := Request{Scope: ScopeNormal}
+	dsts := [][]byte{make([]byte, plan.MaxRepairBytes), make([]byte, 4)}
+	// Empty non-nil frames slice (< len(dsts)) must fail cleanly with ErrInvalid
+	emptyFrames := []Frame{}
+	if _, err := enc.EmitRepairBatch(dsts, emptyFrames, req); err != ErrInvalid {
+		t.Fatalf("expected ErrInvalid for undersized frames slice, got %v", err)
+	}
+
+	frames := make([]Frame, 2)
+	emitted, err := enc.EmitRepairBatch(dsts, frames, req)
+	if err != ErrSize {
+		t.Fatalf("expected ErrSize for undersized dsts[1], got %v", err)
+	}
+	if emitted != 1 {
+		t.Fatalf("expected emitted == 1 before dsts[1] ErrSize, got %d", emitted)
+	}
+	if frames[1].Bytes != plan.MaxRepairBytes {
+		t.Fatalf("expected frames[1].Bytes == %d required wire bytes, got %d", plan.MaxRepairBytes, frames[1].Bytes)
+	}
+}

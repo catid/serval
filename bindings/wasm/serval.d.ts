@@ -19,6 +19,14 @@ export declare const SERVAL_STATUS: {
   readonly DRAIN: -10;
 };
 
+export type ServalStatusCode = (typeof SERVAL_STATUS)[keyof typeof SERVAL_STATUS];
+
+export interface ServalStatusError extends Error {
+  status: ServalStatusCode | number;
+  emitted?: number;
+  frames?: ServalFrame[];
+}
+
 export declare const SERVAL_ISA: {
   readonly AUTO: 0;
   readonly SCALAR: 1;

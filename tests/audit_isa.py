@@ -185,7 +185,7 @@ IGNORED_LINKER_DYNSYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_s
 
 VALID_TIERS = frozenset({
     "BASELINE", "SSSE3", "AVX128", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI",
-    "NEON", "NEON_SHA3", "WASM_SIMD128",
+    "NEON", "NEON_PMULL", "NEON_SHA3", "WASM_SIMD128",
 })
 
 WASM_SIMD_MNEM_RE = re.compile(
@@ -491,10 +491,11 @@ def audit_arm64_neon_object(
     verbose: bool,
     allow_sha3: bool = False,
     is_simd_leaf: bool = True,
+    allow_pmull: bool = False,
 ) -> int:
-    """Audit a single AArch64 baseline/NEON/NEON_SHA3 ELF object for ARMv8.0-A (+ optional FEAT_SHA3)
-    purity, zero Crypto/PMULL64/SVE/LSE extensions, zero .init_array, and zero COMDAT/weak FUNC."""
-    tier_lbl = "NEON_SHA3" if allow_sha3 else ("NEON" if is_simd_leaf else "BASELINE")
+    """Audit a single AArch64 baseline/NEON/NEON_PMULL/NEON_SHA3 ELF object for ARMv8.0-A (+ optional FEAT_PMULL/FEAT_SHA3)
+    purity, zero unprobed extensions, zero .init_array, and zero COMDAT/weak FUNC."""
+    tier_lbl = "NEON_SHA3" if allow_sha3 else ("NEON_PMULL" if allow_pmull else ("NEON" if is_simd_leaf else "BASELINE"))
     if not obj_path.is_file():
         errors.append(f"Requested ARM64 object does not exist: {obj_path}")
         return 0
@@ -572,7 +573,7 @@ def audit_arm64_neon_object(
         insn_count += 1
         rest = im.group(2).lower()
         operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
-        fn_allows_pmull64 = is_simd_leaf and (not allow_sha3) and ("neon_pmull" in cur_fn)
+        fn_allows_pmull64 = is_simd_leaf and allow_pmull and (not allow_sha3) and ("neon_pmull" in cur_fn)
         bad_pmull = (
             mnem in ("pmull", "pmull2")
             and (ARM64_CRYPTO_PMULL_RE.search(operands) or not ARM64_BASE_PMULL_RE.search(operands))
@@ -2661,7 +2662,7 @@ def run_audit(args: argparse.Namespace) -> int:
     active_manifest = parse_tu_manifest(source_dir)
     expected_baseline = sorted(k for k, v in active_manifest.items() if v == "BASELINE")
     expected_x86_simd = sorted(
-        k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_SHA3", "WASM_SIMD128")
+        k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_PMULL", "NEON_SHA3", "WASM_SIMD128")
     )
     wasm_simd_enabled = detect_cmake_bool_from_cache(build_dir, "SERVAL_ENABLE_WASM_SIMD128") is not False
     expected_wasm_simd = (
@@ -2677,10 +2678,14 @@ def run_audit(args: argparse.Namespace) -> int:
         return 2
     arm64_has_sha3_cache = detect_cmake_bool_from_cache(build_dir, "_sv_has_arm64_sha3")
     arm64_expect_sha3 = arm64_has_sha3_cache is not False
+    arm64_has_pmull_cache = detect_cmake_bool_from_cache(build_dir, "_sv_has_arm64_pmull")
+    arm64_expect_pmull = arm64_has_pmull_cache is not False
     expected_arm64_simd = sorted(
         k
         for k, v in active_manifest.items()
-        if v == "NEON" or (v == "NEON_SHA3" and arm64_expect_sha3)
+        if v == "NEON"
+        or (v == "NEON_PMULL" and arm64_expect_pmull)
+        or (v == "NEON_SHA3" and arm64_expect_sha3)
     )
     for req_avx128 in (
         "src/internal/kernels/kernels_avx128.cpp",
@@ -2782,8 +2787,15 @@ def run_audit(args: argparse.Namespace) -> int:
                 continue
             insns = audit_wasm_object(obj, tier, errors, args.verbose)
         elif is_arm64_build:
-            if tier not in ("BASELINE", "NEON", "NEON_SHA3"):
+            if tier not in ("BASELINE", "NEON", "NEON_PMULL", "NEON_SHA3"):
                 errors.append(f"Unexpected x86-64 SIMD object ({tier}) in AArch64 build: {obj}")
+                continue
+            if tier == "NEON_PMULL" and not arm64_expect_pmull:
+                if cr_archive_members is not None and obj.name not in cr_archive_members:
+                    continue
+                errors.append(
+                    f"Unexpected linked NEON_PMULL object when NEON_PMULL is disabled: {obj}"
+                )
                 continue
             if tier == "NEON_SHA3" and not arm64_expect_sha3:
                 if cr_archive_members is not None and obj.name not in cr_archive_members:
@@ -2798,10 +2810,11 @@ def run_audit(args: argparse.Namespace) -> int:
                 args.verbose,
                 allow_sha3=(tier == "NEON_SHA3"),
                 is_simd_leaf=(tier != "BASELINE"),
+                allow_pmull=(tier == "NEON_PMULL"),
             )
             audit_simd_hot_loop_spills(obj, "arm64", errors, is_simd_leaf=(tier != "BASELINE"))
         else:
-            if tier in ("NEON", "NEON_SHA3", "WASM_SIMD128"):
+            if tier in ("NEON", "NEON_PMULL", "NEON_SHA3", "WASM_SIMD128"):
                 errors.append(f"Unexpected {tier} object in x86-64 build: {obj}")
                 continue
             insns, _ = audit_object(obj, tier, errors, args.verbose)

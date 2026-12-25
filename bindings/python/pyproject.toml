@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "purrfec-serval"
-version = "2.0.0"
+version = "3.0.0"
 description = "Unified causal sliding-window streaming forward error correction with built-in 3-tier Priority UEP and 67-byte Tiny framing (SERVAL_1.0)"
 readme = "README.md"
 license = "BSD-3-Clause"

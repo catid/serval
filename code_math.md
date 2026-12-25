@@ -5,10 +5,10 @@ This document maps the mathematical structures and streaming algorithms in **[ma
 ## Table of Contents
 1. [Public C99 / C++20 Surface & ABI Struct Layouts](#1-public-c99--c20-surface--abi-struct-layouts)
 2. [Unified Regime Routing & Wire Frame Layouts](#2-unified-regime-routing--wire-frame-layouts)
-3. [32-Bit Artin–Schreier Tower & Cryptographic PRF Primitives](#3-32-bit-artinschreier-tower--cryptographic-prf-primitives)
-4. [Streaming Engines (`R4` + Cauchy Overflow, `M2-DEC`, `T32`, Priority `UEP`)](#4-streaming-engines-r4--cauchy-overflow-m2-dec-t32-priority-uep)
+3. [32-Bit Artin–Schreier Tower, Tiered CRT & Cryptographic PRF Primitives](#3-32-bit-artinschreier-tower-tiered-crt--cryptographic-prf-primitives)
+4. [Streaming Engines (`R4` Tiered CRT + Cauchy Overflow, `M2-DEC`, `T32`, Priority `UEP`)](#4-streaming-engines-r4-tiered-crt--cauchy-overflow-m2-dec-t32-priority-uep)
 5. [Multi-ISA SIMD Kernel Tables (`9` Core Slots + `17` Stream Leaves)](#5-multi-isa-simd-kernel-tables-9-core-slots--17-stream-leaves)
-6. [Source Layout, Verification Tests & `23`-Theorem Lean 4 Map](#6-source-layout-verification-tests--23-theorem-lean-4-map)
+6. [Source Layout, Verification Tests & `29`-Theorem Lean 4 Map](#6-source-layout-verification-tests--29-theorem-lean-4-map)
 
 ---
 
@@ -16,7 +16,7 @@ This document maps the mathematical structures and streaming algorithms in **[ma
 
 ### 1.1 Headers, Enum Values & Exported Functions (`21` C99 Exports)
 
-- **C99 Header:** [`include/serval/serval.h`](include/serval/serval.h) (symbol version script [`src/serval.map`](src/serval.map), CMake manifest [`cmake/c_api.cmake`](cmake/c_api.cmake), entry points in [`src/serval_c.cpp`](src/serval_c.cpp)):
+- **C99 Header:** [`include/serval/serval.h`](include/serval/serval.h) (symbol version script [`src/serval.map`](src/serval.map), `SERVAL_1.0` ABI with `serval_version() -> "3.0.0"`, CMake manifest [`cmake/c_api.cmake`](cmake/c_api.cmake), entry points in [`src/serval_c.cpp`](src/serval_c.cpp)):
   - **Introspection (`4`):** `serval_version`, `serval_status_string`, `serval_active_isa`, `serval_isa_supported`.
   - **Configuration & Sizing (`1`):** `serval_plan`.
   - **Encoder (`6`):** `serval_encoder_create`, `serval_encoder_destroy`, `serval_encoder_reset`, `serval_encoder_add_source`, `serval_encoder_emit_repair`, `serval_encoder_emit_repair_batch`.
@@ -58,12 +58,12 @@ Compile-time size assertions in [`include/serval/serval.h`](include/serval/serva
 
 ### 2.2 Self-Describing Repair Wire Frame Formats
 
-1. **General Streaming (`8 + S` bytes, [Ch. 2 §2.1–§2.2](docs/math/09-serval-v2-streaming.md#21-rolling-r4-folded-odd-dft--horner-shifted-moments)):**
+1. **General Streaming (`8 + S` bytes, [Ch. 2 §2.1–§2.2](docs/math/09-serval-v2-streaming.md#21-tiered-coprime-pure-xor-crt--4-odd-gf216-moments)):**
    - Bytes `0..7`: Big-endian 64-bit self-describing header `(is_cauchy << 63) | ((win_end & 0xFFFFFFFF) << 31) | (ord31 & 0x7FFFFFFF)`:
-     - `bit 63 == 0`: Rolling `R4` ordinal $`r \in [0, 2^{31})`$ (valid across all **nine** power-of-two rolling profile windows $`W \in \{64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384\}`$; rejected as `SERVAL_INCONSISTENT` on non-profile windows).
+     - `bit 63 == 0`: Tiered pure-XOR CRT + 4 odd-moment rolling ordinal $`r \in [0, 2^{31})`$ (valid across all windows $`64 \le W \le 16{,}384`$; rejected as `SERVAL_INCONSISTENT` on narrow windows $`W \lt 64`$).
      - `bit 63 == 1`: Top-bit $`\mathbb{F}_{2^{32}}`$ Cauchy overflow ordinal $`k \in [0, 2^{31})`$ emitted from a persistent Cauchy cursor wrapping modulo $`2^{31}`$ across endpoints.
      - `bits 62..31`: `end_lo32` ($`E_r \bmod 2^{32}`$, unwrapped via signed-32 delta against the decoder's 64-bit causal frontier).
-   - Bytes `8..(8 + S - 1)`: Planar `[p0, p2, p1, p3]` coded combination. When `framing == SERVAL_VARLEN`, each source packet is framed as `[len32_le (4 B) || payload (bytes B) || 0x00*]` (directly into the raw ring slot in lazy `Mode 2B`, or via internal scratch slot `7` on the incremental `Mode 2A` sender) and unframed/validated (`recovered_len <= max_packet_bytes` and trailing pad bytes `== 0`) before delivery; `SERVAL_FIXED_SIZE` with $`S_{\max} \bmod 4 = 0`$ skips length framing (`fast_general_fixed`).
+   - Bytes `8..(8 + S - 1)`: Planar `[p0, p2, p1, p3]` coded combination. When `framing == SERVAL_VARLEN`, each source packet is framed as `[len32_le (4 B) || payload (bytes B) || 0x00*]` and unframed/validated (`recovered_len <= max_packet_bytes` and trailing pad bytes `== 0`) before delivery; `SERVAL_FIXED_SIZE` with $`S_{\max} \bmod 4 = 0`$ skips length framing (`fast_general_fixed`).
 2. **Tiny `T32` Framing (`67` bytes, [Ch. 2 §2.4](docs/math/09-serval-v2-streaming.md#24-automatic-67-byte-shifted-cauchy-tiny-framing-t32)):**
    - Bytes `0..1`: Big-endian `0x8000 | ((r & 0x7F) << 8) | (E_r & 0xFF)`.
    - Bytes `2..65`: 64-byte planar $`\mathbb{F}_{2^{32}}`$ shifted-Cauchy body $`\bigoplus_{s \in I_r} (\mathtt{0x80000000} \oplus x_r \oplus y_s)^{-1} B_s`$ ($`x_r = r \bmod 128`$, $`y_s = s \bmod P_{\mathrm{phys}}`$ with $`P_{\mathrm{phys}} = 64`$ if $`W \le 64`$ else $`128`$).
@@ -81,31 +81,32 @@ Compile-time size assertions in [`include/serval/serval.h`](include/serval/serva
 
 ---
 
-## 3. 32-Bit Artin–Schreier Tower & Cryptographic PRF Primitives
+## 3. 32-Bit Artin–Schreier Tower, Tiered CRT & Cryptographic PRF Primitives
 
-| Mathematical Object ([Ch. 1 §2](docs/math/01-paradigms-and-tower.md#2-the-32-bit-iterated-artinschreier-tower)) | Implementation (`src/internal/core/`, `src/internal/v2_common/`) |
+| Mathematical Object ([Ch. 1 §2](docs/math/01-paradigms-and-tower.md#2-the-32-bit-iterated-artinschreier-tower), [Ch. 2 §2.1](docs/math/09-serval-v2-streaming.md#21-tiered-coprime-pure-xor-crt--4-odd-gf216-moments)) | Implementation (`src/internal/core/`, `src/internal/v2_common/`) |
 | :--- | :--- |
 | $`\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(\mathtt{0x11D})`$, $`g_8 = \mathtt{0x02}`$ | `kGf8Poly = 0x11D`, `kGf8Generator = 0x02`, `constexpr kGf8Tables` (log/exp/inv) & column-basis `gf8_affine_matrix(c)` in [`tower.hpp`](src/internal/core/tower.hpp). |
 | $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20})`$, $`g_{16} = \mathtt{0x0104}`$ | `Gf16LogExpTables` (`log_table[65536]`, `exp_table[131072]`) lazily initialized once via atomic 3-state `g_gf16_tables_state` in [`tower_tables.cpp`](src/internal/core/tower_tables.cpp) (`0` `.init_array` constructors; pointer cached at handle creation in `R4Encoder::gf16_tbl` and `M2Decoder::gf16_tbl`). |
 | $`\mathbb{F}_{2^{32}} = \mathbb{F}_{2^{16}}[v]/(v^2 + v + \mathtt{0x2000})`$ | `gf32_mul`, `gf32_inv`, `gf32_mul_log_with_tables`, `gf32_inv_log_with_tables` (`log_g16(0x2000) = 52470`) in [`tower.hpp`](src/internal/core/tower.hpp). |
-| Top-bit Cauchy, `T32` tables & PRFs | `cauchy_coeff_gf32`, `constexpr kTinyTables` (`c32[128]`, `marker_inv_gf8[128]` storing `0x11D` `gf8_inv(0x80 ^ z)`), production `SipHash-2-4` moment PRF, plus reference-option `SHAKE128` and auxiliary `SHA-256` / `HKDF-SHA256` helpers in [`v2_primitives.{hpp,cpp}`](src/internal/v2_common/v2_primitives.hpp). |
+| Tiered CRT descriptors & division-free Barrett/Mersenne reduction | `V3CrtTier` (`sizeof == 20 B`), `v3_crt_tier_for_w(W)` (`Tier 0a` `W<=128`: `(7,8,9), taps=2, strides=(2,3,5), inv=(4,3,2), step=5, crt_slots=24`; `Tier 0b` `129<=W<=255`: `(15,16,17), taps=2, strides=(2,3,5), inv=(8,11,7), step=7, crt_slots=48`; `Tier 1` `256<=W<=2048`: `(63,64,65), taps=6, strides=(11,13,17), inv=(23,5,23), step=17, crt_slots=192`; `Tier 2` `W>=2049`: `(127,128,129), taps=8, strides=(11,13,17), inv=(104,69,38), step=17, crt_slots=384`), `mod65535_u64`, `mod255_from_m16`, `v3_barrett_mod{7,9,15,17,63,65,127,129}` (`0` 64-bit `divq`/`__umoddi3`), and `constexpr kV3Gf8OddPows` in [`v2_primitives.hpp`](src/internal/v2_common/v2_primitives.hpp). |
+| SipHash-2-4 CRT/odd-moment schedule, Cauchy & `T32` tables | `v3_make_emit_coeffs`, `v3_make_emit_and_1coeff`, `v3_make_row_coeffs`, and `v3_fill_sorted_emit_slots` (4-way ILP `siphash24_prefix16_4tags` over `LE64(epoch) || LE64(ord) || tag` with tags `0x10..0x15` + rotating guard `0x0101010101010101 << (r & 7)` for CRT taps and tags `0x20..0x21` for `wm16[0..3]` — using Galois non-cube `GF(2^16)` weights on Tier 0 so `0` single-erasure zeros occur across all `255` `GF(2^8)` coordinates — while using compact 2-tag SipHash when `taps <= 5`), `cauchy_coeff_gf32`, and `constexpr kTinyTables` in [`v2_primitives.{hpp,cpp}`](src/internal/v2_common/v2_primitives.hpp). |
 | Baseline-ISA trailing-zero scan (`0` BMI1 `tzcnt` leaks) | `baseline_ctz32` / `baseline_ctz64` (`bsfl`/`bsfq` inline assembly on x86/x86-64, `std::countr_zero` on ARM64) in [`tower.hpp`](src/internal/core/tower.hpp). |
 
 ---
 
-## 4. Streaming Engines (`R4` + Cauchy Overflow, `M2-DEC`, `T32`, Priority `UEP`)
+## 4. Streaming Engines (`R4` Tiered CRT + Cauchy Overflow, `M2-DEC`, `T32`, Priority `UEP`)
 
 - **Wrapper Handle Layout & Total Public Workspace Formula (`src/serval_c.cpp`):**
   - `serval_encoder` (`192 B` on LP64) and `serval_decoder` (`192 B` on LP64) are `alignas(64)`, placing `serval_decoder`'s General fastpath prefix (`offsetof(serval_decoder, m2_fast_empty) == 57 < 64`) in **Cache Line 0** (`serval_encoder`'s hot pointer/counter fields occupy bytes `0..81`).
   - `serval_plan` computes `align_up_64(sizeof(serval_encoder)) + backend_ws` for encoders and `align_up_64(sizeof(serval_decoder)) + cb_scratch_aligned + backend_ws` for decoders (`cb_scratch_aligned == align_up_64(max(64, S_max))` only when `limits->on_recovered != NULL`).
-- **Rolling `R4` + Cauchy Overflow (`src/internal/v2_stream/r4_stream.{hpp,cpp}`):**
-  - `sizeof(R4Encoder) == 1024 B` on 64-bit (`x86-64`, `AArch64`) and `960 B` on 32-bit (`i386`, `ARMv7`, `Win32`).
-  - `r4_encoder_add_source`: Dispatches `dispatch_stream_r4_add_src_r0_fused` when $`W \bmod L \ne 4`$ or `dispatch_stream_r4_add_src_fused` (4-slot delay ring + drain-before-enqueue FIFO) when $`W \bmod L = 4`$, shifting moments across 256-packet stripes via Lucas-Horner updates.
-  - `r4_encoder_emit_repair` & `r4_encoder_emit_cauchy_overflow`: Evaluates $`A`$ folded $`A \times d`$ classes, pending delay/FIFO terms, batched $`\mathbb{F}_{2^{16}}`$ dot + 4 shifted moments (`dispatch_stream_dot_gf16_1dst`), and bounded background next-bank scan/fold steps (swapping banks upon entering bank $`q + 1`$), or 64-packet batched top-bit $`\mathbb{F}_{2^{32}}`$ Cauchy chunks via `dispatch_stream_dot_gf32_1dst`.
-- **`M2-DEC` Rectangular RREF (`src/internal/v2_stream/m2_dec.{hpp,cpp}`):**
-  - Stack frames bounded to `<= 1,824 B` (`-fstack-usage`-enforced across GCC-13/Clang-20/ARM64).
-  - **Asymptotic `U`-Scaling & Public Caller Workspace (`plan.decoder_workspace_bytes` on LP64, callbacks disabled):** With horizon-bounded $`V = \min(2U,\, \max(U,\, W + J + 128),\, 32{,}768)`$ and ring $`R = W + J + 128`$, `M2-DEC` workspace scales as $`O(4 U V + (R + U + 8) S)`$ bytes (`8`-row right-looking deferred panel payload & factor scratch + Schechter batch scratch + $`U \times V`$ `uint32_t` scalar RREF + $`U`$ pivot RHS slots + $`R`$ ring slots). At `S = 1,408, SERVAL_FIXED_SIZE, U = 256, Q = 64`: **`1,328,512 B` (`1.27 MiB`)** at `W = 128, J = 64` ($`V = 320`$; `1,248,128 B = 1.19 MiB` at `J = 32`), and **`2,918,400 B` (`2.78 MiB`)** at `W = 1,024, J = 64` ($`V = 512`$; `2,872,832 B = 2.74 MiB` at `J = 32`). At extreme `U = 16,384`, $`V`$ is bounded to `16,384` (`W = 128`) or `16,576` (`W = 16,384`), requiring **`1.086–1.121 GiB`** (`1,166,433,600–1,203,369,344 B`, saving `~1.05 GiB` over unbounded $`V = 2U = 32{,}768`$).
-  - Known-source cache evaluation (`dispatch_stream_m2_eval_cache`, `dispatch_stream_m2_eval_cache_cm_d5`), paired symmetric-difference patching (`dispatch_stream_m2_patch_pair_unfolded`, `dispatch_stream_m2_patch_folded_d5` with adaptive folding hysteresis on $`d = 5`$ profiles $`W \in \{256, 512, 1024, 2048, 4096, 8192, 16384\}`$), chunked rebuild (`dispatch_stream_m2_rebuild_chunk`), and existential expiration projection.
+- **Tiered CRT + Odd-Moment Sender & Cauchy Overflow (`src/internal/v2_stream/r4_stream.{hpp,cpp}`):**
+  - `R4Encoder` (`alignas(64)`, `320 B` on LP64, magic `"SV3R4ENC"`) allocates `W` raw ring slots + `crt_slots` (`24, 48, 192, 384`) pure-XOR CRT bucket slots + `4` odd-moment slots + `1` scratch slot (`221,568 B` = `0.21 MiB` public `enc_ws` at `W = 128, S = 1,408`; `1,719,680 B` = `1.64 MiB` at `W = 1,024`; `6,315,392 B` = `6.02 MiB` at `W = 4,096`).
+  - `r4_encoder_add_source`: During initial window fill ($`t \lt W`$), XORs incoming source into its `3` CRT buckets (`dispatch_stream_xor_1dst` / `packet_xor`) and accumulates `4` odd moments (`dispatch_stream_mul_add_gf8_1src` on Tier 0, `dispatch_stream_mul_add_gf16_1src` on Tiers 1–2); once $`t \ge W`$, runs two-sided `SlideExact` (`dispatch_stream_v3_add_src_slide`) updating the ring slot, evicted/arriving CRT buckets, and `4` odd moments in one streaming sweep (`0` Horner origin shifts, `0` background bank warmups).
+  - `r4_encoder_emit_repair` & `r4_encoder_emit_cauchy_overflow`: Evaluates `3 * taps` (`6` on Tier 0, `18` on Tier 1, `24` monotonically sorted on Tier 2) CRT buckets + `4` odd moments via single-pass `dispatch_stream_v3_eval_cache` (or direct Cauchy ring scan for narrow windows $`W \lt 64`$), or 64-packet batched top-bit $`\mathbb{F}_{2^{32}}`$ Cauchy chunks via `dispatch_stream_dot_gf32_1dst`.
+- **`M2-DEC` Ring-Backed Rectangular RREF (`src/internal/v2_stream/m2_dec.{hpp,cpp}`):**
+  - `sizeof(M2Decoder) <= 832 B` on LP64 / `<= 704 B` on ILP32 (`static_assert`); stack frames bounded to `<= 1,824 B` (`-fstack-usage`-enforced across GCC-13/Clang-20/ARM64).
+  - **Ring-Backed Pivot RHS & Public Caller Workspace (`plan.decoder_workspace_bytes` on LP64, callbacks disabled):** Active pivot rows store their coded RHS payloads directly in vacant erased ring slots (`PivotMeta::rhs_ring_slot` + `RingTag::pinned_pivot_plus1`, `ring_alloc_slots = max(R + 32, W + J + U + 16)` with $`R = W + J + 128`$), eliminating a separate $`U \times S`$ pivot arena. With horizon-bounded $`V = \min(2U,\, \max(U,\, W + J + 128),\, 32{,}768)`$, `M2-DEC` workspace scales as $`O(4 U V + (R_{\mathrm{alloc}} + Q + C_{\mathrm{cache}} + 8) S)`$ bytes (`cache_slots = 36` for `W <= 128` and `68` for `129 <= W <= 255` to preserve 4 KiB L1D page-color alignment, `196` on Tier 1, `388` on Tier 2). At `S = 1,408, SERVAL_FIXED_SIZE, U = 256, Q = 64`: **`1,199,488 B` (`1.14 MiB`)** at `W = 128, J = 64` ($`V = 320`$; `1,119,104 B = 1.07 MiB` at `J = 32`), and **`2,916,096 B` (`2.78 MiB`)** at `W = 1,024, J = 64` ($`V = 512`$; `2,870,528 B = 2.74 MiB` at `J = 32`). At extreme `U = 16,384`, $`V`$ is bounded to `16,384` (`W = 128`) or `16,576` (`W = 16,384`), requiring **`1.086–1.121 GiB`** (`1,166,562,624–1,203,656,064 B`, saving `~1.05 GiB` over unbounded $`V = 2U = 32{,}768`$).
+  - Known-source CRT + odd-moment cache evaluation (`dispatch_stream_v3_eval_cache`), batched symmetric-difference cache patching (`dispatch_stream_v3_patch_cache_batch`, with adaptive Tier-0 CRT cache activation on `AVX-512+GFNI` and unconditional `6`-read CRT cache on all other ISAs), 1-erasure fused solve (`v3_make_emit_and_1coeff`), `B = 8` right-looking panel RREF (`flush_m2_panel`), closed-form Schechter pure-Cauchy burst solve (`m2_decoder_try_cauchy_batch`), and existential expiration projection (`m2_decoder_project_expired`).
 - **Tiny `T32` (`src/internal/v2_stream/t32_stream.{hpp,cpp}`):**
   - `t32_encode_body` / `t32_decode_body`, `dispatch_tiny_dot_gf32_64b_indexed` (emit & multi-source cancel), `dispatch_tiny_scale_gf32_64b` (`3` `VGF2P8AFFINEQB` on `AVX-512+GFNI` or `5` on `AVX2+GFNI` for the factored shifted-inverse 1-hole scale $`\mathtt{0x80000000} \oplus z`$, plus generic `GF(2^32)` Karatsuba scaling for arbitrary RREF elimination coefficients), joint body + persistent $`V`$-column `GF(2)` flag preflight (8 incoming flag equations per repair), and continuous per-endpoint label renewal. LP64 public caller workspace (default `U = 32, V = 64, J = 16, Q = 16`): `5,568 B` (`5.4375 KiB`) encoder + `25,728 B` (`25.125 KiB`) decoder = **`31,296 B` (`30.5625 KiB`)** at `W = 64` (backend: `5,376 B` + `25,536 B`), and layout-calculated `10,688 B` encoder + `32,384 B` decoder = **`43,072 B` (`42.0625 KiB`)** at `W = 128` (backend: `10,496 B` + `32,192 B`).
 - **Priority `UEP` (`src/internal/v2_stream/uep_stream.{hpp,cpp}`):**
@@ -120,26 +121,27 @@ Every SIMD translation unit is compiled in strict per-TU isolation ([`cmake/nati
 
 1. **9-Slot `serval::KernelTable` ([`src/internal/kernels/kernels.hpp`](src/internal/kernels/kernels.hpp)):**
    - Slots (`9`): `xor_buf`, `scale_gf8`, `mul_add_gf8`, `scale_gf16`, `mul_add_gf16`, `scale_gf32`, `mul_add_gf32`, `matmul_gf8`, `matmul_gf16`.
-   - Backends (`11` tables across `9` public `serval_isa_t` values): `kernels_scalar.cpp`, `kernels_neon.cpp` (`kNeonKernelTable` portable `ARMv8.0-A` + `kNeonPmullKernelTable` `ARMv8.0-A+Crypto`), `kernels_neon_sha3.cpp` (`ARMv8.2-A+sha3` `EOR3`), `kernels_ssse3.cpp`, `kernels_avx128.cpp`, `kernels_avx2.cpp`, `kernels_avx2_gfni.cpp`, `kernels_avx512.cpp`, `kernels_avx512_gfni.cpp`, and `wasm/kernels_wasm_simd128.cpp` (`SERVAL_WASM_SIMD128`).
+   - Backends (`11` tables across `9` public `serval_isa_t` values): `kernels_scalar.cpp`, `kernels_neon.cpp` (`kNeonKernelTable` strict baseline `ARMv8.0-A` with `0` `+crypto` instructions), `arm64_pmull/kernels_neon_pmull.cpp` (`kNeonPmullKernelTable` isolated `ARMv8.0-A+Crypto`), `kernels_neon_sha3.cpp` (`ARMv8.2-A+sha3` `EOR3`), `kernels_ssse3.cpp`, `kernels_avx128.cpp`, `kernels_avx2.cpp`, `kernels_avx2_gfni.cpp`, `kernels_avx512.cpp`, `kernels_avx512_gfni.cpp`, and `wasm/kernels_wasm_simd128.cpp` (`SERVAL_WASM_SIMD128`).
 2. **17-Leaf `v2_stream` Jump Tables ([`src/internal/v2_stream/v2_stream_kernels_dispatch.hpp`](src/internal/v2_stream/v2_stream_kernels_dispatch.hpp)):**
    - `tiny_dot_gf32_64b`, `tiny_dot_gf32_64b_indexed`, `tiny_scale_gf32_64b`
-   - `stream_dot_gf16_1dst`, `stream_batch_mul_add_gf16`
-   - `stream_m2_eval_cache`, `stream_m2_eval_cache_cm_d5`, `stream_m2_rebuild_chunk`, `stream_m2_patch_pair_unfolded`, `stream_m2_patch_folded_d5`
-   - `stream_r4_add_d_gf8`, `stream_r4_fold_class_gf8`, `stream_r4_add_src_fused`, `stream_r4_add_src_r0_fused`
+   - `stream_dot_gf16_1dst`
+   - `stream_v3_eval_cache`, `stream_v3_add_src_slide`, `stream_v3_patch_cache_batch`
+   - `stream_dot_gf8_1dst`, `stream_xor_1dst`, `stream_xor3_buf`
+   - `stream_scale_gf8_1src`, `stream_mul_add_gf8_1src`, `stream_scale_gf16_1src`, `stream_mul_add_gf16_1src`
    - `stream_dot_gf32_1dst`, `stream_mul_add_gf32_1src`, `stream_uep_dot_gf32_1dst`
    - Implemented across `v2_stream_scalar.cpp`, `v2_stream_neon.cpp`, `v2_stream_neon_sha3.cpp`, `v2_stream_ssse3.cpp`, `v2_stream_avx128.cpp` (pure 128-bit VEX 3-operand), `v2_stream_avx2.cpp`, `v2_stream_tiny_avx2_gfni.cpp` + `v2_stream_uep_avx2_gfni.cpp`, `v2_stream_avx512.cpp`, `v2_stream_tiny_avx512_gfni.cpp` + `v2_stream_uep_avx512_gfni.cpp`, and `v2_stream_wasm_simd128.cpp`.
 
 ---
 
-## 6. Source Layout, Verification Tests & `23`-Theorem Lean 4 Map
+## 6. Source Layout, Verification Tests & `29`-Theorem Lean 4 Map
 
 | Directory / File | Contents & Verification Role |
 | :--- | :--- |
-| `include/serval/{serval.h,serval.hpp}` | Unified 21-function C99 ABI (`SERVAL_1.0`) and zero-exception/zero-RTTI C++20 RAII header. |
+| `include/serval/{serval.h,serval.hpp}` | Unified 21-function C99 ABI (`SERVAL_1.0`, `serval_version() == "3.0.0"`) and zero-exception/zero-RTTI C++20 RAII header. |
 | `src/serval_c.cpp`, `src/serval_cpuid.cpp`, `src/serval.map` | Unified handle routing, overlap/aliasing guards, wire framing, CPUID/HWCAP dispatch, and ELF symbol version script. |
 | `src/internal/core/`, `src/internal/kernels/` | `0x11D`/`0x20`/`0x2000` tower arithmetic, `Gf16LogExpTables`, and 9-slot `KernelTable` across all SIMD TUs. |
-| `src/internal/v2_common/`, `src/internal/v2_stream/` | PRFs, `R4` + Cauchy overflow, `M2-DEC`, `T32`, Priority `UEP`, and 17-leaf SIMD streaming kernels. |
+| `src/internal/v2_common/`, `src/internal/v2_stream/` | PRFs, `V3CrtTier` + Cauchy overflow, ring-backed `M2-DEC`, `T32`, Priority `UEP`, and 17-leaf SIMD streaming kernels. |
 | `tests/test_*.cpp`, `tests/test_abi_c99.c`, `tests/audit_isa.py` | Configuration-dependent CTest suite (`10` C++ verification binaries + `1..3` C99 ABI targets = `13` default CTests covering tower algebra, cross-ISA kernel parity, headers, C99/C++20 ABI, adversarial inputs, frozen-window Cauchy/tail recovery, differential fuzzing, and namespace coexistence; `+3` `fuzz_*_smoke` targets when `SERVAL_BUILD_FUZZERS=ON`) + ELF/ISA/spill/ABI auditor. |
 | `fuzz/fuzz_{stream,headers,c_api}.cpp` | 3 Clang `libFuzzer + ASan + UBSan` targets (`cmake/fuzz.cmake`) covering stateful streaming, malformed wire headers/CRC-16, and C99/C++20 batch & option contracts. |
-| `bindings/{rust,go,python}/` | Self-contained Rust (`purrfec-serval` / `purrfec-serval-sys`), Go (`cgo`), and Python (`purrfec-serval`, `ctypes` PEP 3118 buffer-protocol) bindings with zero native codec allocations after handle creation. |
-| `proofs/serval_v2_bounds/` | **`23` machine-checked Lean 4 theorems** (`RatelessMdsBound.lean` `8`, `ShiftedCauchy.lean` `8`, `R4RollingBounds.lean` `4`, `PriorityWidth128.lean` `3`) + `AxiomAudit.lean` ([Ch. 4](docs/math/10-serval-v2-formal-proofs.md)). |
+| `bindings/{rust,go,python,wasm}/` | Self-contained Rust (`purrfec-serval` / `purrfec-serval-sys`), Go (`cgo`), Python (`purrfec-serval`, `ctypes` PEP 3118 buffer-protocol), and zero-import freestanding WebAssembly `SIMD128` bindings with zero native codec allocations after handle creation. |
+| `proofs/serval_v2_bounds/` | **`29` machine-checked Lean 4 theorems** (`RatelessMdsBound.lean` `8`, `ShiftedCauchy.lean` `8`, `R4RollingBounds.lean` `4`, `PriorityWidth128.lean` `3`, `CrtBucketBounds.lean` `6`) + `AxiomAudit.lean` ([Ch. 4](docs/math/10-serval-v2-formal-proofs.md)). |

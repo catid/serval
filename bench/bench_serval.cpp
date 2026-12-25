@@ -2345,34 +2345,145 @@ static bool ref_r4_verify_frame(const RefR4Math* m,
         }
     }
 
-    uint32_t L = 0u, B_period = 0u, base_scale = 0u;
-    if (w == 64u || w == 128u) {
-        L = 15u; B_period = 16u; base_scale = 257u;
-    } else if (w == 256u || w == 512u || w == 1024u || w == 2048u) {
-        L = 85u; B_period = 24u; base_scale = 1u;
-    } else if (w == 4096u || w == 8192u || w == 16384u) {
-        L = 255u; B_period = 68u; base_scale = 1u;
+    const char* ver_str = serval_version();
+    const bool is_v3 = (ver_str != nullptr && ver_str[0] == 0x33);
+
+    uint32_t L = 0u, B_period = 0u, base_scale = 0u, fr = 0u;
+    uint32_t a_mom[4] = {0u, 0u, 0u, 0u};
+
+    uint32_t v3_m0 = 0u, v3_m1 = 0u, v3_m2 = 0u;
+    uint8_t v3_w0[128]{};
+    uint8_t v3_w1[128]{};
+    uint8_t v3_w2[130]{};
+    uint16_t v3_wm16[4]{};
+
+    if (!is_v3) {
+        if (w == 64u || w == 128u) {
+            L = 15u; B_period = 16u; base_scale = 257u;
+        } else if (w == 256u || w == 512u || w == 1024u || w == 2048u) {
+            L = 85u; B_period = 24u; base_scale = 1u;
+        } else if (w == 4096u || w == 8192u || w == 16384u) {
+            L = 255u; B_period = 68u; base_scale = 1u;
+        } else {
+            return false;
+        }
+
+        const uint64_t q_bank = repair_ord / static_cast<uint64_t>(L);
+        const uint32_t j_step = static_cast<uint32_t>(repair_ord % static_cast<uint64_t>(L));
+        const uint32_t b_q = base_scale * (1u + static_cast<uint32_t>(q_bank % static_cast<uint64_t>(B_period)));
+        fr = b_q + j_step * (65535u / L);
+
+        uint8_t msg[17];
+        ref_store_le64(msg, session_epoch);
+        ref_store_le64(msg + 8u, repair_ord);
+        msg[16] = 0x00u;
+        const uint64_t h0 = ref_siphash24_17(code_seed, msg);
+        msg[16] = 0x01u;
+        const uint64_t h1 = ref_siphash24_17(code_seed + 16u, msg);
+        a_mom[0] = static_cast<uint32_t>(h0);
+        a_mom[1] = static_cast<uint32_t>(h0 >> 32u);
+        a_mom[2] = static_cast<uint32_t>(h1);
+        a_mom[3] = static_cast<uint32_t>(h1 >> 32u);
     } else {
-        return false;
+        if (w < 64u || w > 16384u) return false;
+        uint32_t v3_taps = 8u, v3_step = 17u, v3_s0 = 11u, v3_s1 = 13u, v3_s2 = 17u;
+        if (w <= 128u) {
+            v3_m0 = 7u; v3_m1 = 8u; v3_m2 = 9u;
+            v3_taps = 2u; v3_step = 5u; v3_s0 = 2u; v3_s1 = 3u; v3_s2 = 5u;
+        } else if (w <= 255u) {
+            v3_m0 = 15u; v3_m1 = 16u; v3_m2 = 17u;
+            v3_taps = 2u; v3_step = 7u; v3_s0 = 2u; v3_s1 = 3u; v3_s2 = 5u;
+        } else if (w <= 2048u) {
+            v3_m0 = 63u; v3_m1 = 64u; v3_m2 = 65u;
+            v3_taps = 6u;
+        } else {
+            v3_m0 = 127u; v3_m1 = 128u; v3_m2 = 129u;
+            v3_taps = 8u;
+        }
+        const uint8_t pbit = static_cast<uint8_t>(1u << (static_cast<uint32_t>(repair_ord) & 7u));
+        uint8_t raw8[48];
+        uint8_t msg[17];
+        ref_store_le64(msg, session_epoch);
+        ref_store_le64(msg + 8u, repair_ord);
+        for (uint32_t blk = 0u; blk < 6u; ++blk) {
+            msg[16] = static_cast<uint8_t>(0x10u + blk);
+            const uint8_t* key = ((blk & 1u) != 0u) ? (code_seed + 16u) : code_seed;
+            const uint64_t h = ref_siphash24_17(key, msg);
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                raw8[blk * 8u + b] = static_cast<uint8_t>(((h >> (8u * b)) & 0xFFu) | pbit);
+            }
+        }
+        const uint32_t base0 = static_cast<uint32_t>((repair_ord % v3_m0) * static_cast<uint64_t>(v3_step) % v3_m0);
+        const uint32_t base1 = static_cast<uint32_t>((repair_ord % v3_m1) * static_cast<uint64_t>(v3_step) % v3_m1);
+        const uint32_t base2 = static_cast<uint32_t>((repair_ord % v3_m2) * static_cast<uint64_t>(v3_step) % v3_m2);
+        for (uint32_t i = 0u; i < v3_taps; ++i) {
+            v3_w0[((base0 + i) * v3_s0) % v3_m0] = raw8[i];
+            v3_w1[((base1 + i) * v3_s1) % v3_m1] = raw8[v3_taps + i];
+            v3_w2[((base2 + i) * v3_s2) % v3_m2] = raw8[2u * v3_taps + i];
+        }
+        msg[16] = 0x20u;
+        const uint64_t h_lo = ref_siphash24_17(code_seed, msg);
+        msg[16] = 0x21u;
+        const uint64_t h_hi = ref_siphash24_17(code_seed + 16u, msg);
+        const uint64_t hm = h_lo ^ ref_rotl64(h_hi, 1u);
+        if (w <= 255u) {
+            auto mul8 = [&](uint8_t x, uint8_t y) noexcept -> uint8_t {
+                if (x == 0u || y == 0u) return 0u;
+                return m->gf8_exp[static_cast<uint32_t>(m->gf8_log[x]) + static_cast<uint32_t>(m->gf8_log[y])];
+            };
+            const uint8_t beta  = m->gf8_exp[static_cast<uint32_t>((hm >> 32u) & 0xFFu) % 255u];
+            const uint8_t gamma = static_cast<uint8_t>((hm >> 40u) & 0xFFu);
+            const uint32_t q    = static_cast<uint32_t>((hm >> 48u) & 0xFFu) % 85u;
+            const uint32_t rem  = 1u + static_cast<uint32_t>((hm >> 56u) & 1u);
+            const uint8_t delta = m->gf8_exp[3u * q + rem];
+            const uint8_t g2 = mul8(gamma, gamma);
+            const uint8_t g3 = mul8(g2, gamma);
+            const uint8_t bs[4] = {
+                mul8(beta, static_cast<uint8_t>(g3 ^ delta)),
+                mul8(beta, g2),
+                mul8(beta, gamma),
+                beta,
+            };
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint8_t a = static_cast<uint8_t>((hm >> (8u * j)) & 0xFFu);
+                v3_wm16[j] = static_cast<uint16_t>(a) | (static_cast<uint16_t>(bs[j]) << 8u);
+            }
+        } else {
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint16_t wm = static_cast<uint16_t>((hm >> (16u * j)) & 0xFFFFu);
+                if ((wm >> 8u) == 0u) {
+                    wm = static_cast<uint16_t>(wm | static_cast<uint16_t>(0x0100u << j));
+                }
+                v3_wm16[j] = wm;
+            }
+        }
     }
 
-    const uint64_t q_bank = repair_ord / static_cast<uint64_t>(L);
-    const uint32_t j_step = static_cast<uint32_t>(repair_ord % static_cast<uint64_t>(L));
-    const uint32_t b_q = base_scale * (1u + static_cast<uint32_t>(q_bank % static_cast<uint64_t>(B_period)));
-    const uint32_t fr = b_q + j_step * (65535u / L);
-
-    uint8_t msg[17];
-    ref_store_le64(msg, session_epoch);
-    ref_store_le64(msg + 8u, repair_ord);
-    msg[16] = 0x00u;
-    const uint64_t h0 = ref_siphash24_17(code_seed, msg);
-    msg[16] = 0x01u;
-    const uint64_t h1 = ref_siphash24_17(code_seed + 16u, msg);
-    const uint32_t a_mom[4] = {
-        static_cast<uint32_t>(h0),
-        static_cast<uint32_t>(h0 >> 32u),
-        static_cast<uint32_t>(h1),
-        static_cast<uint32_t>(h1 >> 32u),
+    auto eval_coeff = [&](uint64_t s) -> uint32_t {
+        if (!is_v3) {
+            const uint32_t s_mod = static_cast<uint32_t>(s % UINT64_C(65535));
+            const uint32_t exp_idx = static_cast<uint32_t>((static_cast<uint64_t>(fr) * s_mod) % UINT64_C(65535));
+            uint32_t coeff = static_cast<uint32_t>(m->gf16_exp[exp_idx]);
+            const uint16_t y_s = static_cast<uint16_t>(s % static_cast<uint64_t>(w));
+            uint16_t yp = 1u;
+            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                coeff ^= ref_gf32_mul_gf16(m, a_mom[mi], yp);
+                yp = ref_gf16_mul(m, yp, y_s);
+            }
+            return coeff;
+        }
+        uint16_t c16 = static_cast<uint16_t>(
+            v3_w0[s % v3_m0] ^ v3_w1[s % v3_m1] ^ v3_w2[s % v3_m2]);
+        const uint16_t y1 = (w <= 255u) ? static_cast<uint16_t>((s % UINT64_C(255)) + 1u) : static_cast<uint16_t>((s % UINT64_C(65535)) + 1u);
+        const uint16_t y2 = ref_gf16_mul(m, y1, y1);
+        const uint16_t y3 = ref_gf16_mul(m, y2, y1);
+        const uint16_t y5 = ref_gf16_mul(m, y3, y2);
+        const uint16_t y7 = ref_gf16_mul(m, y5, y2);
+        c16 = static_cast<uint16_t>(c16 ^ ref_gf16_mul(m, v3_wm16[0], y1));
+        c16 = static_cast<uint16_t>(c16 ^ ref_gf16_mul(m, v3_wm16[1], y3));
+        c16 = static_cast<uint16_t>(c16 ^ ref_gf16_mul(m, v3_wm16[2], y5));
+        c16 = static_cast<uint16_t>(c16 ^ ref_gf16_mul(m, v3_wm16[3], y7));
+        return static_cast<uint32_t>(c16);
     };
 
     const uint64_t win_lo = (next_seq > w) ? (next_seq - w) : 0u;
@@ -2393,15 +2504,7 @@ static bool ref_r4_verify_frame(const RefR4Math* m,
         uint32_t* acc = static_cast<uint32_t*>(std::calloc(q_len, sizeof(uint32_t)));
         if (!acc) return false;
         for (uint64_t s = win_lo; s < next_seq; ++s) {
-            const uint32_t s_mod = static_cast<uint32_t>(s % UINT64_C(65535));
-            const uint32_t exp_idx = static_cast<uint32_t>((static_cast<uint64_t>(fr) * s_mod) % UINT64_C(65535));
-            uint32_t coeff = static_cast<uint32_t>(m->gf16_exp[exp_idx]);
-            const uint16_t y_s = static_cast<uint16_t>(s % static_cast<uint64_t>(w));
-            uint16_t yp = 1u;
-            for (uint32_t mi = 0u; mi < 4u; ++mi) {
-                coeff ^= ref_gf32_mul_gf16(m, a_mom[mi], yp);
-                yp = ref_gf16_mul(m, yp, y_s);
-            }
+            const uint32_t coeff = eval_coeff(s);
             const uint8_t* sp = raw_ring + static_cast<size_t>(s % w) * pkt_bytes;
             for (size_t qi = 0u; qi < q_len; ++qi) {
                 const uint32_t sym = static_cast<uint32_t>(sp[qi]) |
@@ -2427,15 +2530,7 @@ static bool ref_r4_verify_frame(const RefR4Math* m,
     } else {
         uint32_t acc4[4] = {0u, 0u, 0u, 0u};
         for (uint64_t s = win_lo; s < next_seq; ++s) {
-            const uint32_t s_mod = static_cast<uint32_t>(s % UINT64_C(65535));
-            const uint32_t exp_idx = static_cast<uint32_t>((static_cast<uint64_t>(fr) * s_mod) % UINT64_C(65535));
-            uint32_t coeff = static_cast<uint32_t>(m->gf16_exp[exp_idx]);
-            const uint16_t y_s = static_cast<uint16_t>(s % static_cast<uint64_t>(w));
-            uint16_t yp = 1u;
-            for (uint32_t mi = 0u; mi < 4u; ++mi) {
-                coeff ^= ref_gf32_mul_gf16(m, a_mom[mi], yp);
-                yp = ref_gf16_mul(m, yp, y_s);
-            }
+            const uint32_t coeff = eval_coeff(s);
             const uint8_t* sp = raw_ring + static_cast<size_t>(s % w) * pkt_bytes;
             for (size_t ii = 0u; ii < n_idx; ++ii) {
                 const size_t qi = indices[ii];

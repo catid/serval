@@ -40,55 +40,51 @@ namespace serval::v2::stream {
     void stream_dot_gf16_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,            \
                                        const uint16_t* coeffs, uint32_t cnt,                \
                                        size_t coded_bytes, bool accumulate) noexcept;       \
-    void stream_m2_eval_cache_##SUFFIX(uint8_t* dst, const uint8_t* cache_base,             \
-                                       uint32_t A, uint32_t d,                              \
-                                       const uint8_t* c8_vec, const uint16_t* w16_vec,      \
-                                       size_t coded_bytes, size_t cache_stride) noexcept;                        \
-    void stream_m2_eval_cache_cm_d5_##SUFFIX(uint8_t* dst, const uint8_t* cache_base,       \
-                                             uint32_t A, const uint8_t* c8_vec,             \
-                                             const uint16_t* w16_vec,                       \
-                                             size_t coded_bytes, size_t cache_stride) noexcept;                  \
-    void stream_batch_mul_add_gf16_##SUFFIX(uint8_t* const* dsts,                           \
-                                            const uint8_t* const* srcs,                     \
-                                            const uint16_t* c16s, uint64_t init_mask,       \
-                                            uint32_t cnt, size_t coded_bytes) noexcept;     \
-    void stream_r4_add_d_gf8_##SUFFIX(uint8_t* bank_base, const uint8_t* src,               \
-                                      const uint8_t* c8s, uint32_t init_mask,               \
-                                      uint32_t d, size_t coded_bytes) noexcept;             \
-    void stream_r4_fold_class_gf8_##SUFFIX(uint8_t* class_base, uint32_t d,                 \
-                                           const uint8_t* rho_pows,                         \
-                                           size_t coded_bytes, size_t cache_stride) noexcept;                    \
-    void stream_r4_add_src_fused_##SUFFIX(uint8_t* raw_p, uint8_t* mom_base,                \
-                                          uint8_t* old_delay, uint8_t* new_delay,           \
-                                          const uint8_t* data, uint8_t z_s,                 \
-                                          uint16_t ev_c16, uint16_t in_c16,                 \
+    void stream_v3_eval_cache_##SUFFIX(uint8_t* dst,                                        \
+                                       const uint8_t* wire_or_null,                         \
+                                       uint8_t* crt_base,                                   \
+                                       const uint8_t* const* crt_ptrs_or_null,              \
+                                       const uint8_t* crt_coeffs, uint32_t crt_cnt,         \
+                                       uint8_t* mom_base, const uint16_t* wm16,             \
+                                       const uint8_t* const* patch_srcs,                    \
+                                       const uint16_t* patch_s0, const uint16_t* patch_s1,  \
+                                       const uint16_t* patch_s2, const uint16_t* patch_yp4, \
+                                       uint32_t patch_cnt,                                  \
+                                       size_t coded_bytes, bool reverse_strips) noexcept;   \
+    void stream_v3_add_src_slide_##SUFFIX(uint8_t* raw_p,                                   \
+                                          uint8_t* ev_b0, uint8_t* ev_b1, uint8_t* ev_b2,   \
+                                          uint8_t* in_b0, uint8_t* in_b1, uint8_t* in_b2,   \
+                                          uint8_t* mom_base, const uint8_t* data,           \
+                                          const uint16_t* ev_ypows4,                        \
+                                          const uint16_t* in_ypows4,                        \
                                           size_t coded_bytes) noexcept;                     \
-    void stream_r4_add_src_r0_fused_##SUFFIX(uint8_t* raw_p, uint8_t* mom_base,             \
-                                             uint8_t* ev_dst, uint8_t* in_dst,              \
-                                             const uint8_t* data, uint8_t z_s,              \
-                                             uint16_t ev_c16, uint16_t in_c16,              \
-                                             size_t coded_bytes) noexcept;                  \
-    void stream_m2_rebuild_chunk_##SUFFIX(uint8_t* cache_base, uint8_t* mom_base,           \
-                                          uint32_t m_mom, const uint8_t* const* srcs,       \
-                                          const uint8_t* dst_bins, const uint16_t* c16s,    \
-                                          const uint8_t* z8s, uint32_t cnt,                 \
-                                          size_t coded_bytes, size_t cache_stride) noexcept;                     \
-    void stream_m2_patch_pair_unfolded_##SUFFIX(uint8_t* cache_base, uint8_t* mom_base,     \
-                                                const uint8_t* const* srcs_a,               \
-                                                const uint8_t* const* srcs_b,               \
-                                                const uint8_t* dst_bins_a,                  \
-                                                const uint8_t* dst_bins_b,                  \
-                                                const uint16_t* c16s_a,                     \
-                                                const uint16_t* c16s_b,                     \
-                                                const uint8_t* z8s, uint32_t pair_cnt,      \
-                                                size_t coded_bytes, size_t cache_stride) noexcept;               \
-    void stream_m2_patch_folded_d5_##SUFFIX(uint8_t* cache_base, uint8_t* mom_base,         \
-                                            const uint8_t* rho_pows,                        \
-                                            const uint8_t* const* srcs,                     \
-                                            const uint8_t* dst_as, const uint8_t* dst_ks,   \
-                                            const uint16_t* c16s, const uint8_t* z8s,       \
-                                            uint32_t pair_cnt, uint32_t total_cnt,          \
-                                            size_t coded_bytes, size_t cache_stride) noexcept;                   \
+    void stream_v3_patch_cache_batch_##SUFFIX(uint8_t* crt_base, uint8_t* mom_base,         \
+                                              const uint8_t* const* srcs,                   \
+                                              const uint16_t* slot0s,                       \
+                                              const uint16_t* slot1s,                       \
+                                              const uint16_t* slot2s,                       \
+                                              const uint16_t* ypows4_flat,                  \
+                                              uint32_t cnt, size_t coded_bytes) noexcept;   \
+    void stream_dot_gf8_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,             \
+                                      const uint8_t* coeffs, uint32_t cnt,                  \
+                                      size_t coded_bytes, bool accumulate) noexcept;        \
+    void stream_xor_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,                 \
+                                  uint32_t cnt, size_t coded_bytes,                         \
+                                  bool accumulate) noexcept;                                \
+    void stream_xor3_buf_##SUFFIX(uint8_t* dst, const uint8_t* src_a,                       \
+                                  const uint8_t* src_b, size_t coded_bytes) noexcept;       \
+    void stream_scale_gf8_1src_##SUFFIX(uint8_t* dst, const uint8_t* src,                   \
+                                        uint8_t c8, size_t coded_bytes,                     \
+                                        bool accumulate) noexcept;                          \
+    void stream_mul_add_gf8_1src_##SUFFIX(uint8_t* const* dsts, uint32_t cnt,               \
+                                          const uint8_t* src, const uint8_t* coeffs,        \
+                                          size_t coded_bytes, bool accumulate) noexcept;    \
+    void stream_scale_gf16_1src_##SUFFIX(uint8_t* dst, const uint8_t* src,                  \
+                                         uint16_t c16, size_t coded_bytes,                  \
+                                         bool accumulate) noexcept;                         \
+    void stream_mul_add_gf16_1src_##SUFFIX(uint8_t* const* dsts, uint32_t cnt,              \
+                                           const uint8_t* src, const uint16_t* coeffs,      \
+                                           size_t coded_bytes, bool accumulate) noexcept;   \
     void stream_dot_gf32_1dst_##SUFFIX(uint8_t* dst, const uint8_t* const* srcs,            \
                                        const uint32_t* coeffs, uint32_t cnt,                \
                                        size_t coded_bytes, bool accumulate) noexcept;       \
@@ -225,6 +221,11 @@ void stream_uep_gf8_varlen_dot_1dst_neon(uint8_t* dst, const uint8_t* const* src
                                          const uint16_t* src_qsimd8, const uint8_t* coeffs,
                                          uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
 #endif
+#if defined(SERVAL_HAS_NEON_SHA3_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+void stream_uep_gf8_varlen_dot_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs,
+                                              const uint16_t* src_qsimd8, const uint8_t* coeffs,
+                                              uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
 #if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
 void stream_uep_gf8_varlen_dot_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
                                                  const uint16_t* src_qsimd8, const uint8_t* coeffs,
@@ -270,6 +271,10 @@ void stream_uep_xor_1dst_scalar(uint8_t* dst, const uint8_t* const* srcs,
 void stream_uep_xor_1dst_neon(uint8_t* dst, const uint8_t* const* srcs,
                               uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
 #endif
+#if defined(SERVAL_HAS_NEON_SHA3_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+void stream_uep_xor_1dst_neon_sha3(uint8_t* dst, const uint8_t* const* srcs,
+                                   uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
 #if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
 void stream_uep_xor_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
                                       uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
@@ -289,6 +294,27 @@ void stream_uep_xor_1dst_avx2(uint8_t* dst, const uint8_t* const* srcs,
 #if defined(SERVAL_HAS_AVX512_KERNELS)
 void stream_uep_xor_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs,
                                 uint32_t cnt, size_t nbytes, bool accumulate) noexcept;
+#endif
+
+
+bool stream_is_zero_buf_scalar(const uint8_t* p, size_t nbytes) noexcept;
+#if defined(SERVAL_HAS_NEON_KERNELS) || defined(__aarch64__) || defined(_M_ARM64)
+bool stream_is_zero_buf_neon(const uint8_t* p, size_t nbytes) noexcept;
+#endif
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+bool stream_is_zero_buf_wasm_simd128(const uint8_t* p, size_t nbytes) noexcept;
+#endif
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+bool stream_is_zero_buf_ssse3(const uint8_t* p, size_t nbytes) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+bool stream_is_zero_buf_avx128(const uint8_t* p, size_t nbytes) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+bool stream_is_zero_buf_avx2(const uint8_t* p, size_t nbytes) noexcept;
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+bool stream_is_zero_buf_avx512(const uint8_t* p, size_t nbytes) noexcept;
 #endif
 
 }  // namespace serval::v2::stream

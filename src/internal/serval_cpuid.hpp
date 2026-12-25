@@ -18,13 +18,9 @@ enum Arm64Feature : uint32_t {
     NeonAes = 1u << 10u,
     NeonDotProd = 1u << 11u,
     NeonI8mm = 1u << 12u,
-    Sve2 = 1u << 13u,
 };
 [[nodiscard]] bool arm64_has(Arm64Feature feature) noexcept;
 [[nodiscard]] bool arm64_has_pmull() noexcept;
-[[nodiscard]] bool arm64_has_aes() noexcept;
-[[nodiscard]] bool arm64_has_dotprod() noexcept;
-[[nodiscard]] bool arm64_has_i8mm() noexcept;
 [[nodiscard]] bool arm64_has_sha3() noexcept;
 }  // namespace detail
 

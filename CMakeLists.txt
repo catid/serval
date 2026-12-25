@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(serval
-    VERSION 1.0.0
+    VERSION 3.0.0
     DESCRIPTION "Serval: Zero-Delay Causal Sliding-Window Streaming Erasure Coding"
     LANGUAGES C CXX
 )
@@ -767,6 +767,12 @@ function(serval_add_sources)
         endif()
         set(_isa_flags "${SERVAL_NEON_FLAGS}")
         set(_isa_defs "SERVAL_TU_NEON=1")
+    elseif(ARG_ISA STREQUAL "NEON_PMULL")
+        if(NOT SERVAL_ARCH_ARM64 OR NOT _sv_enable_arm64_pmull)
+            return()
+        endif()
+        set(_isa_flags "${SERVAL_NEON_FLAGS}")
+        set(_isa_defs "SERVAL_TU_NEON_PMULL=1")
     elseif(ARG_ISA STREQUAL "NEON_SHA3")
         if(NOT SERVAL_ARCH_ARM64 OR NOT _sv_enable_arm64_sha3)
             return()

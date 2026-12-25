@@ -81,6 +81,12 @@ struct Avx512NibbleOps {
         __m512i hi;
     };
 
+    static SERVAL_FORCE_INLINE Vec16 load_lut16(const uint8_t* p) noexcept {
+        return _mm_load_si128(reinterpret_cast<const __m128i*>(p));
+    }
+    static SERVAL_FORCE_INLINE Lut bcast_lut16(Vec16 lo16, Vec16 hi16) noexcept {
+        return Lut{_mm512_broadcast_i32x4(lo16), _mm512_broadcast_i32x4(hi16)};
+    }
     static SERVAL_FORCE_INLINE Lut load_lut(const uint8_t* lo, const uint8_t* hi) noexcept {
         return Lut{
             _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(lo))),
@@ -151,15 +157,7 @@ struct Avx512NibbleOps {
         v = _mm512_inserti32x4(v, (rem > 3u) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[3] + off)) : z, 3);
         return v;
     }
-    static SERVAL_FORCE_INLINE Vec load_pkt_lanes8(const uint8_t* const* srcs, uint32_t rem, size_t off) noexcept {
-        const __m128i z = _mm_setzero_si128();
-        __m512i v = _mm512_castsi128_si512(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(srcs[0] + off)));
-        v = _mm512_inserti32x4(v, (rem > 1u) ? _mm_loadl_epi64(reinterpret_cast<const __m128i*>(srcs[1] + off)) : z, 1);
-        v = _mm512_inserti32x4(v, (rem > 2u) ? _mm_loadl_epi64(reinterpret_cast<const __m128i*>(srcs[2] + off)) : z, 2);
-        v = _mm512_inserti32x4(v, (rem > 3u) ? _mm_loadl_epi64(reinterpret_cast<const __m128i*>(srcs[3] + off)) : z, 3);
-        return v;
-    }
-    static SERVAL_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept {
+static SERVAL_FORCE_INLINE Vec16 hsum_lanes16(Vec v) noexcept {
         const __m256i v256 = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
         return _mm_xor_si128(_mm256_castsi256_si128(v256), _mm256_extracti128_si256(v256, 1));
     }
@@ -169,10 +167,7 @@ struct Avx512NibbleOps {
     static SERVAL_FORCE_INLINE void storeu16(uint8_t* p, Vec16 v) noexcept {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v);
     }
-    static SERVAL_FORCE_INLINE Vec16 pack_lo64(Vec16 a, Vec16 b) noexcept {
-        return _mm_unpacklo_epi64(a, b);
-    }
-    static SERVAL_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return _mm_xor_si128(a, b); }
+static SERVAL_FORCE_INLINE Vec16 vxor16(Vec16 a, Vec16 b) noexcept { return _mm_xor_si128(a, b); }
 };
 
 #include "internal/v2_stream/v2_stream_nibble_impl.hpp"
@@ -193,36 +188,37 @@ void tiny_scale_gf32_64b_avx512(uint8_t* dst, const uint8_t* src, uint32_t c32, 
 void stream_dot_gf16_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_dot_gf16_1dst<Avx512NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
-void stream_m2_eval_cache_avx512(uint8_t* dst, const uint8_t* cache_base, uint32_t A, uint32_t d, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_eval_cache<Avx512NibbleOps>(dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes, cache_stride);
+void stream_v3_eval_cache_avx512(uint8_t* dst, const uint8_t* wire_or_null, uint8_t* crt_base, const uint8_t* const* crt_ptrs_or_null, const uint8_t* crt_coeffs, uint32_t crt_cnt, uint8_t* mom_base, const uint16_t* wm16, const uint8_t* const* patch_srcs, const uint16_t* patch_s0, const uint16_t* patch_s1, const uint16_t* patch_s2, const uint16_t* patch_yp4, uint32_t patch_cnt, size_t coded_bytes, bool reverse_strips) noexcept {
+    impl_stream_v3_eval_cache<Avx512NibbleOps>(dst, wire_or_null, crt_base, crt_ptrs_or_null, crt_coeffs, crt_cnt, mom_base, wm16, patch_srcs, patch_s0, patch_s1, patch_s2, patch_yp4, patch_cnt, coded_bytes, reverse_strips);
 }
-void stream_m2_eval_cache_cm_d5_avx512(uint8_t* dst, const uint8_t* cache_base, uint32_t A, const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_eval_cache_cm_d5<Avx512NibbleOps>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes, cache_stride);
+void stream_v3_add_src_slide_avx512(uint8_t* raw_p, uint8_t* ev_b0, uint8_t* ev_b1, uint8_t* ev_b2, uint8_t* in_b0, uint8_t* in_b1, uint8_t* in_b2, uint8_t* mom_base, const uint8_t* data, const uint16_t* ev_ypows4, const uint16_t* in_ypows4, size_t coded_bytes) noexcept {
+    impl_stream_v3_add_src_slide<Avx512NibbleOps>(raw_p, ev_b0, ev_b1, ev_b2, in_b0, in_b1, in_b2, mom_base, data, ev_ypows4, in_ypows4, coded_bytes);
 }
-void stream_batch_mul_add_gf16_avx512(uint8_t* const* dsts, const uint8_t* const* srcs, const uint16_t* c16s, uint64_t init_mask, uint32_t cnt, size_t coded_bytes) noexcept {
-    impl_stream_batch_mul_add_gf16<Avx512NibbleOps>(dsts, srcs, c16s, init_mask, cnt, coded_bytes);
+void stream_v3_patch_cache_batch_avx512(uint8_t* crt_base, uint8_t* mom_base, const uint8_t* const* srcs, const uint16_t* slot0s, const uint16_t* slot1s, const uint16_t* slot2s, const uint16_t* ypows4_flat, uint32_t cnt, size_t coded_bytes) noexcept {
+    impl_stream_v3_patch_cache_batch<Avx512NibbleOps>(crt_base, mom_base, srcs, slot0s, slot1s, slot2s, ypows4_flat, cnt, coded_bytes);
 }
-void stream_r4_add_d_gf8_avx512(uint8_t* bank_base, const uint8_t* src, const uint8_t* c8s, uint32_t init_mask, uint32_t d, size_t coded_bytes) noexcept {
-    impl_stream_r4_add_d_gf8<Avx512NibbleOps>(bank_base, src, c8s, init_mask, d, coded_bytes);
+void stream_dot_gf8_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, const uint8_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_dot_gf8_1dst<Avx512NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
-void stream_r4_fold_class_gf8_avx512(uint8_t* class_base, uint32_t d, const uint8_t* rho_pows, size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_r4_fold_class_gf8<Avx512NibbleOps>(class_base, d, rho_pows, coded_bytes, cache_stride);
+void stream_xor_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_xor_1dst<Avx512NibbleOps>(dst, srcs, cnt, coded_bytes, accumulate);
 }
-void stream_r4_add_src_fused_avx512(uint8_t* raw_p, uint8_t* mom_base, uint8_t* old_delay, uint8_t* new_delay, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
-    impl_stream_r4_add_src_fused<Avx512NibbleOps>(raw_p, mom_base, old_delay, new_delay, data, z_s, ev_c16, in_c16, coded_bytes);
+void stream_xor3_buf_avx512(uint8_t* dst, const uint8_t* src_a, const uint8_t* src_b, size_t coded_bytes) noexcept {
+    impl_stream_xor3_buf<Avx512NibbleOps>(dst, src_a, src_b, coded_bytes);
 }
-void stream_r4_add_src_r0_fused_avx512(uint8_t* raw_p, uint8_t* mom_base, uint8_t* ev_dst, uint8_t* in_dst, const uint8_t* data, uint8_t z_s, uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
-    impl_stream_r4_add_src_r0_fused<Avx512NibbleOps>(raw_p, mom_base, ev_dst, in_dst, data, z_s, ev_c16, in_c16, coded_bytes);
+void stream_scale_gf8_1src_avx512(uint8_t* dst, const uint8_t* src, uint8_t c8, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_scale_gf8_1src<Avx512NibbleOps>(dst, src, c8, coded_bytes, accumulate);
 }
-void stream_m2_rebuild_chunk_avx512(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom, const uint8_t* const* srcs, const uint8_t* dst_bins, const uint16_t* c16s, const uint8_t* z8s, uint32_t cnt, size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_rebuild_chunk<Avx512NibbleOps>(cache_base, mom_base, m_mom, srcs, dst_bins, c16s, z8s, cnt, coded_bytes, cache_stride);
+void stream_mul_add_gf8_1src_avx512(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint8_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_mul_add_gf8_1src<Avx512NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
-void stream_m2_patch_pair_unfolded_avx512(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* const* srcs_a, const uint8_t* const* srcs_b, const uint8_t* dst_bins_a, const uint8_t* dst_bins_b, const uint16_t* c16s_a, const uint16_t* c16s_b, const uint8_t* z8s, uint32_t pair_cnt, size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_patch_pair_unfolded<Avx512NibbleOps>(cache_base, mom_base, srcs_a, srcs_b, dst_bins_a, dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes, cache_stride);
+void stream_scale_gf16_1src_avx512(uint8_t* dst, const uint8_t* src, uint16_t c16, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_scale_gf16_1src<Avx512NibbleOps>(dst, src, c16, coded_bytes, accumulate);
 }
-void stream_m2_patch_folded_d5_avx512(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* rho_pows, const uint8_t* const* srcs, const uint8_t* dst_as, const uint8_t* dst_ks, const uint16_t* c16s, const uint8_t* z8s, uint32_t pair_cnt, uint32_t total_cnt, size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_patch_folded_d5<Avx512NibbleOps>(cache_base, mom_base, rho_pows, srcs, dst_as, dst_ks, c16s, z8s, pair_cnt, total_cnt, coded_bytes, cache_stride);
+void stream_mul_add_gf16_1src_avx512(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint16_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_mul_add_gf16_1src<Avx512NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
+
 void stream_dot_gf32_1dst_avx512(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
     impl_stream_dot_gf32_1dst<Avx512NibbleOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
@@ -353,6 +349,26 @@ void stream_uep_gf8_varlen_dot_1dst_avx512(
     uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
     nibble_stream_uep_gf8_varlen_dot_1dst<Avx512NibbleOps>(
         dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
+}
+
+
+bool stream_is_zero_buf_avx512(const uint8_t* p, size_t n) noexcept {
+    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+    size_t i = 0u;
+    for (; i + 128u <= n; i += 128u) {
+        a0 = _mm512_or_si512(a0, _mm512_loadu_si512(p + i));
+        a1 = _mm512_or_si512(a1, _mm512_loadu_si512(p + i + 64u));
+    }
+    __m512i acc = _mm512_or_si512(a0, a1);
+    if (i + 64u <= n) {
+        acc = _mm512_or_si512(acc, _mm512_loadu_si512(p + i));
+        i += 64u;
+    }
+    if (i < n) {
+        const __mmask64 mk = (UINT64_C(1) << (n - i)) - 1ULL;
+        acc = _mm512_or_si512(acc, _mm512_maskz_loadu_epi8(mk, p + i));
+    }
+    return _mm512_test_epi64_mask(acc, acc) == 0u;
 }
 
 }  // namespace serval::v2::stream

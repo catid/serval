@@ -5,6 +5,12 @@
 // Works in modern browsers, Web Workers, Deno, Bun, and Node.js V8 with zero Emscripten glue
 // and zero SharedArrayBuffer requirement.
 
+function makeStatusError(wasm, fnName, st) {
+  const err = new Error(`${fnName} failed: ${wasm.statusString(st)} (${st})`);
+  err.status = st;
+  return err;
+}
+
 export const SERVAL_STATUS = Object.freeze({
   OK: 0,
   DEFERRED: 1,
@@ -328,7 +334,7 @@ export class ServalWasmModule {
       }
       const st = this.exports.serval_plan(pPtr, lPtr, outPtr) | 0;
       if (st !== SERVAL_STATUS.OK) {
-        throw new Error(`serval_plan failed: ${this.statusString(st)} (${st})`);
+        throw makeStatusError(this, "serval_plan", st);
       }
       return readPlan(this.dataView, outPtr);
     } finally {
@@ -430,7 +436,7 @@ export class ServalEncoder {
           this._handleSlotPtr
         ) | 0;
       if (st !== SERVAL_STATUS.OK) {
-        throw new Error(`serval_encoder_create failed: ${wasm.statusString(st)} (${st})`);
+        throw makeStatusError(wasm, "serval_encoder_create", st);
       }
       this.ptr = wasm.dataView.getUint32(this._handleSlotPtr, true);
     } catch (err) {
@@ -466,7 +472,7 @@ export class ServalEncoder {
         this._seqPtr
       ) | 0;
     if (st < 0) {
-      throw new Error(`serval_encoder_add_source failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_encoder_add_source", st);
     }
     return this.wasm.dataView.getBigUint64(this._seqPtr, true);
   }
@@ -516,7 +522,7 @@ export class ServalEncoder {
         this._framePtr
       ) | 0;
     if (st < 0) {
-      throw new Error(`serval_encoder_emit_repair failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_encoder_emit_repair", st);
     }
     const dv = this.wasm.dataView;
     const end = dv.getBigUint64(this._framePtr + 0, true);
@@ -591,7 +597,7 @@ export class ServalEncoder {
     const ep = assertU64(epoch, "epoch");
     const st = this.wasm.exports.serval_encoder_reset(this.ptr, ep) | 0;
     if (st !== SERVAL_STATUS.OK) {
-      throw new Error(`serval_encoder_reset failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_encoder_reset", st);
     }
   }
 
@@ -685,7 +691,7 @@ export class ServalDecoder {
           this._handleSlotPtr
         ) | 0;
       if (st !== SERVAL_STATUS.OK) {
-        throw new Error(`serval_decoder_create failed: ${wasm.statusString(st)} (${st})`);
+        throw makeStatusError(wasm, "serval_decoder_create", st);
       }
       this.ptr = wasm.dataView.getUint32(this._handleSlotPtr, true);
     } catch (err) {
@@ -846,7 +852,7 @@ export class ServalDecoder {
     const st = this.wasm.exports.serval_decoder_peek_recovered(this.ptr, this._pktPtr) | 0;
     if (st === SERVAL_STATUS.EMPTY) return null;
     if (st !== SERVAL_STATUS.OK) {
-      throw new Error(`serval_decoder_peek_recovered failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_decoder_peek_recovered", st);
     }
     const dv = this.wasm.dataView;
     return {
@@ -868,7 +874,7 @@ export class ServalDecoder {
       ) | 0;
     if (st === SERVAL_STATUS.EMPTY) return null;
     if (st !== SERVAL_STATUS.OK) {
-      throw new Error(`serval_decoder_pop_recovered failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_decoder_pop_recovered", st);
     }
     const dv = this.wasm.dataView;
     const seq = dv.getBigUint64(this._pktPtr + 0, true);
@@ -903,7 +909,7 @@ export class ServalDecoder {
     this._ensureLive();
     const st = this.wasm.exports.serval_decoder_stats(this.ptr, this._statsPtr) | 0;
     if (st !== SERVAL_STATUS.OK) {
-      throw new Error(`serval_decoder_stats failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_decoder_stats", st);
     }
     const dv = this.wasm.dataView;
     const p = this._statsPtr;
@@ -925,7 +931,7 @@ export class ServalDecoder {
     const ep = assertU64(epoch, "epoch");
     const st = this.wasm.exports.serval_decoder_reset(this.ptr, ep) | 0;
     if (st !== SERVAL_STATUS.OK) {
-      throw new Error(`serval_decoder_reset failed: ${this.wasm.statusString(st)} (${st})`);
+      throw makeStatusError(this.wasm, "serval_decoder_reset", st);
     }
   }
 

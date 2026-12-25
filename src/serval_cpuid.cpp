@@ -93,9 +93,6 @@ constexpr uint32_t kCapAvx512     = 1u << 6u;
 constexpr uint32_t kCapAvx512Gfni  = 1u << 7u;
 constexpr uint32_t kCapNeonSha3    = 1u << 8u;
 constexpr uint32_t kCapNeonPmull   = 1u << 9u;
-constexpr uint32_t kCapNeonAes     = 1u << 10u;
-constexpr uint32_t kCapNeonDotProd = 1u << 11u;
-constexpr uint32_t kCapNeonI8mm    = 1u << 12u;
 #if defined(__wasm__)
 constexpr uint32_t kCapWasmSimd128 = 1u << 14u;
 #endif
@@ -259,16 +256,13 @@ uint32_t probe_host_caps() noexcept {
             caps |= kCapNeonPmull;
         }
         if ((hwcap & kAesBit) != 0UL) {
-            caps |= kCapNeonAes;
         }
         if ((hwcap & kDotProdBit) != 0UL) {
-            caps |= kCapNeonDotProd;
         }
         if ((hwcap & kSha3Bit) != 0UL) {
             caps |= kCapNeonSha3;
         }
         if ((hwcap2 & kI8mmBit) != 0UL) {
-            caps |= kCapNeonI8mm;
         }
     }
 # elif defined(__APPLE__)
@@ -307,30 +301,24 @@ uint32_t probe_host_caps() noexcept {
         caps |= kCapNeonPmull;
     }
     if (apple_feat_default_present("hw.optional.arm.FEAT_AES", nullptr)) {
-        caps |= kCapNeonAes;
     }
     if (apple_feat("hw.optional.arm.FEAT_DotProd", "hw.optional.armv8_2_dp")) {
-        caps |= kCapNeonDotProd;
     }
     if (apple_feat("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3")) {
         caps |= kCapNeonSha3;
     }
     if (apple_feat("hw.optional.arm.FEAT_I8MM", nullptr)) {
-        caps |= kCapNeonI8mm;
     }
 # elif defined(_WIN32)
     caps |= kCapNeon;
     if (IsProcessorFeaturePresent(30) != 0) {  // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
-        caps |= (kCapNeonPmull | kCapNeonAes);
     }
     if (IsProcessorFeaturePresent(43) != 0) {  // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
-        caps |= kCapNeonDotProd;
     }
     if (IsProcessorFeaturePresent(64) != 0) {  // PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
         caps |= kCapNeonSha3;
     }
     if (IsProcessorFeaturePresent(66) != 0) {  // PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE
-        caps |= kCapNeonI8mm;
     }
 # elif defined(__FreeBSD__) || defined(__OpenBSD__)
     unsigned long hwcap = 0UL;
@@ -339,13 +327,10 @@ uint32_t probe_host_caps() noexcept {
         (hwcap & (1UL << 1u)) != 0UL) {
         caps |= kCapNeon;
         if ((hwcap & (1UL << 4u)) != 0UL) caps |= kCapNeonPmull;
-        if ((hwcap & (1UL << 3u)) != 0UL) caps |= kCapNeonAes;
-        if ((hwcap & (1UL << 20u)) != 0UL) caps |= kCapNeonDotProd;
         if ((hwcap & (1UL << 17u)) != 0UL) caps |= kCapNeonSha3;
 #  ifdef AT_HWCAP2
         if (elf_aux_info(AT_HWCAP2, &hwcap2, static_cast<int>(sizeof(hwcap2))) == 0 &&
             (hwcap2 & (1UL << 13u)) != 0UL) {
-            caps |= kCapNeonI8mm;
         }
 #  else
         (void)hwcap2;
@@ -512,18 +497,6 @@ bool arm64_has_pmull() noexcept {
     if (sub == 1) return (cached_host_caps() & kCapNeonPmull) != 0u;
 #endif
     return (cached_host_caps() & kCapNeonPmull) != 0u;
-}
-
-bool arm64_has_aes() noexcept {
-    return (cached_host_caps() & kCapNeonAes) != 0u;
-}
-
-bool arm64_has_dotprod() noexcept {
-    return (cached_host_caps() & kCapNeonDotProd) != 0u;
-}
-
-bool arm64_has_i8mm() noexcept {
-    return (cached_host_caps() & kCapNeonI8mm) != 0u;
 }
 
 bool arm64_has_sha3() noexcept {

@@ -409,6 +409,9 @@ class ServalBuildExt(build_ext):
             )
             if supports_flags(cxx, [*darwin_arch_flags, *baseline_flags], code=pmull_probe):
                 core_defs.append("-DSERVAL_HAS_NEON_PMULL_KERNELS=1")
+                fl_pmull = ["-DSERVAL_TU_NEON_PMULL=1", "-DSERVAL_HAS_NEON_PMULL_KERNELS=1", *baseline_flags]
+                for idx, src in enumerate(manifest_by_tier.get("NEON_PMULL", [])):
+                    leaf_jobs.append((f"neon_pmull_{idx}_{src.stem}", src, fl_pmull))
             fl = ["-DSERVAL_TU_NEON=1", *baseline_flags]
             for idx, src in enumerate(manifest_by_tier.get("NEON", [])):
                 leaf_jobs.append((f"neon_{idx}_{src.stem}", src, fl))

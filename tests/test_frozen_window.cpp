@@ -90,16 +90,20 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
     params.epoch = 0u;
     std::memset(params.code_seed, 0, sizeof(params.code_seed));
 
+    // Serval v3 Subfield Separation Theorem: rolling coefficients live strictly in GF(2^16),
+    // whereas Cauchy x_k = 0x80000000 | k sits outside GF(2^16), so ANY nonzero rolling row
+    // + ANY Cauchy row k is unconditionally nonsingular on {H0, H1}!
     R4ProfileParams r4p{};
     CHECK(r4_get_profile_params(W, r4p));
-    const uint32_t r0_h0 = r4_coeff(false, 4u, r4p, params.code_seed, params.epoch, 0u, H0);
-    const uint32_t r0_h1 = r4_coeff(false, 4u, r4p, params.code_seed, params.epoch, 0u, H1);
-    const uint32_t c60_h0 = cauchy_coeff_gf32(60u, H0);
-    const uint32_t c60_h1 = cauchy_coeff_gf32(60u, H1);
-    const uint32_t c61_h0 = cauchy_coeff_gf32(61u, H0);
-    const uint32_t c61_h1 = cauchy_coeff_gf32(61u, H1);
-    CHECK((gf32_mul(r0_h0, c60_h1) ^ gf32_mul(r0_h1, c60_h0)) == 0u);
-    CHECK((gf32_mul(r0_h0, c61_h1) ^ gf32_mul(r0_h1, c61_h0)) != 0u);
+    const uint32_t r0_h0 = r4_coeff(4u, r4p, params.code_seed, params.epoch, 0u, H0);
+    const uint32_t r0_h1 = r4_coeff(4u, r4p, params.code_seed, params.epoch, 0u, H1);
+    CHECK((r0_h0 >> 16u) == 0u && (r0_h1 >> 16u) == 0u);
+    CHECK((r0_h0 | r0_h1) != 0u);
+    for (uint32_t k : {0u, 60u, 61u}) {
+        const uint32_t ck_h0 = cauchy_coeff_gf32(k, H0);
+        const uint32_t ck_h1 = cauchy_coeff_gf32(k, H1);
+        CHECK((gf32_mul(r0_h0, ck_h1) ^ gf32_mul(r0_h1, ck_h0)) != 0u);
+    }
 
     CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
     void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
@@ -113,7 +117,7 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
     for (uint32_t s = 0u; s < W; ++s) {
         uint8_t pkt[S]{};
         for (uint32_t b = 0u; b < S; ++b) {
-            pkt[b] = static_cast<uint8_t>(((s * 131u) ^ (b * 17u) ^ (s >> 8u)) & 0xFFu);
+            pkt[b] = static_cast<uint8_t>(((s * 73u) ^ (b * 29u) ^ 0x5Au) & 0xFFu);
         }
         if (s == H0) std::memcpy(exp_h0, pkt, S);
         if (s == H1) std::memcpy(exp_h1, pkt, S);
@@ -131,6 +135,13 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
     CHECK(load_be64(wire_r0) == expected_gen_hdr(false, W, 0u));
     CHECK(serval_decoder_add_repair(dec, wire_r0, f_r0.bytes) == SERVAL_OK);
 
+    // Re-feeding a dependent rolling equation returns SERVAL_DEPENDENT with 0 false pops!
+    CHECK(serval_decoder_add_repair(dec, wire_r0, f_r0.bytes) == SERVAL_DEPENDENT);
+    uint8_t pop_buf[S]{};
+    serval_packet_t pkt{};
+    CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_EMPTY);
+
+    // And the very first Cauchy tail repair (k=0, or k=60) recovers both holes immediately!
     std::vector<uint8_t> tail_batch(62u * (S + 8u));
     std::vector<serval_mut_span_t> tail_dsts(62u);
     for (size_t i = 0u; i < 62u; ++i) {
@@ -144,16 +155,9 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
               enc, &req_tail, tail_dsts.data(), 62u, tail_frames.data(), &tail_done) == SERVAL_OK);
     CHECK(tail_done == 62u);
     const uint8_t* wire_c60 = tail_batch.data() + 60u * (S + 8u);
-    const uint8_t* wire_c61 = tail_batch.data() + 61u * (S + 8u);
     CHECK(load_be64(wire_c60) == expected_gen_hdr(true, W, 60u));
-    CHECK(load_be64(wire_c61) == expected_gen_hdr(true, W, 61u));
 
-    CHECK(serval_decoder_add_repair(dec, wire_c60, S + 8u) == SERVAL_DEPENDENT);
-    uint8_t pop_buf[S]{};
-    serval_packet_t pkt{};
-    CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_EMPTY);
-
-    CHECK(serval_decoder_add_repair(dec, wire_c61, S + 8u) == SERVAL_OK);
+    CHECK(serval_decoder_add_repair(dec, wire_c60, S + 8u) == SERVAL_OK);
     CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_OK);
     CHECK(pkt.seq == H0 && pkt.bytes == S && std::memcmp(pop_buf, exp_h0, S) == 0);
     CHECK(serval_decoder_pop_recovered(dec, pop_buf, S, &pkt) == SERVAL_OK);
@@ -168,7 +172,7 @@ void test_mixed_rolling_cauchy_collision_counterexample() {
     serval_decoder_destroy(dec);
     std::free(ebuf);
     std::free(dbuf);
-    std::printf("[PASS] Mixed Rolling(r=0) + Cauchy(k=60) W=16384 collision detected & resolved via k=61\n");
+    std::printf("[PASS] Serval v3 GF(2^16)-Rolling + GF(2^32)-Cauchy 0-collision recovery & dependent rejection verified\n");
 }
 
 void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
@@ -199,7 +203,7 @@ void test_three_25hole_masks_351_pairs_and_1408b_payloads() {
             for (uint32_t c = 0u; c < 25u; ++c) {
                 tail_rows[r][c] = cauchy_coeff_gf32(r, holes[c]);
                 if (r < 4u) {
-                    hyb_rows[r][c] = r4_coeff(false, 4u, r4p, seed, 0u, r, holes[c]);
+                    hyb_rows[r][c] = r4_coeff(4u, r4p, seed, 0u, r, holes[c]);
                 } else {
                     hyb_rows[r][c] = cauchy_coeff_gf32(r - 4u, holes[c]);
                 }
@@ -452,12 +456,178 @@ void test_frozen_bursts_nonprofile_windows_and_sticky_tail() {
     std::printf("[PASS] Frozen bursts, sticky SERVAL_TAIL, S-11 non-latching NORMAL, non-profile windows, and residue erasures\n");
 }
 
+void test_v3_unified_ring_rhs_relocation_and_b256_burst() {
+    // Part A: Multi-wrap Unified Ring-RHS stress (known -> pinned multi-unknown pivot RHS ->
+    // 0-memcpy natural-slot harvest -> late-source xor3_buf detach -> 6x ring wrap-arounds)!
+    {
+        constexpr uint32_t W = 64u;
+        constexpr uint32_t S = 128u;
+        serval_stream_params_t params;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        params.window_packets = W;
+        params.max_packet_bytes = S;
+        params.framing = SERVAL_FIXED_SIZE;
+        CHECK(serval_plan(&params, nullptr, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, nullptr, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        auto make_pkt = [](uint64_t seq, uint8_t out_b[S]) {
+            for (uint32_t b = 0u; b < S; ++b) {
+                out_b[b] = static_cast<uint8_t>(((seq * 131ULL) ^ (b * 17u) ^ 0xA5u) & 0xFFu);
+            }
+        };
+
+        uint8_t pkt[S]{}, wire[S + 8u]{}, out[S]{}, exp[S]{};
+        serval_frame_t frame{};
+        const serval_request_t req_norm{SERVAL_NORMAL, 0u, 0u};
+
+        auto drain_all = [&](uint32_t& rec_cnt) {
+            serval_packet_t rp{};
+            while (serval_decoder_pop_recovered(dec, out, S, &rp) == SERVAL_OK) {
+                CHECK(rp.bytes == S);
+                make_pkt(rp.seq, exp);
+                CHECK(std::memcmp(out, exp, S) == 0);
+                ++rec_cnt;
+            }
+        };
+
+        uint32_t total_rec = 0u;
+        uint32_t expected_rec = 0u;
+        // Run 1,600 packets (> 6 full ring_cap wrap-arounds!): every 53 packets, drop a 3-hole cluster
+        // {s-2, s-1, s}, emit ONLY 2 repairs (pinning 2 active 2/3-unknown pivots in ring_data!), advance 10
+        // more packets, then solve via late source (even cycles) or 3rd repair (odd cycles)!
+        for (uint32_t cyc = 0u; cyc < 30u; ++cyc) {
+            const uint64_t base = static_cast<uint64_t>(cyc) * 53u;
+            const uint64_t h0 = base + 20u;
+            const uint64_t h1 = base + 23u;
+            const uint64_t h2 = base + 27u;
+            for (uint64_t s = base; s < base + 53u; ++s) {
+                make_pkt(s, pkt);
+                CHECK(serval_encoder_add_source(enc, pkt, S, SERVAL_HIGH, nullptr) == SERVAL_OK);
+                if (s != h0 && s != h1 && s != h2) {
+                    CHECK(serval_decoder_add_source(dec, s, pkt, S, SERVAL_HIGH) == SERVAL_OK);
+                }
+                if (s == h2) {
+                    // Emit 2 repairs across 3 unknowns -> allocates 2 live Ring-RHS pivot slots!
+                    for (int r = 0; r < 2; ++r) {
+                        CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+                        CHECK(serval_decoder_add_repair(dec, wire, frame.bytes) == SERVAL_OK);
+                        drain_all(total_rec);
+                    }
+                }
+                if (s == h2 + 8u) {
+                    if ((cyc & 1u) == 0u) {
+                        // Solve via late source arrival on h0 (tests handle_late_source_var + xor3_buf on Ring-RHS!)
+                        make_pkt(h0, pkt);
+                        serval_status_t st = serval_decoder_add_source(dec, h0, pkt, S, SERVAL_HIGH);
+                        CHECK(st == SERVAL_OK);
+                        drain_all(total_rec);
+                        expected_rec += 2u;
+                    } else {
+                        // Solve all 3 via 3rd rolling repair!
+                        CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+                        serval_status_t st = serval_decoder_add_repair(dec, wire, frame.bytes);
+                        CHECK(st == SERVAL_OK);
+                        drain_all(total_rec);
+                        expected_rec += 3u;
+                    }
+                }
+            }
+        }
+        CHECK(total_rec == expected_rec);
+
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(dbuf);
+    }
+
+    // Part B: B = 256 contiguous 1408 B burst recovery on W = 1024 using 4 rolling + 252 Cauchy overflow repairs!
+    {
+        constexpr uint32_t W = 1024u;
+        constexpr uint32_t S = 1408u;
+        constexpr uint32_t B = 256u;
+        serval_stream_params_t params;
+        serval_decoder_limits_t lim;
+        serval_plan_t plan;
+        serval_stream_params_default(&params);
+        serval_decoder_limits_default(&lim);
+        params.window_packets = W;
+        params.max_packet_bytes = S;
+        params.framing = SERVAL_FIXED_SIZE;
+        lim.max_active_erasures = B;
+
+        CHECK(serval_plan(&params, &lim, &plan) == SERVAL_OK);
+        void* ebuf = alloc_aligned64(plan.encoder_workspace_bytes);
+        void* dbuf = alloc_aligned64(plan.decoder_workspace_bytes);
+        serval_encoder_t* enc = nullptr;
+        serval_decoder_t* dec = nullptr;
+        CHECK(serval_encoder_create(&params, SERVAL_AUTO, ebuf, plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+        CHECK(serval_decoder_create(&params, &lim, dbuf, plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+        std::vector<uint8_t> pool(static_cast<size_t>(W) * S);
+        for (uint32_t s = 0u; s < W; ++s) {
+            uint8_t* p_s = pool.data() + static_cast<size_t>(s) * S;
+            for (size_t b = 0u; b < S; ++b) {
+                p_s[b] = static_cast<uint8_t>(((s * 173u) + (b * 29u) + 11u) & 0xFFu);
+            }
+            CHECK(serval_encoder_add_source(enc, p_s, S, SERVAL_HIGH, nullptr) == SERVAL_OK);
+            if (s < 300u || s >= 300u + B) {
+                CHECK(serval_decoder_add_source(dec, s, p_s, S, SERVAL_HIGH) == SERVAL_OK);
+            }
+        }
+
+        uint8_t wire[S + 8u]{}, out[S]{};
+        serval_frame_t frame{};
+        const serval_request_t req_norm{SERVAL_NORMAL, 0u, 0u};
+        std::vector<bool> seen(B, false);
+        uint32_t rec_total = 0u;
+        auto drain = [&]() {
+            serval_packet_t rp{};
+            while (serval_decoder_pop_recovered(dec, out, S, &rp) == SERVAL_OK) {
+                CHECK(rp.seq >= 300u && rp.seq < 300u + B && rp.bytes == S);
+                const uint32_t idx = static_cast<uint32_t>(rp.seq - 300u);
+                CHECK(!seen[idx]);
+                CHECK(std::memcmp(out, pool.data() + static_cast<size_t>(rp.seq) * S, S) == 0);
+                seen[idx] = true;
+                ++rec_total;
+            }
+        };
+
+        for (uint32_t r = 0u; r < B; ++r) {
+            CHECK(serval_encoder_emit_repair(enc, &req_norm, wire, sizeof(wire), &frame) == SERVAL_OK);
+            // Verify S-11: first 4 repairs are rolling (bit63==0), 5th..256th auto-escalate to GF(2^32) Cauchy (bit63==1)!
+            CHECK(((load_be64(wire) >> 63u) != 0u) == (r >= 4u));
+            serval_status_t st = serval_decoder_add_repair(dec, wire, frame.bytes);
+            if (st == SERVAL_DRAIN) {
+                drain();
+                st = serval_decoder_add_repair(dec, wire, frame.bytes);
+            }
+            CHECK(st == SERVAL_OK);
+            drain();
+        }
+        CHECK(rec_total == B);
+
+        serval_encoder_destroy(enc);
+        serval_decoder_destroy(dec);
+        std::free(ebuf);
+        std::free(dbuf);
+    }
+    std::printf("[PASS] Unified Ring-RHS live pin relocation & B=256 contiguous 1408 B burst recovery verified\n");
+}
+
 }  // namespace
 
 int main() {
     test_mixed_rolling_cauchy_collision_counterexample();
     test_three_25hole_masks_351_pairs_and_1408b_payloads();
     test_frozen_bursts_nonprofile_windows_and_sticky_tail();
+    test_v3_unified_ring_rhs_relocation_and_b256_burst();
     std::printf("ALL FROZEN WINDOW TESTS PASSED!\n");
     return 0;
 }

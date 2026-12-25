@@ -8,12 +8,12 @@
 
 namespace serval {
 
-inline constexpr uint32_t kVersionMajor = 1u;
+inline constexpr uint32_t kVersionMajor = 3u;
 inline constexpr uint32_t kVersionMinor = 0u;
 inline constexpr uint32_t kVersionPatch = 0u;
 
 [[nodiscard]] constexpr const char* version_string() noexcept {
-    return "1.0.0";
+    return "3.0.0";
 }
 
 inline constexpr size_t kCacheLineBytes = 64u;

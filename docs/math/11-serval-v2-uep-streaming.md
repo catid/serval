@@ -1,6 +1,6 @@
 # Chapter 3: Multi-Tier Variable-Length Priority Streaming & Lossless Tail Promotion
 
-[← Ch. 2: Rolling `R4`, Cauchy Overflow, `M2-DEC` & Tiny `T32`](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 4: Lean 4 Formalization (`23` Theorems) →](10-serval-v2-formal-proofs.md)
+[← Ch. 2: Tiered CRT + Odd Moments, Cauchy Overflow, `M2-DEC` & Tiny `T32`](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 4: Lean 4 Formalization (`29` Theorems) →](10-serval-v2-formal-proofs.md)
 
 > [!NOTE]
 > **What you'll learn in this chapter:** How Serval's priority streaming regime (`SERVAL_MODE_PRIORITY` / `PRIORITY_8` / `PRIORITY_16`, $`16 \le W \le 256`$, $`1 \le S_{\max} \le 16{,}383`$) protects variable-length live video and audio without padding — combining unpadded planar watermarks, 3-turn nested Expanding-Generator-Submatrix (EGS) priority equations, Lean-proven `PriorityWidth128` ($`W \le 128`$: Row-0-XOR `64`-row projective Cauchy + `{1, z, z^2}` subgroup-coset priority banks + `0xAC` $`\mathbb{F}_{2^{16}}`$-subfield 4th mixed-scope row) and `15 x 240` ($`129 \le W \le 224`$) Row-0-XOR $`\mathbb{F}_{2^8}`$ normalized Cauchy, $`\mathbb{F}_{2^{16}}`$ Cauchy ($`W \le 256`$), automatic lossless $`\mathbb{F}_{2^8} \to \mathbb{F}_{2^{32}}`$ Cauchy promotion, exact two-stage H-first Schur RREF decoding, self-describing `20`-byte `CRC-16/CCITT`-protected framing, and strict chronological wire-budget accounting (including RTCP NACK and PLI control traffic).
@@ -110,4 +110,4 @@ charging every systematic framing byte, priority repair header byte (`20 B` in t
 
 ---
 
-[← Ch. 2: Rolling `R4`, Cauchy Overflow, `M2-DEC` & Tiny `T32`](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 4: Lean 4 Formalization (`23` Theorems) →](10-serval-v2-formal-proofs.md)
+[← Ch. 2: Tiered CRT + Odd Moments, Cauchy Overflow, `M2-DEC` & Tiny `T32`](09-serval-v2-streaming.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Code-to-Math Map](../../code_math.md) · [Ch. 4: Lean 4 Formalization (`29` Theorems) →](10-serval-v2-formal-proofs.md)

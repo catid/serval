@@ -280,6 +280,8 @@ func (e *Encoder) EmitRepair(dst []byte, request Request) (Frame, error) {
 }
 
 func dstSlicesOverlap(dsts [][]byte) bool {
+	var prevHi uintptr
+	monotonic := true
 	for i := 0; i < len(dsts); i++ {
 		di := dsts[i]
 		if len(di) == 0 {
@@ -287,6 +289,11 @@ func dstSlicesOverlap(dsts [][]byte) bool {
 		}
 		ai := uintptr(unsafe.Pointer(&di[0]))
 		bi := ai + uintptr(len(di))
+		if monotonic && ai >= prevHi {
+			prevHi = bi
+			continue
+		}
+		monotonic = false
 		for j := 0; j < i; j++ {
 			dj := dsts[j]
 			if len(dj) == 0 {
@@ -309,7 +316,7 @@ func (e *Encoder) EmitRepairBatch(dsts [][]byte, frames []Frame, request Request
 	if e == nil || e.inner == nil {
 		return 0, errBoxedInvalid
 	}
-	if len(frames) > 0 && len(frames) < len(dsts) {
+	if frames != nil && len(frames) < len(dsts) {
 		return 0, errBoxedInvalid
 	}
 	if len(dsts) == 0 {
@@ -381,6 +388,14 @@ func (e *Encoder) EmitRepairBatch(dsts [][]byte, frames []Frame, request Request
 		}
 		total += emitted
 		if st != C.SERVAL_OK {
+			if st == C.SERVAL_SIZE && frames != nil && emitted < chunk {
+				cf := cframes[emitted]
+				frames[base+emitted] = Frame{
+					End:   uint64(cf.end),
+					Bytes: int(cf.bytes),
+					Flags: uint32(cf.flags),
+				}
+			}
 			in.mu.Unlock()
 			runtime.KeepAlive(in)
 			return total, statusToError(st)

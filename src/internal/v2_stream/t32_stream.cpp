@@ -110,30 +110,30 @@ inline void bit128_xor_eq(Bit128& dst, const Bit128& src) noexcept {
     return popcount64_baseline(b.lo) + popcount64_baseline(b.hi);
 }
 
-inline void t32_scale_64b(const serval::KernelTable& kt,
+inline void t32_scale_64b(StreamIsa isa,
                           uint8_t* dst,
                           const uint8_t* src,
                           uint32_t c32,
                           bool accumulate) noexcept {
-    dispatch_tiny_scale_gf32_64b(kt.isa, dst, src, c32, accumulate);
+    dispatch_tiny_scale_gf32_64b(isa, dst, src, c32, accumulate);
 }
 
-inline void batch_matmul_gf32_64b(const serval::KernelTable& kt,
+inline void batch_matmul_gf32_64b(StreamIsa isa,
                                   uint8_t* dst,
                                   const uint8_t* const* srcs,
                                   const uint32_t* coeffs,
                                   uint32_t cnt,
                                   bool accumulate) noexcept {
-    dispatch_tiny_dot_gf32_64b(kt.isa, dst, srcs, coeffs, cnt, accumulate);
+    dispatch_tiny_dot_gf32_64b(isa, dst, srcs, coeffs, cnt, accumulate);
 }
 
-inline void batch_matmul_gf32_64b_indexed(const serval::KernelTable& kt,
+inline void batch_matmul_gf32_64b_indexed(StreamIsa isa,
                                           uint8_t* dst,
                                           const uint8_t* const* srcs,
                                           const uint8_t* z_idx,
                                           uint32_t cnt,
                                           bool accumulate) noexcept {
-    dispatch_tiny_dot_gf32_64b_indexed(kt.isa, dst, srcs, z_idx, cnt, accumulate);
+    dispatch_tiny_dot_gf32_64b_indexed(isa, dst, srcs, z_idx, cnt, accumulate);
 }
 
 [[nodiscard]] inline bool bit128_is_single_bit(const Bit128& b) noexcept {
@@ -215,21 +215,7 @@ inline void t32_pack_header(uint64_t repair_ord, uint64_t win_end, uint8_t out_h
     out_hdr[1] = static_cast<uint8_t>(win_end & 0xFFu);
 }
 
-[[nodiscard]] inline bool t32_check_header(const uint8_t hdr[2],
-                                           uint64_t repair_ord,
-                                           uint64_t newest_seq) noexcept {
-    return hdr[0] == static_cast<uint8_t>(0x80u | (repair_ord & 0x7Fu)) &&
-           hdr[1] == static_cast<uint8_t>((newest_seq + 1u) & 0xFFu);
-}
-
 // Trivial POD metadata structs (zero -Wclass-memaccess issues).
-struct alignas(16) T32EncRingTag {
-    uint64_t seq;
-    uint8_t  valid;
-    uint8_t  flag;
-    uint8_t  pad[6];
-};
-static_assert(sizeof(T32EncRingTag) == 16u && std::is_trivial_v<T32EncRingTag>);
 
 struct alignas(16) T32DecRingMeta {
     uint64_t seq;
@@ -278,7 +264,6 @@ static_assert(sizeof(T32DelivEntry) == 16u && std::is_trivial_v<T32DelivEntry>);
 struct T32EncLayout {
     size_t hdr_bytes = 0u;
     size_t ring_bodies_off = 0u;
-    size_t ring_tags_off = 0u;
     size_t total_bytes = 0u;
     uint32_t w = 64u;
     uint32_t p_phys = 64u;
@@ -329,13 +314,13 @@ struct alignas(64) T32Encoder {
     uint32_t p_phys = 64u;
 
     uint8_t*       ring_bodies = nullptr;  // p_phys * 64
-    T32EncRingTag* ring_tags = nullptr;    // p_phys * 16
 
     uint64_t base_seq = 0u;
     uint64_t t_count = 0u;
     uint64_t next_seq = 0u;
     uint64_t next_repair_ord = 0u;
     uint32_t endpoint_emits = 0u;
+    StreamIsa dispatch_isa = StreamIsa::Scalar;
     Bit128   endpoint_labels{};
     Bit128   flag_bits{};
 };
@@ -394,6 +379,7 @@ struct alignas(64) T32Decoder {
     uint64_t high_end = 0u;
     bool     has_any_event = false;
 
+    StreamIsa dispatch_isa = StreamIsa::Scalar;
     uint32_t active_body_pivots = 0u;
     uint32_t active_flag_pivots = 0u;
     uint32_t active_vars = 0u;
@@ -436,13 +422,8 @@ namespace {
     out.hdr_bytes = cur;
 
     size_t bodies_bytes = 0u;
-    size_t tags_bytes = 0u;
     if (!checked_mul_sz(static_cast<size_t>(out.p_phys), kT32BodyBytes, bodies_bytes) ||
-        !checked_mul_sz(static_cast<size_t>(out.p_phys), sizeof(T32EncRingTag), tags_bytes)) {
-        return false;
-    }
-    if (!alloc64(bodies_bytes, out.ring_bodies_off) ||
-        !alloc64(tags_bytes, out.ring_tags_off)) {
+        !alloc64(bodies_bytes, out.ring_bodies_off)) {
         return false;
     }
     out.total_bytes = cur;
@@ -714,7 +695,6 @@ inline void copy_active_flag_rows(uint64_t* dst,
 
 inline void reset_t32_enc_state(T32Encoder* enc, uint64_t session_epoch) noexcept {
     enc->opts.session_epoch = session_epoch;
-    std::memset(enc->ring_tags, 0, static_cast<size_t>(enc->p_phys) * sizeof(T32EncRingTag));
     enc->base_seq = 0u;
     enc->t_count = 0u;
     enc->next_seq = 0u;
@@ -1698,10 +1678,10 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
                             }
                             std::memcpy(dec->stage_body_rhs, body, kT32BodyBytes);
                             if (p_known_cnt > 0u) {
-                                batch_matmul_gf32_64b_indexed(*dec->kt, dec->stage_body_rhs, p_known_srcs, p_known_z, p_known_cnt, true);
+                                batch_matmul_gf32_64b_indexed(dec->dispatch_isa, dec->stage_body_rhs, p_known_srcs, p_known_z, p_known_cnt, true);
                             }
                             const uint32_t inv_p = kT32ShiftT ^ static_cast<uint32_t>(sole_z);
-                            t32_scale_64b(*dec->kt, dec->stage_body_rhs, dec->stage_body_rhs, inv_p, false);
+                            t32_scale_64b(dec->dispatch_isa, dec->stage_body_rhs, dec->stage_body_rhs, inv_p, false);
                             size_t pkt_len = 0u;
                             if (!t32_decode_body_for_dec(dec, dec->stage_body_rhs, fval, pkt_len)) {
                                 ++dec->stats.inconsistent_rejected;
@@ -1751,7 +1731,7 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             }
             std::memcpy(dec->stage_body_rhs, body, kT32BodyBytes);
             if (known_cnt > 0u) {
-                batch_matmul_gf32_64b_indexed(*dec->kt, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
+                batch_matmul_gf32_64b_indexed(dec->dispatch_isa, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
             }
             if (!bytes_all_zero_64(dec->stage_body_rhs)) {
                 ++dec->stats.inconsistent_rejected;
@@ -1790,10 +1770,10 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
         }
         std::memcpy(dec->stage_body_rhs, body, kT32BodyBytes);
         if (known_cnt > 0u) {
-            batch_matmul_gf32_64b_indexed(*dec->kt, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
+            batch_matmul_gf32_64b_indexed(dec->dispatch_isa, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
         }
         const uint32_t inv_p = kT32ShiftT ^ static_cast<uint32_t>(min_body_z);
-        t32_scale_64b(*dec->kt, dec->stage_body_rhs, dec->stage_body_rhs, inv_p, false);
+        t32_scale_64b(dec->dispatch_isa, dec->stage_body_rhs, dec->stage_body_rhs, inv_p, false);
         size_t pkt_len = 0u;
         if (!t32_decode_body_for_dec(dec, dec->stage_body_rhs, fval, pkt_len)) {
             ++dec->stats.inconsistent_rejected;
@@ -1839,7 +1819,7 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
     // Apply all known-packet contributions in ONE indexed matmul_gf32 call!
     std::memcpy(dec->stage_body_rhs, body, kT32BodyBytes);
     if (known_cnt > 0u) {
-        batch_matmul_gf32_64b_indexed(*dec->kt, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
+        batch_matmul_gf32_64b_indexed(dec->dispatch_isa, dec->stage_body_rhs, known_srcs, known_z, known_cnt, true);
     }
 
     // Hoist GF(2^16) log/exp table reference once for all scalar GF(2^32) ops in this repair.
@@ -1878,12 +1858,12 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             red_facs[red_cnt] = fac;
             ++total_red;
             if (++red_cnt == 32u) {
-                batch_matmul_gf32_64b(*dec->kt, dec->stage_body_rhs, red_srcs, red_facs, red_cnt, true);
+                batch_matmul_gf32_64b(dec->dispatch_isa, dec->stage_body_rhs, red_srcs, red_facs, red_cnt, true);
                 red_cnt = 0u;
             }
         }
         if (red_cnt > 0u) {
-            batch_matmul_gf32_64b(*dec->kt, dec->stage_body_rhs, red_srcs, red_facs, red_cnt, true);
+            batch_matmul_gf32_64b(dec->dispatch_isa, dec->stage_body_rhs, red_srcs, red_facs, red_cnt, true);
         }
     }
 
@@ -1931,7 +1911,7 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
             dec->stage_body_row[v] =
                 (v == p_body) ? 1u : serval::gf32_mul_log_with_tables(dec->stage_body_row[v], inv_p, tbl16);
         }
-        t32_scale_64b(*dec->kt, dec->stage_body_rhs, dec->stage_body_rhs, inv_p, false);
+        t32_scale_64b(dec->dispatch_isa, dec->stage_body_rhs, dec->stage_body_rhs, inv_p, false);
     }
 
     // 4. 8-Equation GF(2) Flag Reduction Preflight on stage_flag_mat (sparse active copy, NON-MUTATING!).
@@ -2178,7 +2158,7 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
                     pub_cache_valid = false;
                 }
                 std::memcpy(dst_pre, dec_body_rhs(dec, pr), kT32BodyBytes);
-                t32_scale_64b(*dec->kt, dst_pre, dec->stage_body_rhs, fac, true);
+                t32_scale_64b(dec->dispatch_isa, dst_pre, dec->stage_body_rhs, fac, true);
                 if (pre_cnt < 4u) {
                     pre_row[pre_cnt++] = pr;
                 }
@@ -2377,7 +2357,7 @@ serval_status_t ingest_t32_repair_core(T32Decoder* dec,
                 }
             }
             if (!used_pre) {
-                t32_scale_64b(*dec->kt, dec_body_rhs(dec, r), dec->stage_body_rhs, fac, true);
+                t32_scale_64b(dec->dispatch_isa, dec_body_rhs(dec, r), dec->stage_body_rhs, fac, true);
             }
         }
     }
@@ -2555,13 +2535,13 @@ serval_status_t t32_encoder_create(const InternalStreamOptions* opts,
     enc->magic = kT32EncMagicTag;
     enc->opts = *opts;
     enc->kt = kt;
+    enc->dispatch_isa = resolve_stream_isa(kt->isa);
     enc->workspace_base = workspace;
     enc->workspace_bytes = workspace_bytes;
     enc->w = layout.w;
     enc->p_phys = layout.p_phys;
     enc->ring_bodies = start_trivial_array<uint8_t>(
         base + layout.ring_bodies_off, static_cast<size_t>(layout.p_phys) * kT32BodyBytes);
-    enc->ring_tags = start_trivial_array<T32EncRingTag>(base + layout.ring_tags_off, layout.p_phys);
 
     reset_t32_enc_state(enc, opts->session_epoch);
     *out_enc = enc;
@@ -2631,9 +2611,6 @@ serval_status_t t32_encoder_add_source(T32Encoder* enc,
                          enc->ring_bodies + static_cast<size_t>(phys) * kT32BodyBytes, flag)) {
         return SERVAL_STATUS_INVALID_ARGUMENT;
     }
-    enc->ring_tags[phys].seq = seq;
-    enc->ring_tags[phys].valid = 1u;
-    enc->ring_tags[phys].flag = flag;
     bit128_set_val(enc->flag_bits, phys, flag);
 
     ++enc->t_count;
@@ -2702,17 +2679,17 @@ serval_status_t t32_encoder_emit_repair_core(T32Encoder* enc,
     } else {
         uint32_t phys = static_cast<uint32_t>(win_lo & static_cast<uint64_t>(enc->p_phys - 1u));
         const uint32_t w_mask = enc->p_phys - 1u;
-        const T32EncRingTag* const tags = enc->ring_tags;
         for (uint32_t i = 0u; i < cnt; ++i) {
             const uint32_t z = (lbl ^ phys) & 127u;
             srcs[i] = enc->ring_bodies + static_cast<size_t>(phys) * kT32BodyBytes;
             z_idx[i] = static_cast<uint8_t>(z);
-            const uint8_t fmask = static_cast<uint8_t>(-static_cast<int8_t>(tags[phys].flag));
+            const uint8_t fbit = bit128_test(enc->flag_bits, phys) ? 1u : 0u;
+            const uint8_t fmask = static_cast<uint8_t>(-static_cast<int8_t>(fbit));
             marker = static_cast<uint8_t>(marker ^ (kTinyTables.marker_inv_gf8[z] & fmask));
             phys = (phys + 1u) & w_mask;
         }
     }
-    batch_matmul_gf32_64b_indexed(*enc->kt, out_wire + 2u, srcs, z_idx, cnt, /*accumulate=*/false);
+    batch_matmul_gf32_64b_indexed(enc->dispatch_isa, out_wire + 2u, srcs, z_idx, cnt, /*accumulate=*/false);
     out_wire[66] = marker;
     bit128_set(enc->endpoint_labels, lbl);
     ++enc->endpoint_emits;
@@ -2777,10 +2754,6 @@ serval_status_t t32_encoder_emit_next_repair(T32Encoder* enc,
         return t32_encoder_emit_repair(enc, ord, out_wire, out_cap, out_written);
     }
     return t32_encoder_emit_repair_core(enc, ord, out_wire, out_cap, out_written);
-}
-
-uint64_t t32_encoder_source_count(const T32Encoder* enc) noexcept {
-    return (enc != nullptr && enc->magic == kT32EncMagicTag) ? enc->t_count : 0u;
 }
 
 // ============================================================================
@@ -2853,6 +2826,7 @@ serval_status_t t32_decoder_create(const InternalStreamOptions* opts,
     dec->magic = kT32DecMagicTag;
     dec->opts = *opts;
     dec->kt = kt;
+    dec->dispatch_isa = resolve_stream_isa(kt->isa);
     dec->workspace_base = workspace;
     dec->workspace_bytes = workspace_bytes;
     dec->w = layout.w;
@@ -3058,7 +3032,7 @@ serval_status_t t32_decoder_add_source(T32Decoder* dec,
                             ? 1u
                             : serval::gf32_mul_log(dec->stage_body_row[col], inv_u);
                 }
-                t32_scale_64b(*dec->kt, dec->stage_body_rhs, dec->stage_body_rhs, inv_u, false);
+                t32_scale_64b(dec->dispatch_isa, dec->stage_body_rhs, dec->stage_body_rhs, inv_u, false);
 
                 if (bit128_is_single_bit(stage_body_mask)) {
                     bit128_set(post_body_solved, new_piv_u);
@@ -3152,14 +3126,14 @@ serval_status_t t32_decoder_add_source(T32Decoder* dec,
                         const uint16_t pr = dec->var_meta[w_i].body_piv_row;
                         const uint32_t fac = dec_body_row(dec, pr)[new_piv_u];
                         std::memcpy(dec->stage_body_tmp, dec_body_rhs(dec, pr), kT32BodyBytes);
-                        t32_scale_64b(*dec->kt, dec->stage_body_tmp, dec->stage_body_rhs, fac, true);
+                        t32_scale_64b(dec->dispatch_isa, dec->stage_body_tmp, dec->stage_body_rhs, fac, true);
                         cand_body = dec->stage_body_tmp;
                     }
                 } else {
                     const uint16_t pr = dec->var_meta[w_i].body_piv_row;
                     const uint32_t fac = dec_body_row(dec, pr)[v];
                     std::memcpy(dec->stage_body_tmp, dec_body_rhs(dec, pr), kT32BodyBytes);
-                    t32_scale_64b(*dec->kt, dec->stage_body_tmp, body, fac, true);
+                    t32_scale_64b(dec->dispatch_isa, dec->stage_body_tmp, body, fac, true);
                     cand_body = dec->stage_body_tmp;
                 }
 
@@ -3255,7 +3229,7 @@ serval_status_t t32_decoder_add_source(T32Decoder* dec,
                         bit128_set_val(rmask, col, nv != 0u ? 1u : 0u);
                     }
                     store_flag_row(dec->body_row_mask, dec->flag_row_words, r, rmask);
-                    t32_scale_64b(*dec->kt, dec_body_rhs(dec, r), dec->stage_body_rhs, fac, true);
+                    t32_scale_64b(dec->dispatch_isa, dec_body_rhs(dec, r), dec->stage_body_rhs, fac, true);
                 }
             }
         } else {
@@ -3272,7 +3246,7 @@ serval_status_t t32_decoder_add_source(T32Decoder* dec,
                 prow[v] = 0u;
                 bit128_clear(rmask, v);
                 store_flag_row(dec->body_row_mask, dec->flag_row_words, r, rmask);
-                t32_scale_64b(*dec->kt, dec_body_rhs(dec, r), body, fac, true);
+                t32_scale_64b(dec->dispatch_isa, dec_body_rhs(dec, r), body, fac, true);
             }
         }
 
@@ -3322,41 +3296,6 @@ serval_status_t t32_decoder_add_source(T32Decoder* dec,
     t32_auto_project_post_commit(dec);
     replay_t32_deferred(dec);
     return SERVAL_STATUS_OK;
-}
-
-serval_status_t t32_decoder_add_repair(T32Decoder* dec,
-                                       uint64_t repair_ord,
-                                       uint64_t newest_seq,
-                                       const uint8_t* wire_data,
-                                       size_t wire_bytes) noexcept {
-    if (dec == nullptr || dec->magic != kT32DecMagicTag ||
-        wire_data == nullptr ||
-        repair_ord == std::numeric_limits<uint64_t>::max() ||
-        newest_seq == std::numeric_limits<uint64_t>::max()) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-    if (wire_bytes != kT32WireBytes) {
-        return SERVAL_STATUS_INVALID_SIZE;
-    }
-    ByteSpan sp_ws{}, sp_in{};
-    if (!make_span(dec->workspace_base, dec->workspace_bytes, sp_ws) ||
-        !make_span(wire_data, wire_bytes, sp_in) ||
-        spans_overlap(sp_ws, sp_in)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-
-    // Cross-check compact 2 B BE header against caller-authenticated absolute (repair_ord, newest_seq)!
-    if (!t32_check_header(wire_data, repair_ord, newest_seq)) {
-        return SERVAL_STATUS_INVALID_ARGUMENT;
-    }
-
-    bool deferred = false;
-    const serval_status_t st = ingest_t32_repair_core(
-        dec, repair_ord, newest_seq, wire_data + 2u, wire_data[66], true, &deferred);
-    if (st == SERVAL_STATUS_OK && !deferred) {
-        replay_t32_deferred(dec);
-    }
-    return st;
 }
 
 namespace {
@@ -3621,7 +3560,7 @@ uint32_t project_t32_before(T32Decoder* dec, uint64_t expire_floor) noexcept {
                                            : serval::gf32_mul_log(sel_row[col], inv_c);
                     }
                 }
-                t32_scale_64b(*dec->kt, dec_body_rhs(dec, p_sel), dec_body_rhs(dec, p_sel), inv_c, false);
+                t32_scale_64b(dec->dispatch_isa, dec_body_rhs(dec, p_sel), dec_body_rhs(dec, p_sel), inv_c, false);
 
                 Bit128 sel_free = sel_mask;
                 bit128_clear(sel_free, v_exp);
@@ -3648,7 +3587,7 @@ uint32_t project_t32_before(T32Decoder* dec, uint64_t expire_floor) noexcept {
                         bit128_set_val(qmask, col, nv != 0u ? 1u : 0u);
                     }
                     store_flag_row(dec->body_row_mask, dec->flag_row_words, q, qmask);
-                    t32_scale_64b(*dec->kt, dec_body_rhs(dec, q), dec_body_rhs(dec, p_sel), fac, true);
+                    t32_scale_64b(dec->dispatch_isa, dec_body_rhs(dec, q), dec_body_rhs(dec, p_sel), fac, true);
                 }
 
                 // Drop p_sel; v_psel transitions back to Free in body_mat!
@@ -3769,17 +3708,5 @@ uint32_t project_t32_before(T32Decoder* dec, uint64_t expire_floor) noexcept {
 }
 
 }  // namespace
-
-uint32_t t32_decoder_project_expired(T32Decoder* dec) noexcept {
-    if (dec == nullptr || dec->magic != kT32DecMagicTag || !dec->has_any_event ||
-        dec->deliv_count > 0u) {
-        return 0u;
-    }
-    const uint64_t floor_span = static_cast<uint64_t>(dec->ring_cap);
-    if (dec->high_end <= floor_span) {
-        return 0u;
-    }
-    return project_t32_before(dec, dec->high_end - floor_span);
-}
 
 }  // namespace serval::v2::stream

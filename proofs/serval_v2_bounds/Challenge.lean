@@ -17,7 +17,7 @@ public section
 /-!
 # Serval Streaming Erasure-Coding Bounds and Algebraic Nonsingularity Theorems
 
-Human-auditable statement surface (`Challenge.lean`, `23` theorems across four
+Human-auditable statement surface (`Challenge.lean`, `29` theorems across five
 pillars) for the `Serval` causal sliding-window streaming erasure-coding
 architecture:
 
@@ -49,6 +49,15 @@ architecture:
    width `2^(m - 1)` (making width `128` over `GF(256)` sharp), and strict `+1`
    rank increment of one promoted `GF(2^32)` scoped tail row on any `GF(2^8)`
    nullvector supported on `≤ 4` scoped unknowns.
+5. **Tiered Pure-XOR CRT-Bucket, Odd-Moment & `GF(2^32)` Cauchy Bounds (`CrtBucketBounds`, `6` theorems):**
+   Pairwise coprimality and CRT bijection for `(2k - 1, 2k, 2k + 1)` (`k ≥ 1`),
+   three-bank characteristic-`2` rank ceiling `≤ m0 + m1 + m2 - 2` and lossless
+   `(M - 2)`-slot parity fold, bare-CRT singularity on `T_4(2k) = (0, k(2k - 1),
+   k(2k + 1), 4k^2)`, odd-functional `u = 1` nonzero guard (`1 + 1 + 1 = 1 ≠ 0`),
+   Frobenius even-power zero-sum trap vs cubic `y_0^3 + y_1^3 + y_2^3 + y_3^3 =
+   (y_0 + y_1)(y_0 + y_2)(y_1 + y_2) ≠ 0` cure, and `crtOddMom4Coeff` rank-`4`
+   restoration with a concrete `GF(2^16) ↪ GF(2^32)` `(15, 16, 17)` + `64 × 64`
+   top-bit Cauchy overflow witness.
 -/
 
 open scoped BigOperators Matrix Polynomial
@@ -735,6 +744,171 @@ theorem promoted_gf32_scoped_tail_row_rank_increment
     dotProduct r_prom w_L ≠ 0 ∧
     (augmentScopedRowMatrix M_prev τ y isScoped).rank =
       (M_prev.map (algebraMap K L)).rank + 1 := by
+  sorry
+
+/-! ## 5. Tiered Pure-XOR CRT-Bucket, Odd-Power Moment & `GF(2^32)` Cauchy Bounds -/
+
+/-- Three-bank CRT residue map `s ↦ (s % m0, s % m1, s % m2)` for positive bank sizes. -/
+@[expose] def crtResidueTriple (m0 m1 m2 : ℕ) (hm0 : 0 < m0) (hm1 : 0 < m1) (hm2 : 0 < m2)
+    (s : ℕ) : Fin m0 × Fin m1 × Fin m2 :=
+  (⟨s % m0, Nat.mod_lt s hm0⟩,
+   ⟨s % m1, Nat.mod_lt s hm1⟩,
+   ⟨s % m2, Nat.mod_lt s hm2⟩)
+
+/-- Three-bank pure-XOR CRT bucket-incidence matrix `H ∈ R^((m0 + m1 + m2) × E)` placing `1` at
+`s % m0` in Bank 0, `m0 + (s % m1)` in Bank 1, and `m0 + m1 + (s % m2)` in Bank 2. -/
+@[expose] def crtIncidenceMatrix {R : Type*} [Semiring R]
+    (m0 m1 m2 : ℕ) {E : ℕ} (sSeq : Fin E → ℕ) :
+    Matrix (Fin (m0 + m1 + m2)) (Fin E) R :=
+  Matrix.of fun row u =>
+    let s := sSeq u
+    if row.1 < m0 then
+      if row.1 = s % m0 then 1 else 0
+    else if row.1 < m0 + m1 then
+      if row.1 - m0 = s % m1 then 1 else 0
+    else
+      if row.1 - (m0 + m1) = s % m2 then 1 else 0
+
+/-- Bare three-bank CRT repair coefficient `w0 (s % m0) + w1 (s % m1) + w2 (s % m2)`. -/
+@[expose] def crtBareCoeff {R : Type*} [AddCommMonoid R]
+    (m0 m1 m2 : ℕ) (w0 w1 w2 : ℕ → R) (s : ℕ) : R :=
+  w0 (s % m0) + w1 (s % m1) + w2 (s % m2)
+
+/-- `Serval v3` rolling repair coefficient combining three-bank CRT bucket parity with the four
+odd-power moments `{y_s^1, y_s^3, y_s^5, y_s^7}` (`y_s ≠ 0`). -/
+@[expose] def crtOddMom4Coeff {K : Type*} [CommRing K]
+    (m0 m1 m2 : ℕ) (w0 w1 w2 : ℕ → K) (wm : Fin 4 → K) (y : ℕ → K) (s : ℕ) : K :=
+  crtBareCoeff m0 m1 m2 w0 w1 w2 s +
+    wm 0 * (y s) ^ 1 + wm 1 * (y s) ^ 3 + wm 2 * (y s) ^ 5 + wm 3 * (y s) ^ 7
+
+/-- Canonical 4-packet bare-CRT stopping set `T_4(2k) = (0, k(2k - 1), k(2k + 1), 4k^2)` for
+`(2k - 1, 2k, 2k + 1)` (yielding `(0, 120, 136, 256)` at `k = 8` for `(15, 16, 17)`). -/
+@[expose] def crtBest4Seq (k : ℕ) : Fin 4 → ℕ :=
+  ![0, k * (2 * k - 1), k * (2 * k + 1), 4 * k * k]
+
+/-- **Universal `(2k - 1, 2k, 2k + 1)` Coprimality & CRT Bijection (`k ≥ 1`):**
+Every consecutive centered triple `(2k - 1, 2k, 2k + 1)` — including Tier 0 `(15, 16, 17)` (`k = 8`),
+Tier 1 `(63, 64, 65)` (`k = 32`), and Tier 2 `(127, 128, 129)` (`k = 64`) — is pairwise coprime and
+maps `Fin ((2k - 1)(2k)(2k + 1))` bijectively onto `Fin (2k - 1) × Fin (2k) × Fin (2k + 1)`. -/
+theorem crt_tiered_triple_coprime_and_bijective (k : ℕ) (hk : 1 ≤ k) :
+    let m0 := 2 * k - 1
+    let m1 := 2 * k
+    let m2 := 2 * k + 1
+    Nat.Coprime m0 m1 ∧
+    Nat.Coprime m1 m2 ∧
+    Nat.Coprime m0 m2 ∧
+    Function.Bijective
+      (fun s : Fin (m0 * m1 * m2) =>
+        crtResidueTriple m0 m1 m2
+          (Nat.sub_pos_of_lt (Nat.mul_le_mul_left 2 hk))
+          (Nat.mul_pos Nat.zero_lt_two hk)
+          (Nat.succ_pos (2 * k)) s.1) := by
+  sorry
+
+/-- **Three-Bank Characteristic-2 `M - 2` Rank Ceiling & Lossless `(M - 2)`-Slot Parity Fold:**
+Over any characteristic-2 field `F`, two independent cross-bank parity relations bound the rank of
+every bare CRT incidence matrix `H` and weighted repair matrix `W_rep * H` by `m0 + m1 + m2 - 2`,
+and folding the redundant terminal buckets `m1 - 1` and `m2 - 1` into Bank 0 preserves every repair
+coefficient `crtBareCoeff` bit-identically with `w1' (m1 - 1) = 0` and `w2' (m2 - 1) = 0`. -/
+theorem crt_three_bank_rank_le_and_parity_fold
+    {F : Type*} [Field F] [CharP F 2]
+    (m0 m1 m2 : ℕ) (hm0 : 1 ≤ m0) (hm1 : 1 ≤ m1) (hm2 : 1 ≤ m2) :
+    (∀ {R E : ℕ} (sSeq : Fin E → ℕ)
+      (W_rep : Matrix (Fin R) (Fin (m0 + m1 + m2)) F),
+      (crtIncidenceMatrix (R := F) m0 m1 m2 sSeq).rank ≤ m0 + m1 + m2 - 2 ∧
+      (W_rep * crtIncidenceMatrix (R := F) m0 m1 m2 sSeq).rank ≤ m0 + m1 + m2 - 2) ∧
+    (∀ (w0 w1 w2 : ℕ → F) (s : ℕ),
+      let w0' : ℕ → F := fun i => w0 i + w1 (m1 - 1) + w2 (m2 - 1)
+      let w1' : ℕ → F := fun j => if j = m1 - 1 then 0 else w1 j + w1 (m1 - 1)
+      let w2' : ℕ → F := fun k => if k = m2 - 1 then 0 else w2 k + w2 (m2 - 1)
+      w1' (m1 - 1) = 0 ∧
+      w2' (m2 - 1) = 0 ∧
+      crtBareCoeff m0 m1 m2 w0' w1' w2' s = crtBareCoeff m0 m1 m2 w0 w1 w2 s) := by
+  sorry
+
+/-- **Bare-CRT Stopping-Set Singularity on `T_4(2k) = (0, k(2k - 1), k(2k + 1), 4k^2)`:**
+For every `k ≥ 1`, `crtBest4Seq k` is strictly increasing, lies in the characteristic-2 right kernel
+of `crtIncidenceMatrix (2k - 1) (2k) (2k + 1)` against `(1, 1, 1, 1)`, and forces `det = 0` on every
+`4 × 4` bare-CRT repair matrix regardless of per-bucket weights `(w0, w1, w2)`. -/
+theorem crt_best4_kernel_singular_without_moments
+    {F : Type*} [Field F] [CharP F 2] (k : ℕ) (hk : 1 ≤ k) :
+    let m0 := 2 * k - 1
+    let m1 := 2 * k
+    let m2 := 2 * k + 1
+    crtBest4Seq k 0 < crtBest4Seq k 1 ∧
+    crtBest4Seq k 1 < crtBest4Seq k 2 ∧
+    crtBest4Seq k 2 < crtBest4Seq k 3 ∧
+    (crtIncidenceMatrix (R := F) m0 m1 m2 (crtBest4Seq k)).mulVec (fun _ => 1) = 0 ∧
+    (∀ (w0 w1 w2 : Fin 4 → ℕ → F),
+      (Matrix.of fun r u => crtBareCoeff m0 m1 m2 (w0 r) (w1 r) (w2 r) (crtBest4Seq k u)).det = 0) := by
+  sorry
+
+/-- **Rotating Odd-Functional Three-Bank `u = 1` Nonzero Guard (`1 + 1 + 1 = 1 ≠ 0`):**
+Whenever an additive functional `φ : V →+ K` into a nontrivial characteristic-2 ring `K` (e.g. `GF(2)`)
+evaluates to `1` on each active bank weight `w_b (s % m_b)`, `φ(c) = 1 + 1 + 1 = 1 ≠ 0` in `K`
+and therefore `crtBareCoeff m0 m1 m2 w0 w1 w2 s ≠ 0`, eliminating single-erasure zero coefficients. -/
+theorem crt_odd_functional_three_bank_nonzero_guard
+    {V K : Type*} [AddCommMonoid V] [Ring K] [CharP K 2] [Nontrivial K]
+    (φ : V →+ K)
+    (m0 m1 m2 : ℕ) (w0 w1 w2 : ℕ → V) (s : ℕ)
+    (h0 : φ (w0 (s % m0)) = 1)
+    (h1 : φ (w1 (s % m1)) = 1)
+    (h2 : φ (w2 (s % m2)) = 1) :
+    φ (crtBareCoeff m0 m1 m2 w0 w1 w2 s) = 1 ∧
+    crtBareCoeff m0 m1 m2 w0 w1 w2 s ≠ 0 := by
+  sorry
+
+/-- **Characteristic-2 Frobenius Even-Power Trap & Cubic Odd-Moment Cure on 4-Tuples:**
+Over any characteristic-2 field `K`, every `2^r`-th power moment vanishes identically whenever
+`∑_{i ∈ S} y_i = 0`, whereas for any `4` distinct coordinates `y : Fin 4 → K` with
+`y_0 + y_1 + y_2 + y_3 = 0`, `y_0^3 + y_1^3 + y_2^3 + y_3^3 = (y_0 + y_1)(y_0 + y_2)(y_1 + y_2) ≠ 0`,
+so `{y^1, y^3}` never simultaneously vanishes on `(1, 1, 1, 1)`. -/
+theorem odd_power_moments_frobenius_trap_and_best4_cure
+    {K : Type*} [Field K] [CharP K 2] :
+    (∀ {ι : Type} (S : Finset ι) (y : ι → K) (r : ℕ),
+      (∑ i ∈ S, y i) = 0 → (∑ i ∈ S, (y i) ^ (2 ^ r)) = 0) ∧
+    (∀ (y : Fin 4 → K), Function.Injective y →
+      ((y 0 + y 1 + y 2 + y 3 = 0 →
+        y 0 ^ 3 + y 1 ^ 3 + y 2 ^ 3 + y 3 ^ 3 =
+          (y 0 + y 1) * (y 0 + y 2) * (y 1 + y 2) ∧
+        y 0 ^ 3 + y 1 ^ 3 + y 2 ^ 3 + y 3 ^ 3 ≠ 0) ∧
+       ((∑ i : Fin 4, (y i) ^ 1) ≠ 0 ∨ (∑ i : Fin 4, (y i) ^ 3) ≠ 0))) := by
+  sorry
+
+/-- **Odd-Moment `T_4(2k)` Rank-4 Restoration & `GF(2^16) ↪ GF(2^32)` CRT + Cauchy Overflow Witness:**
+Combining three-bank CRT buckets with `{y_s^1, y_s^3, y_s^5, y_s^7}` (`crtOddMom4Coeff`) restores
+full rank `4` (`det ≠ 0`) on `T_4(2k)` (`k ≥ 2`) for any distinct coordinates `y`, instantiated over
+`|K| = 65536`, `|L_ext| = 2^32` with `4096` distinct nonzero `GF(2^16)` coordinates solving
+`T_4(16) = (0, 120, 136, 256)` on `(15, 16, 17)` while guaranteeing `det ≠ 0` on every `64 × 64`
+`GF(2^32)` top-bit Cauchy overflow submatrix across `s < 4096`. -/
+theorem crt_odd_moments_cure_best4_and_gf32_cauchy_witness :
+    (∀ {K : Type} [Field K] [CharP K 2] (k : ℕ), 2 ≤ k →
+      ∀ (y : ℕ → K), Function.Injective (fun u : Fin 4 => y (crtBest4Seq k u)) →
+      ∃ (w0 w1 w2 : Fin 4 → ℕ → K) (wm : Fin 4 → Fin 4 → K),
+        let M : Matrix (Fin 4) (Fin 4) K := Matrix.of fun r u =>
+          crtOddMom4Coeff (2 * k - 1) (2 * k) (2 * k + 1)
+            (w0 r) (w1 r) (w2 r) (wm r) y (crtBest4Seq k u)
+        M.det ≠ 0 ∧ M.rank = 4) ∧
+    (∃ (K L_ext : Type) (_ : Field K) (_ : Fintype K) (_ : CharP K 2)
+      (_ : Field L_ext) (_ : Fintype L_ext) (_ : CharP L_ext 2) (_ : Algebra K L_ext)
+      (τ : L_ext) (y : ℕ → K)
+      (w0 w1 w2 : Fin 4 → ℕ → K) (wm : Fin 4 → Fin 4 → K)
+      (rowOff : Fin 64 → K),
+      Fintype.card K = 65536 ∧
+      Fintype.card L_ext = 4294967296 ∧
+      τ ∉ Set.range (algebraMap K L_ext) ∧
+      (∀ s < 4096, y s ≠ 0) ∧
+      (∀ {a b : ℕ}, a < 4096 → b < 4096 → y a = y b → a = b) ∧
+      (∀ (bw0 bw1 bw2 : Fin 4 → ℕ → K),
+        (Matrix.of fun r u =>
+          crtBareCoeff 15 16 17 (bw0 r) (bw1 r) (bw2 r) (crtBest4Seq 8 u)).det = 0) ∧
+      (Matrix.of fun r u =>
+        crtOddMom4Coeff 15 16 17 (w0 r) (w1 r) (w2 r) (wm r) y (crtBest4Seq 8 u)).det ≠ 0 ∧
+      Function.Injective rowOff ∧
+      (∀ (sSeq : Fin 64 → ℕ), Function.Injective sSeq → (∀ u : Fin 64, sSeq u < 4096) →
+        (topBitCauchyMatrix τ
+          (fun i : Fin 64 => algebraMap K L_ext (rowOff i))
+          (fun u : Fin 64 => algebraMap K L_ext (y (sSeq u)))).det ≠ 0)) := by
   sorry
 
 end ServalV2Bounds

@@ -13,7 +13,7 @@ from serval.stream import _USE_FAST_CPYTHON_PYBUF, _PinnedBuffer
 
 
 def test_introspection() -> None:
-    assert serval.version() == "1.0.0"
+    assert serval.version() == "3.0.0"
     assert serval.isa_supported(serval.ISA.AUTO)
     assert serval.isa_supported(serval.ISA.SCALAR)
     assert serval.isa_supported(serval.active_isa())
@@ -462,3 +462,23 @@ def test_header_enum_status_and_abi_parity() -> None:
         assert int(pr) == vals[f"SERVAL_{pr.name}"]
     for sc in serval.Scope:
         assert int(sc) == vals[f"SERVAL_{sc.name}"]
+
+
+
+def test_sv_bug_11_non_buffer_raises_type_error() -> None:
+    from serval.stream import _PinnedBuffer
+
+    for force_fb in (False, True):
+        try:
+            _PinnedBuffer(123, writable=False, force_fallback=force_fb)
+            raise AssertionError(f"expected TypeError for force_fallback={force_fb}")
+        except TypeError:
+            pass
+
+    params = serval.StreamParams(window_packets=16, max_packet_bytes=64)
+    with serval.Encoder(params) as enc:
+        try:
+            enc.add_source(123)  # type: ignore[arg-type]
+            raise AssertionError("expected TypeError for enc.add_source(123)")
+        except TypeError:
+            pass

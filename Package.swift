@@ -34,6 +34,7 @@ let package = Package(
                 "src/serval_c.cpp",
                 "src/internal/kernels/kernels_neon.cpp",
                 "src/internal/v2_stream/v2_stream_neon.cpp",
+                "src/internal/kernels/arm64_pmull/kernels_neon_pmull.cpp",
                 "src/internal/kernels/kernels_neon_sha3.cpp",
                 "src/internal/v2_stream/v2_stream_neon_sha3.cpp",
             ],

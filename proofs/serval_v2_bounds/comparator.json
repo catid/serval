@@ -24,7 +24,13 @@
     "ServalV2Bounds.r4_cauchy_overflow_restores_full_rank",
     "ServalV2Bounds.priority_gf256_width128_admissible_minors_nonsingular",
     "ServalV2Bounds.priority_two_all_one_scoped_width_le_half_card",
-    "ServalV2Bounds.promoted_gf32_scoped_tail_row_rank_increment"
+    "ServalV2Bounds.promoted_gf32_scoped_tail_row_rank_increment",
+    "ServalV2Bounds.crt_tiered_triple_coprime_and_bijective",
+    "ServalV2Bounds.crt_three_bank_rank_le_and_parity_fold",
+    "ServalV2Bounds.crt_best4_kernel_singular_without_moments",
+    "ServalV2Bounds.crt_odd_functional_three_bank_nonzero_guard",
+    "ServalV2Bounds.odd_power_moments_frobenius_trap_and_best4_cure",
+    "ServalV2Bounds.crt_odd_moments_cure_best4_and_gf32_cauchy_witness"
   ],
   "definition_names": [],
   "permitted_axioms": [

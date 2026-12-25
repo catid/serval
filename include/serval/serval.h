@@ -293,7 +293,7 @@ static inline SERVAL_MAYBE_UNUSED void serval_decoder_limits_default(serval_deco
 
 /* Introspection (4) */
 
-/* Return semantic library version string ("1.0.0"). */
+/* Return semantic library version string ("3.0.0"). */
 SERVAL_API const char *SERVAL_CALL serval_version(void);
 
 /* Return human-readable constant name for any serval_status_t value. */
@@ -363,7 +363,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
 
 /*
  * Emit up to `count` self-describing repair packets into scatter-gather `dst_spans[0..count)`
- * (using multi-row GEMM batching on Cauchy/tail bursts). `out_frames` may be NULL if metadata is unneeded.
+ * (using strip-mined L1D Cauchy/tail batching on General bursts). `out_frames` may be NULL if metadata is unneeded.
  * Writes the number of emitted frames (`0..count`) to `*out_emitted`.
  */
 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(

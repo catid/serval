@@ -199,6 +199,10 @@ struct ResolvedConfig {
     const uint32_t s_max = (params.max_packet_bytes == 0u) ? 1408u : params.max_packet_bytes;
     const uint32_t fixed_sz = (params.framing == SERVAL_FIXED_SIZE) ? 1u : 0u;
 
+    const uint32_t raw_u = (limits != nullptr) ? limits->max_active_erasures : 0u;
+    const uint32_t raw_j = (limits != nullptr) ? limits->reorder_packets : 0u;
+    const uint32_t raw_q = (limits != nullptr) ? limits->pending_repairs : 0u;
+
     serval_mode_t eff_mode = params.mode;
     if (eff_mode == SERVAL_MODE_AUTO) {
         eff_mode = (s_max <= 64u && w <= 128u) ? SERVAL_MODE_TINY : SERVAL_MODE_GENERAL;
@@ -206,7 +210,13 @@ struct ResolvedConfig {
         if (w < 16u || w > 256u) {
             return SERVAL_INVALID;
         }
-        eff_mode = (w <= 176u) ? SERVAL_MODE_PRIORITY_8 : SERVAL_MODE_PRIORITY_16;
+        const uint32_t q_auto = resolve_limit_with_zero_default(raw_q, 0u);
+        if (q_auto > 64u) {
+            return SERVAL_INVALID;
+        }
+        eff_mode = (w <= 176u && (w + 2u * q_auto <= 240u))
+                       ? SERVAL_MODE_PRIORITY_8
+                       : SERVAL_MODE_PRIORITY_16;
     }
 
     out = ResolvedConfig{};
@@ -218,10 +228,6 @@ struct ResolvedConfig {
     out.v2.fixed_size = fixed_sz;
     out.v2.session_epoch = params.epoch;
     std::memcpy(out.v2.code_seed, params.code_seed, 32u);
-
-    const uint32_t raw_u = (limits != nullptr) ? limits->max_active_erasures : 0u;
-    const uint32_t raw_j = (limits != nullptr) ? limits->reorder_packets : 0u;
-    const uint32_t raw_q = (limits != nullptr) ? limits->pending_repairs : 0u;
 
     if (limits != nullptr && limits->on_recovered != nullptr) {
         if (!align_up_64(std::max<size_t>(64u, static_cast<size_t>(s_max)), out.cb_scratch_aligned)) {
@@ -593,7 +599,7 @@ extern "C" {
 // ============================================================================
 
 SERVAL_API const char* SERVAL_CALL serval_version(void) {
-    return "1.0.0";
+    return "3.0.0";
 }
 
 SERVAL_API const char* SERVAL_CALL serval_status_string(serval_status_t status) {
@@ -1161,6 +1167,8 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
 
     // Validate all destination spans up-front for pointer validity, metadata non-overlap,
     // and full-batch pairwise destination non-overlap across chunks (A-04)!
+    uintptr_t prev_hi = 0u;
+    bool monotonic_spans = true;
     for (size_t i = 0u; i < count; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
         asm volatile("" : "+r"(i));
@@ -1177,14 +1185,19 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
             return SERVAL_INVALID;
         }
         if (di.lo < di.hi) {
-            for (size_t prev = 0u; prev < i; ++prev) {
+            if (SERVAL_LIKELY(monotonic_spans && di.lo >= prev_hi)) {
+                prev_hi = di.hi;
+            } else {
+                monotonic_spans = false;
+                for (size_t prev = 0u; prev < i; ++prev) {
 #if defined(__GNUC__) || defined(__clang__)
-                asm volatile("" : "+r"(prev));
+                    asm volatile("" : "+r"(prev));
 #endif
-                ByteSpan dp{};
-                (void)make_span(dst_spans[prev].data, dst_spans[prev].bytes, dp);
-                if (spans_overlap(dp, di)) {
-                    return SERVAL_INVALID;
+                    ByteSpan dp{};
+                    (void)make_span(dst_spans[prev].data, dst_spans[prev].bytes, dp);
+                    if (spans_overlap(dp, di)) {
+                        return SERVAL_INVALID;
+                    }
                 }
             }
         }
@@ -1195,7 +1208,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
         return SERVAL_INVALID;
     }
 
-    // S-14: Multi-Row GF(2^32) GEMM + Montgomery Batch Inversion for General Cauchy/Tail Bursts!
+    // S-14: L1D-strip-mined GF(2^32) Cauchy/tail batch emission across General repair bursts!
     size_t i = 0u;
     if (enc->kind == BackendKind::General && count >= 2u) {
         if (eff_req.span != 0u || eff_req.max_source_bytes != 0u ||
@@ -1264,7 +1277,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair_batch(
                 ks[r] = (enc->cauchy_cursor + r) & 0x7FFFFFFFu;
                 bodies[r] = dst_spans[i + r].data + 8u;
             }
-            const serval_status_t bst = r4_encoder_emit_cauchy_batch(enc->r4, ks, bodies, chunk);
+            const serval_status_t bst = r4_encoder_emit_cauchy_batch(enc->r4, ks, bodies, chunk, /*prevalidated=*/true);
             if (bst != SERVAL_OK) {
                 return bst;
             }
@@ -1928,7 +1941,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_peek_recovered(
             out_packet->priority = SERVAL_HIGH;
             return SERVAL_EMPTY;
         }
-        return m2_decoder_peek_packet(dec->m2, out_packet);
+        return m2_decoder_peek_packet(dec->m2, out_packet, const_cast<serval_decoder_t*>(dec)->m2_fast_empty);
     }
     if (dec->kind == BackendKind::Tiny) {
         return t32_decoder_peek_recovered(dec->t32, out_packet);

@@ -94,76 +94,35 @@ void stream_dot_gf16_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
     impl_stream_dot_gf16_1dst<WasmStreamOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
 
-void stream_m2_eval_cache_wasm_simd128(uint8_t* dst, const uint8_t* cache_base, uint32_t A, uint32_t d,
-                                       const uint8_t* c8_vec, const uint16_t* w16_vec, size_t coded_bytes,
-                                       size_t cache_stride) noexcept {
-    impl_stream_m2_eval_cache<WasmStreamOps>(dst, cache_base, A, d, c8_vec, w16_vec, coded_bytes,
-                                             cache_stride);
+void stream_v3_eval_cache_wasm_simd128(uint8_t* dst, const uint8_t* wire_or_null, uint8_t* crt_base, const uint8_t* const* crt_ptrs_or_null, const uint8_t* crt_coeffs, uint32_t crt_cnt, uint8_t* mom_base, const uint16_t* wm16, const uint8_t* const* patch_srcs, const uint16_t* patch_s0, const uint16_t* patch_s1, const uint16_t* patch_s2, const uint16_t* patch_yp4, uint32_t patch_cnt, size_t coded_bytes, bool reverse_strips) noexcept {
+    impl_stream_v3_eval_cache<WasmStreamOps>(dst, wire_or_null, crt_base, crt_ptrs_or_null, crt_coeffs, crt_cnt, mom_base, wm16, patch_srcs, patch_s0, patch_s1, patch_s2, patch_yp4, patch_cnt, coded_bytes, reverse_strips);
 }
-
-void stream_m2_eval_cache_cm_d5_wasm_simd128(uint8_t* dst, const uint8_t* cache_base, uint32_t A,
-                                             const uint8_t* c8_vec, const uint16_t* w16_vec,
-                                             size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_eval_cache_cm_d5<WasmStreamOps>(dst, cache_base, A, c8_vec, w16_vec, coded_bytes,
-                                                   cache_stride);
+void stream_v3_add_src_slide_wasm_simd128(uint8_t* raw_p, uint8_t* ev_b0, uint8_t* ev_b1, uint8_t* ev_b2, uint8_t* in_b0, uint8_t* in_b1, uint8_t* in_b2, uint8_t* mom_base, const uint8_t* data, const uint16_t* ev_ypows4, const uint16_t* in_ypows4, size_t coded_bytes) noexcept {
+    impl_stream_v3_add_src_slide<WasmStreamOps>(raw_p, ev_b0, ev_b1, ev_b2, in_b0, in_b1, in_b2, mom_base, data, ev_ypows4, in_ypows4, coded_bytes);
 }
-
-void stream_batch_mul_add_gf16_wasm_simd128(uint8_t* const* dsts, const uint8_t* const* srcs,
-                                            const uint16_t* c16s, uint64_t init_mask, uint32_t cnt,
-                                            size_t coded_bytes) noexcept {
-    impl_stream_batch_mul_add_gf16<WasmStreamOps>(dsts, srcs, c16s, init_mask, cnt, coded_bytes);
+void stream_v3_patch_cache_batch_wasm_simd128(uint8_t* crt_base, uint8_t* mom_base, const uint8_t* const* srcs, const uint16_t* slot0s, const uint16_t* slot1s, const uint16_t* slot2s, const uint16_t* ypows4_flat, uint32_t cnt, size_t coded_bytes) noexcept {
+    impl_stream_v3_patch_cache_batch<WasmStreamOps>(crt_base, mom_base, srcs, slot0s, slot1s, slot2s, ypows4_flat, cnt, coded_bytes);
 }
-
-void stream_r4_add_d_gf8_wasm_simd128(uint8_t* bank_base, const uint8_t* src, const uint8_t* c8s,
-                                      uint32_t init_mask, uint32_t d, size_t coded_bytes) noexcept {
-    impl_stream_r4_add_d_gf8<WasmStreamOps>(bank_base, src, c8s, init_mask, d, coded_bytes);
+void stream_dot_gf8_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs, const uint8_t* coeffs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_dot_gf8_1dst<WasmStreamOps>(dst, srcs, coeffs, cnt, coded_bytes, accumulate);
 }
-
-void stream_r4_fold_class_gf8_wasm_simd128(uint8_t* class_base, uint32_t d, const uint8_t* rho_pows,
-                                           size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_r4_fold_class_gf8<WasmStreamOps>(class_base, d, rho_pows, coded_bytes, cache_stride);
+void stream_xor_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs, uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_xor_1dst<WasmStreamOps>(dst, srcs, cnt, coded_bytes, accumulate);
 }
-
-void stream_r4_add_src_fused_wasm_simd128(uint8_t* raw_p, uint8_t* mom_base, uint8_t* old_delay,
-                                          uint8_t* new_delay, const uint8_t* data, uint8_t z_s,
-                                          uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
-    impl_stream_r4_add_src_fused<WasmStreamOps>(raw_p, mom_base, old_delay, new_delay, data, z_s, ev_c16,
-                                                in_c16, coded_bytes);
+void stream_xor3_buf_wasm_simd128(uint8_t* dst, const uint8_t* src_a, const uint8_t* src_b, size_t coded_bytes) noexcept {
+    impl_stream_xor3_buf<WasmStreamOps>(dst, src_a, src_b, coded_bytes);
 }
-
-void stream_r4_add_src_r0_fused_wasm_simd128(uint8_t* raw_p, uint8_t* mom_base, uint8_t* ev_dst,
-                                             uint8_t* in_dst, const uint8_t* data, uint8_t z_s,
-                                             uint16_t ev_c16, uint16_t in_c16, size_t coded_bytes) noexcept {
-    impl_stream_r4_add_src_r0_fused<WasmStreamOps>(raw_p, mom_base, ev_dst, in_dst, data, z_s, ev_c16, in_c16,
-                                                   coded_bytes);
+void stream_scale_gf8_1src_wasm_simd128(uint8_t* dst, const uint8_t* src, uint8_t c8, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_scale_gf8_1src<WasmStreamOps>(dst, src, c8, coded_bytes, accumulate);
 }
-
-void stream_m2_rebuild_chunk_wasm_simd128(uint8_t* cache_base, uint8_t* mom_base, uint32_t m_mom,
-                                          const uint8_t* const* srcs, const uint8_t* dst_bins,
-                                          const uint16_t* c16s, const uint8_t* z8s, uint32_t cnt,
-                                          size_t coded_bytes, size_t cache_stride) noexcept {
-    impl_stream_m2_rebuild_chunk<WasmStreamOps>(cache_base, mom_base, m_mom, srcs, dst_bins, c16s, z8s, cnt,
-                                                coded_bytes, cache_stride);
+void stream_mul_add_gf8_1src_wasm_simd128(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint8_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_mul_add_gf8_1src<WasmStreamOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
-
-void stream_m2_patch_pair_unfolded_wasm_simd128(uint8_t* cache_base, uint8_t* mom_base,
-                                                const uint8_t* const* srcs_a, const uint8_t* const* srcs_b,
-                                                const uint8_t* dst_bins_a, const uint8_t* dst_bins_b,
-                                                const uint16_t* c16s_a, const uint16_t* c16s_b,
-                                                const uint8_t* z8s, uint32_t pair_cnt, size_t coded_bytes,
-                                                size_t cache_stride) noexcept {
-    impl_stream_m2_patch_pair_unfolded<WasmStreamOps>(cache_base, mom_base, srcs_a, srcs_b, dst_bins_a,
-                                                      dst_bins_b, c16s_a, c16s_b, z8s, pair_cnt, coded_bytes,
-                                                      cache_stride);
+void stream_scale_gf16_1src_wasm_simd128(uint8_t* dst, const uint8_t* src, uint16_t c16, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_scale_gf16_1src<WasmStreamOps>(dst, src, c16, coded_bytes, accumulate);
 }
-
-void stream_m2_patch_folded_d5_wasm_simd128(uint8_t* cache_base, uint8_t* mom_base, const uint8_t* rho_pows,
-                                            const uint8_t* const* srcs, const uint8_t* dst_as,
-                                            const uint8_t* dst_ks, const uint16_t* c16s, const uint8_t* z8s,
-                                            uint32_t pair_cnt, uint32_t total_cnt, size_t coded_bytes,
-                                            size_t cache_stride) noexcept {
-    impl_stream_m2_patch_folded_d5<WasmStreamOps>(cache_base, mom_base, rho_pows, srcs, dst_as, dst_ks, c16s,
-                                                  z8s, pair_cnt, total_cnt, coded_bytes, cache_stride);
+void stream_mul_add_gf16_1src_wasm_simd128(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint16_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
+    impl_stream_mul_add_gf16_1src<WasmStreamOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
 
 void stream_dot_gf32_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs,
@@ -260,6 +219,22 @@ void stream_uep_gf8_varlen_dot_1dst_wasm_simd128(
     uint32_t cnt, size_t nbytes, bool accumulate) noexcept {
     nibble_stream_uep_gf8_varlen_dot_1dst<WasmStreamOps>(
         dst, srcs, src_qsimd8, coeffs, cnt, nbytes, accumulate);
+}
+
+
+bool stream_is_zero_buf_wasm_simd128(const uint8_t* p, size_t n) noexcept {
+    v128_t a0 = wasm_i8x16_splat(0), a1 = wasm_i8x16_splat(0);
+    size_t i = 0u;
+    for (; i + 64u <= n; i += 64u) {
+        a0 = wasm_v128_or(a0, wasm_v128_or(wasm_v128_load(p + i), wasm_v128_load(p + i + 16u)));
+        a1 = wasm_v128_or(a1, wasm_v128_or(wasm_v128_load(p + i + 32u), wasm_v128_load(p + i + 48u)));
+    }
+    v128_t acc = wasm_v128_or(a0, a1);
+    for (; i + 16u <= n; i += 16u) acc = wasm_v128_or(acc, wasm_v128_load(p + i));
+    if (wasm_v128_any_true(acc)) return false;
+    uint8_t tail = 0u;
+    for (; i < n; ++i) tail = static_cast<uint8_t>(tail | p[i]);
+    return tail == 0u;
 }
 
 }  // namespace serval::v2::stream

@@ -166,11 +166,7 @@ class _PinnedBuffer:
             self.nbytes = n
             self.ptr = 0 if (n == 0 or view.buf is None) else int(view.buf)
         else:
-            try:
-                mv = memoryview(obj)  # type: ignore[arg-type]
-            except TypeError as exc:
-                kind = "writable and C-contiguous" if writable else "C-contiguous"
-                raise ValueError(f"Buffer must be {kind}") from exc
+            mv = memoryview(obj)  # type: ignore[arg-type]
             if not mv.c_contiguous:
                 mv.release()
                 raise ValueError("Buffer must be C-contiguous")
@@ -283,7 +279,7 @@ class Outcome(IntEnum):
 
 def version() -> str:
     raw = _LIB.serval_version()
-    return raw.decode("ascii") if raw else "1.0.0"
+    return raw.decode("ascii") if raw else "3.0.0"
 
 
 def status_string(code: int) -> str:

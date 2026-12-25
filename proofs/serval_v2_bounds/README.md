@@ -1,6 +1,6 @@
 # Serval Streaming Erasure-Coding Bounds & Nonsingularity Proofs (`ServalV2Bounds`)
 
-Machine-checked **Lean 4** (`leanprover/lean4:v4.35.0-rc2` + **Mathlib**) formalization of **`23` machine-checked theorems** across four algebraic and combinatorial pillars developed alongside [**Serval (`catid/serval`)**](https://github.com/catid/serval), a causal sliding-window streaming erasure-coding library, and prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
+Machine-checked **Lean 4** (`leanprover/lean4:v4.35.0-rc2` + **Mathlib**) formalization of **`29` machine-checked theorems** across five algebraic and combinatorial pillars developed alongside [**Serval (`catid/serval`)**](https://github.com/catid/serval), a causal sliding-window streaming erasure-coding library, and prepared for submission to the [Palomar Registry](https://palomar-registry.org/) via [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
 
 ## Mathematical Scope, Hypotheses & Design-Model Correspondence
 
@@ -47,21 +47,37 @@ n \le 2^{m - 1},
 proved by constructing a fixed-point-free involution $`\pi`$ on `Fin (2^(m - 1) + 1)` via projective-line complements in $`\mathbb{P}^1(F)`$ — establishing that width `128` over $`\mathbb{F}_{2^8}`$ ($`m = 8`$) is unconditionally sharp.
 3. **Promoted $`\mathbb{F}_{2^{32}}`$ Scoped Tail Row Strict Rank Increment (`promoted_gf32_scoped_tail_row_rank_increment`):** For any $`R \times U`$ base-field ($`\mathbb{F}_{2^8}`$) repair matrix $`M_{\mathrm{prev}}`$, extension-field shift $`\tau \in L`$ with $`\deg \mathrm{minpoly}_K(\tau) \ge 4`$, and base-field right-nullvector $`w`$ ($`M_{\mathrm{prev}} w = 0`$) supported on a set $`S`$ of at most `4` scoped unknowns ($`\lvert S \rvert \le 4`$) containing at least one nonzero entry with distinct coordinates on $`S`$, clearing denominators yields a nonzero polynomial $`P_w \in K[X]`$ of degree $`\le 3 \lt 4 \le \deg \mathrm{minpoly}_K(\tau)`$, proving nonzero denominators, $`r_{\mathrm{prom}} \cdot w_L \ne 0`$, and strict matrix-rank increment $`\mathrm{rank}(M_{\mathrm{aug}}) = \mathrm{rank}(M_L) + 1`$.
 
+### Pillar 5 — Tiered Pure-XOR CRT-Bucket, Odd-Moment & $`\mathbb{F}_{2^{32}}`$ Cauchy Bounds (`ServalV2Bounds/CrtBucketBounds.lean`, `6` theorems)
+
+Formalizes the algebraic architecture of `Serval v3`'s tiered pure-XOR Chinese Remainder Theorem (CRT) rolling-bucket generator paired with four odd-power $`\mathbb{F}_{2^{16}}`$ moments and top-bit $`\mathbb{F}_{2^{32}}`$ Cauchy overflow:
+
+```math
+c_{r, s} = w_{r, 0}(s \bmod m_0) + w_{r, 1}(s \bmod m_1) + w_{r, 2}(s \bmod m_2) + \sum_{j=0}^{3} a_{r, j}\, y_s^{2j + 1}, \qquad (m_0, m_1, m_2) = (2k - 1, 2k, 2k + 1),
+```
+
+1. **Universal $`(2k - 1, 2k, 2k + 1)`$ Coprimality & CRT Bijection (`crt_tiered_triple_coprime_and_bijective`):** Every centered triple $`(2k - 1, 2k, 2k + 1)`$ ($`k \ge 1`$, covering Tier 0a $`(7, 8, 9)`$ at $`k = 4`$, Tier 0b $`(15, 16, 17)`$ at $`k = 8`$, Tier 1 $`(63, 64, 65)`$ at $`k = 32`$, and Tier 2 $`(127, 128, 129)`$ at $`k = 64`$) is pairwise coprime and induces a bijection $`s \mapsto (s \bmod m_0, s \bmod m_1, s \bmod m_2)`$ on $`\mathrm{Fin}(m_0 m_1 m_2)`$ (`504`, `4,080`, `262,080`, and `2,097,024` non-repeating slots).
+2. **Characteristic-2 Three-Bank $`M - 2`$ Rank Ceiling & Lossless $`(M - 2)`$-Slot Parity Fold (`crt_three_bank_rank_le_and_parity_fold`):** Over any characteristic-2 field $`F`$, two independent cross-bank parity relations restrict every bare three-bank incidence matrix $`H`$ and weighted repair matrix $`W_{\mathrm{rep}} H`$ to $`\mathrm{rank} \le m_0 + m_1 + m_2 - 2`$, and folding terminal slots $`m_1 - 1`$ and $`m_2 - 1`$ into Bank `0` zeroes $`w_1'(m_1 - 1) = w_2'(m_2 - 1) = 0`$ while preserving `crtBareCoeff` bit-identically across all sequence numbers $`s`$.
+3. **Bare-CRT Stopping-Set Singularity on $`T_4(2k)`$ (`crt_best4_kernel_singular_without_moments`):** For every $`k \ge 1`$, the strictly increasing 4-packet configuration $`T_4(2k) = (0, k(2k - 1), k(2k + 1), 4k^2)`$ (yielding $`(0, 120, 136, 256)`$ at $`k = 8`$ on $`(15, 16, 17)`$) satisfies $`H \cdot (1, 1, 1, 1)^{\mathsf{T}} = 0`$ in characteristic `2` and forces $`\det = 0`$ on every $`4 \times 4`$ bare-CRT repair matrix regardless of bucket weights.
+4. **Rotating Odd-Functional Three-Bank $`u = 1`$ Nonzero Guard (`crt_odd_functional_three_bank_nonzero_guard`):** For any additive homomorphism $`\varphi : V \to_+ K`$ into a nontrivial characteristic-2 ring $`K`$ (e.g. $`\mathbb{F}_2`$) satisfying $`\varphi(w_b(s \bmod m_b)) = 1`$ on all three banks $`b \in \{0, 1, 2\}`$, linearity yields $`\varphi(c) = 1 + 1 + 1 = 1 \ne 0`$ in $`K`$ and hence $`c \ne 0`$, eliminating single-erasure zero coefficients.
+5. **Characteristic-2 Frobenius Even-Power Trap & Cubic Odd-Moment Cure (`odd_power_moments_frobenius_trap_and_best4_cure`):** Over any characteristic-2 field $`K`$, every $`2^r`$-th even-power moment vanishes whenever $`\sum_{i \in S} y_i = 0`$ ($`\sum y_i^{2^r} = (\sum y_i)^{2^r} = 0`$), whereas for any `4` distinct coordinates $`y_0, y_1, y_2, y_3 \in K`$ with $`y_0 + y_1 + y_2 + y_3 = 0`$, $`y_0^3 + y_1^3 + y_2^3 + y_3^3 = (y_0 + y_1)(y_0 + y_2)(y_1 + y_2) \ne 0`$, so $`\{y^1, y^3\}`$ never simultaneously vanishes on $`(1, 1, 1, 1)`$.
+6. **Odd-Moment $`T_4(2k)`$ Rank-4 Restoration & $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ CRT + Cauchy Witness (`crt_odd_moments_cure_best4_and_gf32_cauchy_witness`):** Combining three-bank CRT buckets with $`\{y_s^1, y_s^3, y_s^5, y_s^7\}`$ (`crtOddMom4Coeff`) restores $`\det \ne 0`$ and $`\mathrm{rank} = 4`$ on $`T_4(2k)`$ ($`k \ge 2`$) for any distinct coordinates, instantiated constructively over $`\lvert K \rvert = 65536`$, $`\lvert L_{\mathrm{ext}} \rvert = 2^{32}`$ with `4,096` distinct nonzero $`\mathbb{F}_{2^{16}}`$ coordinates solving $`T_4(16)`$ on $`(15, 16, 17)`$ while guaranteeing $`\det \ne 0`$ on every $`64 \times 64`$ $`\mathbb{F}_{2^{32}}`$ top-bit Cauchy overflow submatrix across $`s \lt 4096`$.
+
 ---
 
 ## Repository Layout & Palomar Verification Architecture
 
 | File | Role |
 | :--- | :--- |
-| `Challenge.lean` | Self-contained statement surface (`740` lines $`\le 950 \lt 1{,}000`$ cap, `0` definition `sorry`s, `23` theorem stubs) importing only `Mathlib.*` |
-| `Solution.lean` | Re-export module supplying complete symbolic proofs for all `23` declarations in `Challenge.lean` |
-| `AxiomAudit.lean` | Compile-time meta-level verifier checking `23/23` `Challenge == Solution` `isDefEq`, `45` domain definitions `isDefEq`, JSON/YAML alignment, full theorem-body scan (`344` bodies) via `ci.value? (allowOpaque := true)`, transitive axioms $`\subseteq \{\mathtt{propext}, \mathtt{Quot.sound}, \mathtt{Classical.choice}\}`$, `0` `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler`, and `4/4` pillar witness validations |
-| `comparator.json` | Machine-readable specification listing all `23` theorem names and permitted standard Lean axioms |
-| `formalization.yaml` | Palomar `v0.4` metadata manifest (`Apache-2.0`, `23` aligned theorem entries) |
+| `Challenge.lean` | Self-contained statement surface (`914` lines $`\le 950 \lt 1{,}000`$ cap, `0` definition `sorry`s, `29` theorem stubs) importing only `Mathlib.*` |
+| `Solution.lean` | Re-export module supplying complete symbolic proofs for all `29` declarations in `Challenge.lean` |
+| `AxiomAudit.lean` | Compile-time meta-level verifier checking `29/29` `Challenge == Solution` `isDefEq`, `50` domain definitions `isDefEq`, JSON/YAML alignment, full theorem-body scan (`417` bodies) via `ci.value? (allowOpaque := true)`, transitive axioms $`\subseteq \{\mathtt{propext}, \mathtt{Quot.sound}, \mathtt{Classical.choice}\}`$, `0` `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler`, and `5/5` pillar witness validations |
+| `comparator.json` | Machine-readable specification listing all `29` theorem names and permitted standard Lean axioms |
+| `formalization.yaml` | Palomar `v0.4` metadata manifest (`Apache-2.0`, `29` aligned theorem entries) |
 | `ServalV2Bounds/RatelessMdsBound.lean` | Pillar 1 proofs (`8` theorems: linear & nonlinear constant-read rateless MDS ceilings + non-identity $`\mathbb{F}_2`$ witness) |
 | `ServalV2Bounds/ShiftedCauchy.lean` | Pillar 2 proofs (`8` theorems: masked shifted-Cauchy clearing, `T32` 30-mask & historical `T64` critical 4-hole trace-mismatch nonsingularity + $`\mathbb{F}_{2^8}`$ witness) |
 | `ServalV2Bounds/R4RollingBounds.lean` | Pillar 3 proofs (`4` theorems: specified `r4_coeff` single-bank stride-$`L`$ rank $`\le m + 1`$, admissible causal schedule singularity, global $`W = 2048`$ rank $`\le 2040 + m \lt 2048`$, and sticky-tail Cauchy overflow rank restoration + $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ witness) |
 | `ServalV2Bounds/PriorityWidth128.lean` | Pillar 4 proofs (`3` theorems: sharp width-`128` 3-row byte priority code minor nonsingularity + $`\mathbb{F}_{2^8}`$ witness, unconditional $`n \le 2^{m - 1}`$ projective involution bound, and promoted $`\mathbb{F}_{2^{32}}`$ scoped tail `+1` rank increment) |
+| `ServalV2Bounds/CrtBucketBounds.lean` | Pillar 5 proofs (`6` theorems: $`(2k - 1, 2k, 2k + 1)`$ CRT bijection, $`M - 2`$ rank & parity fold, $`T_4(2k)`$ bare-CRT singularity, odd-functional $`u = 1`$ nonzero guard, Frobenius trap vs cubic odd-moment cure, and `crtOddMom4Coeff` rank-`4` + $`\mathbb{F}_{2^{16}} \hookrightarrow \mathbb{F}_{2^{32}}`$ Cauchy witness) |
 
 ---
 

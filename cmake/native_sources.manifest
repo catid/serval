@@ -28,6 +28,7 @@ AVX512_GFNI|src/internal/v2_stream/v2_stream_tiny_avx512_gfni.cpp
 AVX512_GFNI|src/internal/v2_stream/v2_stream_uep_avx512_gfni.cpp
 NEON|src/internal/kernels/kernels_neon.cpp
 NEON|src/internal/v2_stream/v2_stream_neon.cpp
+NEON_PMULL|src/internal/kernels/arm64_pmull/kernels_neon_pmull.cpp
 NEON_SHA3|src/internal/kernels/kernels_neon_sha3.cpp
 NEON_SHA3|src/internal/v2_stream/v2_stream_neon_sha3.cpp
 

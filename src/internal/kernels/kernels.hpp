@@ -14,6 +14,14 @@
 #include "internal/serval_types.hpp"
 
 namespace serval {
+namespace detail {
+struct alignas(64) Gf8Mul256Table {
+    uint8_t row[256][256]{};
+    uint8_t a20[256]{};
+    uint8_t a6c[256]{};
+};
+extern const Gf8Mul256Table kSharedGf8Mul;
+}  // namespace detail
 
 struct PlaneSlab {
     uint8_t* p[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -34,40 +42,6 @@ struct ConstPlaneRows {
     const uint8_t* const* rows[4] = {nullptr, nullptr, nullptr, nullptr};
     size_t plane_stride = 0u;
 };
-
-[[nodiscard]] constexpr PlaneRows make_plane_rows_strided(uint8_t* const* base_rows,
-                                                          size_t plane_stride) noexcept {
-    return PlaneRows{{base_rows, nullptr, nullptr, nullptr}, plane_stride};
-}
-
-[[nodiscard]] constexpr ConstPlaneRows make_const_plane_rows_strided(
-    const uint8_t* const* base_rows, size_t plane_stride) noexcept {
-    return ConstPlaneRows{{base_rows, nullptr, nullptr, nullptr}, plane_stride};
-}
-
-[[nodiscard]] constexpr PlaneRows make_plane_rows2(uint8_t* const* p0,
-                                                   uint8_t* const* p1) noexcept {
-    return PlaneRows{{p0, p1, nullptr, nullptr}, 0u};
-}
-
-[[nodiscard]] constexpr ConstPlaneRows make_const_plane_rows2(const uint8_t* const* p0,
-                                                              const uint8_t* const* p1) noexcept {
-    return ConstPlaneRows{{p0, p1, nullptr, nullptr}, 0u};
-}
-
-[[nodiscard]] constexpr PlaneRows make_plane_rows4(uint8_t* const* p0,
-                                                   uint8_t* const* p1,
-                                                   uint8_t* const* p2,
-                                                   uint8_t* const* p3) noexcept {
-    return PlaneRows{{p0, p1, p2, p3}, 0u};
-}
-
-[[nodiscard]] constexpr ConstPlaneRows make_const_plane_rows4(const uint8_t* const* p0,
-                                                              const uint8_t* const* p1,
-                                                              const uint8_t* const* p2,
-                                                              const uint8_t* const* p3) noexcept {
-    return ConstPlaneRows{{p0, p1, p2, p3}, 0u};
-}
 
 [[nodiscard]] inline uint8_t* plane_row_ptr(const PlaneRows& pr,
                                             uint32_t plane,
@@ -206,9 +180,6 @@ static_assert(verify_kernel_table_manifest(),
               "KernelTable fields must match SERVAL_KERNEL_TABLE_FOR_EACH_SLOT (9 slots)");
 
 [[nodiscard]] bool arm64_has_pmull() noexcept;
-[[nodiscard]] bool arm64_has_aes() noexcept;
-[[nodiscard]] bool arm64_has_dotprod() noexcept;
-[[nodiscard]] bool arm64_has_i8mm() noexcept;
 [[nodiscard]] bool arm64_has_sha3() noexcept;
 
 [[nodiscard]] const KernelTable& get_kernels_scalar() noexcept;
@@ -235,12 +206,6 @@ using serval::PlaneRows;
 using serval::get_kernels;
 using serval::get_kernels_for_isa;
 using serval::kKernelTableSlotCount;
-using serval::make_const_plane_rows2;
-using serval::make_const_plane_rows4;
-using serval::make_const_plane_rows_strided;
-using serval::make_plane_rows2;
-using serval::make_plane_rows4;
-using serval::make_plane_rows_strided;
 using serval::plane_row_ptr;
 }  // namespace kernels
 

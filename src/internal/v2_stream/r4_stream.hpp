@@ -9,8 +9,6 @@
 //     drain-before-enqueue D-FIFO (D=3 LAW_DEFAULT <= 1,762,560 B; D=5 LAW_R4_D5 <= 1,765,376 B),
 //     moving-origin char-2 Horner shifted moments, 8-slot non-overlapping scratch schedule,
 //     and O(1) generation-tagged bank swap (zero bulk clears!).
-//   - Mode 2B (SERVAL_V2_FLAG_LAZY_FULL_SCAN): Pure ring-copy add_source() + folded full-window
-//     emit_repair(), bit-exact identical wire output to Mode 2A and direct scalar oracle.
 //
 // Preconditions (enforced by v2_stream_dispatch.cpp & entry points):
 //   - Callers pass options validated by validate_stream_options(..., SERVAL_V2_ROLE_ENCODER, ...).
@@ -36,14 +34,6 @@
 namespace serval::v2::stream {
 
 struct R4Encoder;
-
-struct R4EncStats {
-    uint32_t last_emit_scans = 0u;
-    uint32_t last_emit_folds = 0u;
-    uint32_t bank_step_j = 0u;
-    uint32_t next_cursor = 0u;
-    uint32_t folded_a = 0u;
-};
 
 [[nodiscard]] serval_status_t r4_encoder_workspace_bytes(const InternalStreamOptions* opts,
                                                          size_t* out_bytes) noexcept;
@@ -87,11 +77,10 @@ void r4_encoder_destroy(R4Encoder* enc) noexcept;
     R4Encoder* enc,
     const uint32_t* cauchy_ks,
     uint8_t* const* out_bodies,
-    uint32_t batch_count) noexcept;
+    uint32_t batch_count,
+    bool prevalidated = false) noexcept;
 
 [[nodiscard]] uint64_t r4_encoder_source_count(const R4Encoder* enc) noexcept;
-[[nodiscard]] bool r4_encoder_has_rolling(const R4Encoder* enc) noexcept;
 
-[[nodiscard]] R4EncStats r4_encoder_stats(const R4Encoder* enc) noexcept;
 
 }  // namespace serval::v2::stream

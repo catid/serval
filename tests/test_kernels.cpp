@@ -88,6 +88,16 @@ std::vector<IsaLevel> supported_isas() {
     return out;
 }
 
+[[nodiscard]] inline serval::PlaneRows make_plane_rows2(uint8_t* const* r0,
+                                                        uint8_t* const* r1) noexcept {
+    return serval::PlaneRows{{r0, r1, nullptr, nullptr}, 0u};
+}
+
+[[nodiscard]] inline serval::ConstPlaneRows make_const_plane_rows2(const uint8_t* const* r0,
+                                                                   const uint8_t* const* r1) noexcept {
+    return serval::ConstPlaneRows{{r0, r1, nullptr, nullptr}, 0u};
+}
+
 void test_9_slot_kernel_table(const std::vector<IsaLevel>& isas) {
     const KernelTable& ref_kt = get_kernels_for_isa(IsaLevel::Scalar);
 
@@ -265,7 +275,6 @@ void test_19_v2_stream_dispatch_leaves(const std::vector<IsaLevel>& isas) {
 
     uint16_t c16[12];
     uint32_t c32[12];
-    uint8_t c8[8] = {1u, 3u, 7u, 11u, 19u, 29u, 37u, 53u};
     for (uint32_t i = 0u; i < 12u; ++i) {
         c16[i] = rng.next16() | 1u;
         c32[i] = rng.next32() | 1u;
@@ -299,105 +308,240 @@ void test_19_v2_stream_dispatch_leaves(const std::vector<IsaLevel>& isas) {
             CHECK(ref_m == got_m);
         }
 
-        // stream_batch_mul_add_gf16
-        {
-            std::vector<uint8_t> ref_m(4u * CB, 0x77u), got_m(4u * CB, 0x77u);
-            uint8_t* rdsts[6] = {ref_m.data(), ref_m.data() + CB, ref_m.data() + 2 * CB,
-                                 ref_m.data(), ref_m.data() + 3 * CB, ref_m.data() + CB};
-            uint8_t* gdsts[6] = {got_m.data(), got_m.data() + CB, got_m.data() + 2 * CB,
-                                 got_m.data(), got_m.data() + 3 * CB, got_m.data() + CB};
-            const uint64_t init_mask = 0x17ULL;
-            dispatch_stream_batch_mul_add_gf16(IsaLevel::Scalar, rdsts, srcs, c16, init_mask, 6u, CB);
-            dispatch_stream_batch_mul_add_gf16(isa, gdsts, srcs, c16, init_mask, 6u, CB);
-            CHECK(ref_m == got_m);
-        }
-
-        // stream_m2_eval_cache & stream_m2_eval_cache_cm_d5
-        {
-            constexpr uint32_t A = 4u, D = 5u;
-            std::vector<uint8_t> cache(A * D * CB);
-            fill_rand(cache.data(), cache.size(), rng);
-            std::vector<uint8_t> ref_e(CB), got_e(CB);
-            dispatch_stream_m2_eval_cache(IsaLevel::Scalar, ref_e.data(), cache.data(), A, D, c8, c16, CB);
-            dispatch_stream_m2_eval_cache(isa, got_e.data(), cache.data(), A, D, c8, c16, CB);
-            CHECK(ref_e == got_e);
-
-            dispatch_stream_m2_eval_cache_cm_d5(IsaLevel::Scalar, ref_e.data(), cache.data(), A, c8, c16, CB);
-            dispatch_stream_m2_eval_cache_cm_d5(isa, got_e.data(), cache.data(), A, c8, c16, CB);
-            CHECK(ref_e == got_e);
-        }
-
-        // stream_r4_add_d_gf8, stream_r4_fold_class_gf8 (S-12: true d in {3, 5} GF(2^8) roots!), stream_r4_add_src_fused, stream_r4_add_src_r0_fused
-        {
-            const auto& tbl16 = gf16_log_exp_tables();
-            for (uint32_t prof_w : {128u, 1024u}) {
-                serval::v2::R4ProfileParams pp{};
-                CHECK(serval::v2::r4_get_profile_params(prof_w, pp));
-                uint8_t true_rho[8]{};
-                for (uint32_t k = 0u; k < pp.d; ++k) {
-                    const uint16_t e16 = tbl16.exp_table[(k * (65535u / pp.d)) % 65535u];
-                    CHECK((e16 >> 8u) == 0u);
-                    true_rho[k] = static_cast<uint8_t>(e16 & 0xFFu);
-                }
-                std::vector<uint8_t> ref_bank(6u * CB, 0x12u), got_bank(6u * CB, 0x12u);
-                dispatch_stream_r4_add_d_gf8(IsaLevel::Scalar, ref_bank.data(), srcs[1], c8, 0x05u, pp.d, CB);
-                dispatch_stream_r4_add_d_gf8(isa, got_bank.data(), srcs[1], c8, 0x05u, pp.d, CB);
-                CHECK(ref_bank == got_bank);
-
-                dispatch_stream_r4_fold_class_gf8(IsaLevel::Scalar, ref_bank.data(), pp.d, true_rho, CB);
-                dispatch_stream_r4_fold_class_gf8(isa, got_bank.data(), pp.d, true_rho, CB);
-                CHECK(ref_bank == got_bank);
-            }
-
-            std::vector<uint8_t> r_raw(CB), g_raw(CB), r_mom(4u * CB, 0x44u), g_mom(4u * CB, 0x44u);
-            std::vector<uint8_t> r_old(CB, 0x88u), g_old(CB, 0x88u), r_new(CB, 0x99u), g_new(CB, 0x99u);
-            dispatch_stream_r4_add_src_fused(IsaLevel::Scalar, r_raw.data(), r_mom.data(), r_old.data(), r_new.data(),
-                                             srcs[2], 0x3Du, c16[0], c16[1], CB);
-            dispatch_stream_r4_add_src_fused(isa, g_raw.data(), g_mom.data(), g_old.data(), g_new.data(),
-                                             srcs[2], 0x3Du, c16[0], c16[1], CB);
-            CHECK(r_raw == g_raw && r_mom == g_mom && r_old == g_old && r_new == g_new);
-
-            dispatch_stream_r4_add_src_r0_fused(IsaLevel::Scalar, r_raw.data(), r_mom.data(), r_old.data(), r_new.data(),
-                                                srcs[3], 0x7Bu, c16[2], c16[3], CB);
-            dispatch_stream_r4_add_src_r0_fused(isa, g_raw.data(), g_mom.data(), g_old.data(), g_new.data(),
-                                                srcs[3], 0x7Bu, c16[2], c16[3], CB);
-            CHECK(r_raw == g_raw && r_mom == g_mom && r_old == g_old && r_new == g_new);
-        }
-
-        // stream_m2_rebuild_chunk, stream_m2_patch_pair_unfolded, stream_m2_patch_folded_d5
-        {
-            std::vector<uint8_t> r_cache(20u * CB, 0x21u), g_cache(20u * CB, 0x21u);
-            std::vector<uint8_t> r_mom(4u * CB, 0x43u), g_mom(4u * CB, 0x43u);
-            const uint8_t bins_a[4] = {0u, 3u, 7u, 11u};
-            const uint8_t bins_b[4] = {1u, 4u, 8u, 12u};
-            const uint8_t z8s[4] = {0x13u, 0x27u, 0x4Bu, 0x8Fu};
-            const uint8_t dst_as[4] = {0u, 1u, 2u, 3u};
-            const uint8_t dst_ks[4] = {1u, 2u, 3u, 4u};
-
-            dispatch_stream_m2_rebuild_chunk(IsaLevel::Scalar, r_cache.data(), r_mom.data(), 4u, srcs,
-                                             bins_a, c16, z8s, 4u, CB);
-            dispatch_stream_m2_rebuild_chunk(isa, g_cache.data(), g_mom.data(), 4u, srcs,
-                                             bins_a, c16, z8s, 4u, CB);
-            CHECK(r_cache == g_cache && r_mom == g_mom);
-
-            dispatch_stream_m2_patch_pair_unfolded(IsaLevel::Scalar, r_cache.data(), r_mom.data(),
-                                                   srcs, srcs + 4, bins_a, bins_b, c16, c16 + 4, z8s, 4u, CB);
-            dispatch_stream_m2_patch_pair_unfolded(isa, g_cache.data(), g_mom.data(),
-                                                   srcs, srcs + 4, bins_a, bins_b, c16, c16 + 4, z8s, 4u, CB);
-            CHECK(r_cache == g_cache && r_mom == g_mom);
-
-            uint8_t true_rho5[5]{};
+        // Serval v3 10 compute leaves (ISA vs Scalar across aligned, unaligned, self-alias, nullptr folded CRT!)
+        for (size_t test_cb : {CB, size_t{68u}, size_t{132u}}) {
+            // 1. stream_xor3_buf & stream_xor_1dst (incl. self-aliasing & cnt=0)
             {
-                const auto& tbl16 = gf16_log_exp_tables();
-                for (uint32_t k = 0u; k < 5u; ++k) {
-                    true_rho5[k] = static_cast<uint8_t>(tbl16.exp_table[(k * (65535u / 5u)) % 65535u] & 0xFFu);
+                std::vector<uint8_t> ra(test_cb, 0x11u), ga(test_cb, 0x11u);
+                dispatch_stream_xor3_buf(IsaLevel::Scalar, ra.data(), srcs[0], srcs[1], test_cb);
+                dispatch_stream_xor3_buf(isa, ga.data(), srcs[0], srcs[1], test_cb);
+                CHECK(ra == ga);
+                // in-place dst == src_a
+                dispatch_stream_xor3_buf(IsaLevel::Scalar, ra.data(), ra.data(), srcs[2], test_cb);
+                dispatch_stream_xor3_buf(isa, ga.data(), ga.data(), srcs[2], test_cb);
+                CHECK(ra == ga);
+
+                for (bool acc : {false, true}) {
+                    for (uint32_t xcnt : {0u, 1u, 2u, 3u, 4u, 7u, 9u}) {
+                        std::vector<uint8_t> rx(test_cb, 0x5Cu), gx(test_cb, 0x5Cu);
+                        dispatch_stream_xor_1dst(IsaLevel::Scalar, rx.data(), srcs, xcnt, test_cb, acc);
+                        dispatch_stream_xor_1dst(isa, gx.data(), srcs, xcnt, test_cb, acc);
+                        CHECK(rx == gx);
+                    }
+                    // Self-aliasing dst in srcs[]
+                    std::vector<uint8_t> rxs(test_cb, 0x7Eu), gxs(test_cb, 0x7Eu);
+                    const uint8_t* r_asrcs[4] = {srcs[0], rxs.data(), srcs[1], rxs.data()};
+                    const uint8_t* g_asrcs[4] = {srcs[0], gxs.data(), srcs[1], gxs.data()};
+                    dispatch_stream_xor_1dst(IsaLevel::Scalar, rxs.data(), r_asrcs, 4u, test_cb, acc);
+                    dispatch_stream_xor_1dst(isa, gxs.data(), g_asrcs, 4u, test_cb, acc);
+                    CHECK(rxs == gxs);
                 }
             }
-            dispatch_stream_m2_patch_folded_d5(IsaLevel::Scalar, r_cache.data(), r_mom.data(), true_rho5,
-                                               srcs, dst_as, dst_ks, c16, z8s, 1u, 3u, CB);
-            dispatch_stream_m2_patch_folded_d5(isa, g_cache.data(), g_mom.data(), true_rho5,
-                                               srcs, dst_as, dst_ks, c16, z8s, 1u, 3u, CB);
-            CHECK(r_cache == g_cache && r_mom == g_mom);
+
+            // 2. stream_scale_gf8_1src & stream_scale_gf16_1src (incl. c=0, c=1, subfield, full, in-place)
+            for (bool acc : {false, true}) {
+                for (uint8_t sc8 : {uint8_t{0u}, uint8_t{1u}, uint8_t{0x53u}, uint8_t{0xCAu}}) {
+                    std::vector<uint8_t> rs(test_cb, 0x29u), gs(test_cb, 0x29u);
+                    dispatch_stream_scale_gf8_1src(IsaLevel::Scalar, rs.data(), srcs[1], sc8, test_cb, acc);
+                    dispatch_stream_scale_gf8_1src(isa, gs.data(), srcs[1], sc8, test_cb, acc);
+                    CHECK(rs == gs);
+                }
+                for (uint16_t sc16 : {uint16_t{0u}, uint16_t{1u}, uint16_t{0x007Bu}, uint16_t{0x9E37u}}) {
+                    std::vector<uint8_t> rs(test_cb, 0x4Du), gs(test_cb, 0x4Du);
+                    dispatch_stream_scale_gf16_1src(IsaLevel::Scalar, rs.data(), srcs[2], sc16, test_cb, acc);
+                    dispatch_stream_scale_gf16_1src(isa, gs.data(), srcs[2], sc16, test_cb, acc);
+                    CHECK(rs == gs);
+                }
+            }
+            {
+                std::vector<uint8_t> rip(srcs[3], srcs[3] + test_cb), gip(srcs[3], srcs[3] + test_cb);
+                dispatch_stream_scale_gf16_1src(IsaLevel::Scalar, rip.data(), rip.data(), 0xBEEFu, test_cb, false);
+                dispatch_stream_scale_gf16_1src(isa, gip.data(), gip.data(), 0xBEEFu, test_cb, false);
+                CHECK(rip == gip);
+            }
+
+            // 3. stream_dot_gf8_1dst (incl. cnt=0, 1, 8, unit/zero mix, and self-alias)
+            for (bool acc : {false, true}) {
+                const uint8_t mix_c8[9] = {0u, 1u, 0x13u, 1u, 0x7Fu, 0u, 0xA5u, 0x3Du, 1u};
+                for (uint32_t dcnt : {0u, 1u, 2u, 5u, 9u}) {
+                    std::vector<uint8_t> rd(test_cb, 0x6Bu), gd(test_cb, 0x6Bu);
+                    dispatch_stream_dot_gf8_1dst(IsaLevel::Scalar, rd.data(), srcs, mix_c8, dcnt, test_cb, acc);
+                    dispatch_stream_dot_gf8_1dst(isa, gd.data(), srcs, mix_c8, dcnt, test_cb, acc);
+                    CHECK(rd == gd);
+                }
+                std::vector<uint8_t> rda(test_cb, 0x91u), gda(test_cb, 0x91u);
+                const uint8_t* r_s[3] = {srcs[0], rda.data(), srcs[2]};
+                const uint8_t* g_s[3] = {srcs[0], gda.data(), srcs[2]};
+                const uint8_t ac8[3] = {0x2Bu, 0x57u, 1u};
+                dispatch_stream_dot_gf8_1dst(IsaLevel::Scalar, rda.data(), r_s, ac8, 3u, test_cb, acc);
+                dispatch_stream_dot_gf8_1dst(isa, gda.data(), g_s, ac8, 3u, test_cb, acc);
+                CHECK(rda == gda);
+            }
+
+            // 4. stream_mul_add_gf8_1src & stream_mul_add_gf16_1src
+            for (bool acc : {false, true}) {
+                std::vector<uint8_t> rm8(6u * test_cb, 0x33u), gm8(6u * test_cb, 0x33u);
+                std::vector<uint8_t> rm16(6u * test_cb, 0x55u), gm16(6u * test_cb, 0x55u);
+                uint8_t* rd8[6], *gd8[6], *rd16[6], *gd16[6];
+                for (int k = 0; k < 6; ++k) {
+                    rd8[k] = rm8.data() + k * test_cb;
+                    gd8[k] = gm8.data() + k * test_cb;
+                    rd16[k] = rm16.data() + k * test_cb;
+                    gd16[k] = gm16.data() + k * test_cb;
+                }
+                const uint8_t mc8[6] = {0u, 1u, 0x25u, 0x9Bu, 1u, 0xE3u};
+                const uint16_t mc16[6] = {0u, 1u, 0x0047u, 0x4321u, 0x8001u, 0xF00Du};
+                dispatch_stream_mul_add_gf8_1src(IsaLevel::Scalar, rd8, 6u, srcs[0], mc8, test_cb, acc);
+                dispatch_stream_mul_add_gf8_1src(isa, gd8, 6u, srcs[0], mc8, test_cb, acc);
+                CHECK(rm8 == gm8);
+
+                dispatch_stream_mul_add_gf16_1src(IsaLevel::Scalar, rd16, 6u, srcs[1], mc16, test_cb, acc);
+                dispatch_stream_mul_add_gf16_1src(isa, gd16, 6u, srcs[1], mc16, test_cb, acc);
+                CHECK(rm16 == gm16);
+            }
+
+            // 5. stream_v3_eval_cache, stream_v3_add_src_slide, stream_v3_patch_cache_batch
+            {
+                std::vector<uint8_t> r_raw(srcs[0], srcs[0] + test_cb), g_raw(srcs[0], srcs[0] + test_cb);
+                std::vector<uint8_t> r_crt(46u * test_cb, 0x18u), g_crt(46u * test_cb, 0x18u);
+                std::vector<uint8_t> r_mom(4u * test_cb, 0x44u), g_mom(4u * test_cb, 0x44u);
+                const uint16_t yp_in[4] = {0x0003u, 0x001Bu, 0x1234u, 0xABCDu};
+                const uint16_t yp_ev[4] = {0x0002u, 0x0008u, 0x2345u, 0x9876u};
+
+                // Single-packet patch (warmup path incl. 0xFFFFu folded bucket)
+                const uint16_t w_s0 = 0u, w_s1 = 1u, w_s2 = 0xFFFFu;
+                const uint8_t* w_src = srcs[2];
+                dispatch_stream_v3_patch_cache_batch(
+                    IsaLevel::Scalar, r_crt.data(), r_mom.data(), &w_src, &w_s0, &w_s1, &w_s2, yp_in, 1u, test_cb);
+                dispatch_stream_v3_patch_cache_batch(
+                    isa, g_crt.data(), g_mom.data(), &w_src, &w_s0, &w_s1, &w_s2, yp_in, 1u, test_cb);
+                CHECK(r_crt == g_crt && r_mom == g_mom);
+
+                // Slide with bank-0 same bucket, bank-1 distinct buckets, bank-2 folded->active
+                dispatch_stream_v3_add_src_slide(
+                    IsaLevel::Scalar, r_raw.data(),
+                    r_crt.data(), r_crt.data() + test_cb, nullptr,
+                    r_crt.data(), r_crt.data() + 2u * test_cb, g_crt.empty() ? nullptr : (r_crt.data() + 3u * test_cb),
+                    r_mom.data(), srcs[3], yp_ev, yp_in, test_cb);
+                dispatch_stream_v3_add_src_slide(
+                    isa, g_raw.data(),
+                    g_crt.data(), g_crt.data() + test_cb, nullptr,
+                    g_crt.data(), g_crt.data() + 2u * test_cb, g_crt.data() + 3u * test_cb,
+                    g_mom.data(), srcs[3], yp_ev, yp_in, test_cb);
+                CHECK(r_raw == g_raw && r_crt == g_crt && r_mom == g_mom);
+
+                // Batch cache patch (5 packets incl. 0xFFFFu skipped folded slots)
+                const uint16_t s0s[5] = {0u, 1u, 2u, 0u, 3u};
+                const uint16_t s1s[5] = {4u, 0xFFFFu, 5u, 4u, 0xFFFFu};
+                const uint16_t s2s[5] = {6u, 7u, 0xFFFFu, 0xFFFFu, 6u};
+                uint16_t yp_flat[20];
+                for (uint32_t k = 0u; k < 20u; ++k) yp_flat[k] = static_cast<uint16_t>((k * 0x1357u) ^ 1u);
+                dispatch_stream_v3_patch_cache_batch(
+                    IsaLevel::Scalar, r_crt.data(), r_mom.data(), srcs, s0s, s1s, s2s, yp_flat, 5u, test_cb);
+                dispatch_stream_v3_patch_cache_batch(
+                    isa, g_crt.data(), g_mom.data(), srcs, s0s, s1s, s2s, yp_flat, 5u, test_cb);
+                CHECK(r_crt == g_crt && r_mom == g_mom);
+
+                // Fused cache eval: contiguous & gathered CRT pointers, with/without wire, forward & reverse strips
+                uint8_t ec46[46];
+                for (uint32_t i = 0u; i < 46u; ++i) ec46[i] = static_cast<uint8_t>((i * 37u + 1u) & ((i == 5u) ? 0u : 0xFFu));
+                const uint8_t ec[7] = {0x01u, 0x00u, 0x5Au, 0xA5u, 0xFFu, 0x13u, 0x01u};
+                const uint16_t wm[4] = {0x0103u, 0x2468u, 0x9BDFu, 0x0201u};
+                const uint8_t* g_ptrs[7] = {
+                    g_crt.data() + 7u * test_cb, g_crt.data() + 2u * test_cb,
+                    g_crt.data() + 5u * test_cb, g_crt.data() + 0u * test_cb,
+                    g_crt.data() + 3u * test_cb, g_crt.data() + 6u * test_cb,
+                    g_crt.data() + 1u * test_cb,
+                };
+                for (bool with_wire : {false, true}) {
+                    for (bool rev : {false, true}) {
+                        const uint8_t* wptr = with_wire ? srcs[1] : nullptr;
+                        std::vector<uint8_t> r_out(test_cb, 0xEEu), g_out(test_cb, 0xEEu);
+                        dispatch_stream_v3_eval_cache(
+                            IsaLevel::Scalar, r_out.data(), wptr, r_crt.data(), nullptr,
+                            ec46, 46u, r_mom.data(), wm,
+                            srcs, s0s, s1s, s2s, yp_flat, 5u, test_cb, rev);
+                        dispatch_stream_v3_eval_cache(
+                            isa, g_out.data(), wptr, g_crt.data(), nullptr,
+                            ec46, 46u, g_mom.data(), wm,
+                            srcs, s0s, s1s, s2s, yp_flat, 5u, test_cb, rev);
+                        CHECK(r_out == g_out && r_crt == g_crt && r_mom == g_mom);
+
+                        dispatch_stream_v3_eval_cache(
+                            IsaLevel::Scalar, r_out.data(), wptr, r_crt.data(), g_ptrs,
+                            ec, 7u, r_mom.data(), wm,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, test_cb, rev);
+                        dispatch_stream_v3_eval_cache(
+                            isa, g_out.data(), wptr, g_crt.data(), g_ptrs,
+                            ec, 7u, g_mom.data(), wm,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, test_cb, rev);
+                        CHECK(r_out == g_out);
+                    }
+                }
+
+                // Tier 0 Pure-GF(2^8) moments & weights + pairwise shared CRT banks
+                const uint16_t yp8_in[4] = {0x0003u, 0x001Bu, 0x0045u, 0x00CDu};
+                const uint16_t yp8_ev[4] = {0x0002u, 0x0008u, 0x0077u, 0x00FEu};
+                dispatch_stream_v3_add_src_slide(
+                    IsaLevel::Scalar, r_raw.data(),
+                    r_crt.data(), r_crt.data() + test_cb, nullptr,
+                    r_crt.data(), r_crt.data() + 2u * test_cb, r_crt.data() + 3u * test_cb,
+                    r_mom.data(), srcs[4], yp8_ev, yp8_in, test_cb);
+                dispatch_stream_v3_add_src_slide(
+                    isa, g_raw.data(),
+                    g_crt.data(), g_crt.data() + test_cb, nullptr,
+                    g_crt.data(), g_crt.data() + 2u * test_cb, g_crt.data() + 3u * test_cb,
+                    g_mom.data(), srcs[4], yp8_ev, yp8_in, test_cb);
+                CHECK(r_raw == g_raw && r_crt == g_crt && r_mom == g_mom);
+
+                const uint16_t s0s8[5] = {0u, 0u, 2u, 3u, 4u};
+                const uint16_t s1s8[5] = {4u, 5u, 6u, 6u, 0xFFFFu};
+                const uint16_t s2s8[5] = {7u, 7u, 0xFFFFu, 8u, 9u};
+                uint16_t yp8_flat[20];
+                for (uint32_t k = 0u; k < 20u; ++k) yp8_flat[k] = static_cast<uint16_t>(((k * 37u + 5u) & 0xFEu) | 1u);
+                dispatch_stream_v3_patch_cache_batch(
+                    IsaLevel::Scalar, r_crt.data(), r_mom.data(), srcs, s0s8, s1s8, s2s8, yp8_flat, 5u, test_cb);
+                dispatch_stream_v3_patch_cache_batch(
+                    isa, g_crt.data(), g_mom.data(), srcs, s0s8, s1s8, s2s8, yp8_flat, 5u, test_cb);
+                CHECK(r_crt == g_crt && r_mom == g_mom);
+
+                const uint16_t wm8[4] = {0x0003u, 0x0000u, 0x00DFu, 0x0001u};
+                const uint8_t* r_ptrs8[6] = {
+                    r_crt.data() + 0u * test_cb, r_crt.data() + 2u * test_cb,
+                    r_crt.data() + 4u * test_cb, r_crt.data() + 6u * test_cb,
+                    r_crt.data() + 7u * test_cb, r_crt.data() + 9u * test_cb,
+                };
+                const uint8_t* g_ptrs8[6] = {
+                    g_crt.data() + 0u * test_cb, g_crt.data() + 2u * test_cb,
+                    g_crt.data() + 4u * test_cb, g_crt.data() + 6u * test_cb,
+                    g_crt.data() + 7u * test_cb, g_crt.data() + 9u * test_cb,
+                };
+                for (bool with_wire : {false, true}) {
+                    for (bool rev : {false, true}) {
+                        const uint8_t* wptr = with_wire ? srcs[0] : nullptr;
+                        std::vector<uint8_t> r_out(test_cb, 0xAAu), g_out(test_cb, 0xAAu);
+                        dispatch_stream_v3_eval_cache(
+                            IsaLevel::Scalar, r_out.data(), wptr, r_crt.data(), r_ptrs8,
+                            ec, 6u, r_mom.data(), wm8,
+                            srcs, s0s8, s1s8, s2s8, yp8_flat, 5u, test_cb, rev);
+                        dispatch_stream_v3_eval_cache(
+                            isa, g_out.data(), wptr, g_crt.data(), g_ptrs8,
+                            ec, 6u, g_mom.data(), wm8,
+                            srcs, s0s8, s1s8, s2s8, yp8_flat, 5u, test_cb, rev);
+                        CHECK(r_out == g_out && r_crt == g_crt && r_mom == g_mom);
+
+                        dispatch_stream_v3_eval_cache(
+                            IsaLevel::Scalar, r_out.data(), wptr, r_crt.data(), r_ptrs8,
+                            ec, 6u, r_mom.data(), wm8,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, test_cb, rev);
+                        dispatch_stream_v3_eval_cache(
+                            isa, g_out.data(), wptr, g_crt.data(), g_ptrs8,
+                            ec, 6u, g_mom.data(), wm8,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, 0u, test_cb, rev);
+                        CHECK(r_out == g_out);
+                    }
+                }
+            }
         }
 
         // stream_uep_dot_gf32_1dst
@@ -578,16 +722,13 @@ void test_r2_misaligned_tails_nr8_and_zero_cache(const std::vector<IsaLevel>& is
             }
         }
 
-        // B1-06: stream_m2_eval_cache zero-fills dst when d == 0 or A == 0 across all ISAs!
+        // B1-06: stream_xor_1dst & stream_dot_gf8_1dst zero-fill dst when cnt == 0 && !accumulate across all ISAs!
         const uint8_t zc8[4] = {1u, 2u, 3u, 4u};
-        const uint16_t zc16[4] = {5u, 6u, 7u, 8u};
-        std::vector<uint8_t> dst_d0(CB, 0xEEu), dst_a0(CB, 0xFFu), dst_cm_a0(CB, 0xAAu), zeros(CB, 0u);
-        dispatch_stream_m2_eval_cache(isa, dst_d0.data(), slab.data(), 4u, 0u, zc8, zc16, CB);
-        dispatch_stream_m2_eval_cache(isa, dst_a0.data(), slab.data(), 0u, 5u, zc8, zc16, CB);
-        dispatch_stream_m2_eval_cache_cm_d5(isa, dst_cm_a0.data(), slab.data(), 0u, zc8, zc16, CB);
+        std::vector<uint8_t> dst_x0(CB, 0xEEu), dst_d0(CB, 0xFFu), zeros(CB, 0u);
+        dispatch_stream_xor_1dst(isa, dst_x0.data(), srcs, 0u, CB, false);
+        dispatch_stream_dot_gf8_1dst(isa, dst_d0.data(), srcs, zc8, 0u, CB, false);
+        CHECK(dst_x0 == zeros);
         CHECK(dst_d0 == zeros);
-        CHECK(dst_a0 == zeros);
-        CHECK(dst_cm_a0 == zeros);
     }
     std::printf("[PASS] R2 misaligned spans, NR=8 matmul, cnt={0,1,2,31,32,33}, and B1-06 empty-cache zero-fill\n");
 }
@@ -693,6 +834,93 @@ int main() {
     test_19_v2_stream_dispatch_leaves(isas);
     test_r2_misaligned_tails_nr8_and_zero_cache(isas);
     test_stream_deinterleave4_isas(isas);
+
+    // SV-BUG-05 [P2]: Bit-exact parity of stream_uep_gf8_to_gf32_dot_1dst_scalar against all supported SIMD ISAs
+    {
+        SplitMix64 rng5(0xB06055CA1AULL);
+        constexpr size_t P5 = 192u;
+        std::vector<uint8_t> src_buf(9u * P5);
+        fill_rand(src_buf.data(), src_buf.size(), rng5);
+        const uint8_t* s_ptrs[9];
+        uint16_t s_q8[9];
+        uint32_t s_c32[9];
+        for (uint32_t i = 0u; i < 9u; ++i) {
+            s_ptrs[i] = src_buf.data() + i * P5;
+            s_q8[i] = static_cast<uint16_t>(16u + i * 16u);
+            s_c32[i] = rng5.next32() | 1u;
+        }
+        for (bool acc : {false, true}) {
+            std::vector<uint8_t> ref_out(4u * P5, 0xA5u);
+            serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_scalar(
+                ref_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+            for (IsaLevel isa : isas) {
+                std::vector<uint8_t> got_out(4u * P5, 0xA5u);
+                switch (isa) {
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
+                    case IsaLevel::Avx512Gfni:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_AVX512_KERNELS)
+                    case IsaLevel::Avx512:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_avx512(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
+                    case IsaLevel::Avx2Gfni:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_avx2_gfni(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_AVX2_KERNELS)
+                    case IsaLevel::Avx2:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_avx2(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_AVX128_KERNELS)
+                    case IsaLevel::Avx128:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_avx128(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_SSSE3_KERNELS)
+                    case IsaLevel::Ssse3:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_ssse3(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_NEON_KERNELS)
+                    case IsaLevel::Neon:
+#if defined(SERVAL_HAS_NEON_SHA3_KERNELS)
+                        if (serval::detail::arm64_has(serval::detail::NeonSha3)) {
+                            serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_neon_sha3(
+                                got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                            break;
+                        }
+#endif
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_neon(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+#if defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+                    case IsaLevel::WasmSimd128:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_wasm_simd128(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+#endif
+                    default:
+                        serval::v2::stream::stream_uep_gf8_to_gf32_dot_1dst_scalar(
+                            got_out.data(), s_ptrs, s_q8, s_c32, 9u, P5, 48u, acc);
+                        break;
+                }
+                CHECK(ref_out == got_out);
+            }
+        }
+    }
+
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(SERVAL_ENABLE_TEST_HOOKS)
     if (isa_supported(IsaLevel::Neon)) {
         const std::vector<IsaLevel> neon_only = {IsaLevel::Scalar, IsaLevel::Neon};
