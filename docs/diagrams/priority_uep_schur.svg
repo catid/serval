@@ -63,10 +63,10 @@
   <!-- Worked 3x4 Schur Trace -->
   <rect x="532" y="242" width="426" height="92" rx="6" fill="#ECFDF5" stroke="#6EE7B7"/>
   <text x="546" y="261" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.3" font-weight="bold" fill="#065F46">Worked 4-Loss Example (2 HIGH + 2 LOW lost, only 3 repairs!):</text>
-  <text x="546" y="279" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">HIGH_ONLY: 0x76*x_H2 ^ 0x78*x_H3             = 0x12 (Stage 1)</text>
-  <text x="546" y="296" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">ALL #1:    0x01*x_H2             ^ x_L0^x_L1 = 0xA2 (Stage 2)</text>
-  <text x="546" y="313" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">ALL #2:    0x01*x_H2 ^ 0x01*x_H3 ^ x_L0^x_L1 = 0x40 (Stage 2)</text>
-  <text x="546" y="328" font-family="DejaVu Sans Mono, monospace" font-size="10.6" font-weight="bold" fill="#047857">ALL#1 ^ ALL#2 =&gt; x_H3 = 0xE2 -&gt; x_H2 = 0x9C (100% HIGH solved!)</text>
+  <text x="546" y="279" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">HIGH@E=4:  0x76*x_H2 ^ 0x78*x_H3             = 0x12 (Stage 1)</text>
+  <text x="546" y="296" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">ALL@E=3:   0x01*x_H2   [pre-H3]  ^ x_L0^x_L1 = 0xA2 (Stage 2)</text>
+  <text x="546" y="313" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">ALL@E=4:   0x01*x_H2 ^ 0x01*x_H3 ^ x_L0^x_L1 = 0x40 (Stage 2)</text>
+  <text x="546" y="328" font-family="DejaVu Sans Mono, monospace" font-size="10.6" font-weight="bold" fill="#047857">ALL@E=3^E=4 =&gt; x_H3 = 0xE2 -&gt; x_H2 = 0x9C (100% HIGH solved!)</text>
 
   <!-- Honest Recovery Distinction -->
   <rect x="532" y="342" width="426" height="64" rx="6" fill="#FFFBEB" stroke="#FCD34D"/>

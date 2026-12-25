@@ -2,7 +2,7 @@
   <rect x="2" y="2" width="996" height="416" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
 
   <text x="28" y="34" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#0F172A">Tiny Mode (T32): Causal Staircase Trace-Mismatch &amp; 67-Byte Self-Describing Frame</text>
-  <text x="28" y="54" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#475569">Auto-selected for max_packet_bytes &lt;= 64 and W &lt;= 128: 3 bytes total wire overhead in a 30.56 KiB caller workspace (W = 64).</text>
+  <text x="28" y="54" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#475569">Auto-selected for max_packet_bytes &lt;= 64 and W &lt;= 128: 3 bytes total wire overhead in a 29.56 KiB caller workspace (W = 64).</text>
 
   <!-- Left Card: Causal Staircase & Trace Mismatch -->
   <rect x="24" y="72" width="468" height="328" rx="10" fill="#FFFFFF" stroke="#6366F1" stroke-width="1.8"/>
@@ -21,14 +21,14 @@
   <!-- Ordinary vs Shifted comparison -->
   <rect x="42" y="232" width="432" height="66" rx="6" fill="#FEF2F2" stroke="#FCA5A5"/>
   <text x="54" y="251" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#991B1B">Unshifted / GF(2^8) Cauchy fails on valid causal staircases:</text>
-  <text x="54" y="269" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#7F1D1D">x = (0x80,0x81,0x84), y = (0,2,7) -&gt; det(M * C_gf8) = 0x00 (SINGULAR!)</text>
+  <text x="54" y="269" font-family="DejaVu Sans Mono, monospace" font-size="10.8" fill="#7F1D1D">x=(111,1,2) [0x80^x], y=(0,1,2) -&gt; det(M * C_gf8) = 0x00 (SINGULAR!)</text>
   <text x="54" y="286" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#991B1B">Clearing denominators gives monic degree-4 P_M(T) with [T^3]P_M = x0^x2^y0^y2.</text>
 
   <rect x="42" y="308" width="432" height="78" rx="6" fill="#ECFDF5" stroke="#6EE7B7"/>
   <text x="54" y="327" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#065F46">T32 Shift T = 0x80000000 in GF(2^32) (Lean: 30 / 30 e &lt;= 3 masks):</text>
   <text x="54" y="345" font-family="DejaVu Sans Mono, monospace" font-size="10.6" fill="#064E3B">minpoly(T) = X^4 + 0x80 X^3 + 0x8F X^2 + 0xC0 X + 0x28</text>
   <text x="54" y="362" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.8" fill="#065F46">Labels x_r, y_s in W_128 = {0..127} =&gt; [T^3]P_M in W_128, but trace(T) = 0x80!</text>
-  <text x="54" y="378" font-family="DejaVu Sans Mono, monospace" font-size="10.8" font-weight="bold" fill="#047857">0x80 != x0^x2^y0^y2 =&gt; P_M(T) != 0 =&gt; det = 0x69FA69BC != 0</text>
+  <text x="54" y="378" font-family="DejaVu Sans Mono, monospace" font-size="10.8" font-weight="bold" fill="#047857">0x80 != x0^x2^y0^y2 (0x6F) =&gt; P_M(T) != 0 =&gt; det = 0x69FA69BC != 0</text>
 
   <!-- Right Card: 67 B Wire Frame & Bijective Sentinel Framing -->
   <rect x="508" y="72" width="468" height="328" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8"/>

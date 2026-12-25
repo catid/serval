@@ -14,7 +14,7 @@ When packets drop during a voice call, live video broadcast, or multiplayer game
 
 **Why rolling isn't MDS — and Cauchy fallback.** Any fixed-size summary spans finite algebraic rank, so a long stationary burst can eventually exceed what summaries alone separate. After up to four rolling repairs at one endpoint — or on `SERVAL_TAIL` for a blackout or stream tail — Serval switches automatically to full-window `GF(2³²)` Cauchy equations with exact MDS rank.
 
-**Tiny packets without header bloat (`Tiny` mode, `67 B`).** On `0..64 B` VoIP or game ticks (`W <= 128`), multi-byte length headers waste bandwidth and inline repairs see a causal staircase where ordinary `GF(2⁸)` Cauchy can turn singular. Serval packs variable-length recovery into a `67`-byte frame (`3 B` overhead in `30.56 KiB` RAM at `W = 64`), shifting 7-bit labels by `T = 0x80000000` in `GF(2³²)` so trace mismatch keeps all `30` `1..3`-packet causal staircases nonsingular.
+**Tiny packets without header bloat (`Tiny` mode, `67 B`).** On `0..64 B` VoIP or game ticks (`W <= 128`), multi-byte length headers waste bandwidth and inline repairs see a causal staircase where ordinary `GF(2⁸)` Cauchy can turn singular. Serval packs variable-length recovery into a `67`-byte frame (`3 B` overhead in `29.56 KiB` RAM at `W = 64`), shifting 7-bit labels by `T = 0x80000000` in `GF(2³²)` so trace mismatch keeps all `30` `1..3`-packet causal staircases nonsingular.
 
 **Keyframes before disposable leaves (`Priority` mode).** In live `H.264`/`HEVC`/`AV1` video, losing a keyframe freezes playback while losing a leaf frame barely registers. Serval weaves nested `HIGH`, `HIGH + MED`, and `ALL` repairs over unpadded packets — placing `W <= 128` coordinates in the `128`-element subgroup `{0..127}` of `GF(2⁸)` against coset poles `>= 128` so mixed-scope `3 × 3` systems never lose rank — and runs an `H`-first Schur solver that recovers keyframes before lower tiers are solvable.
 
@@ -23,7 +23,7 @@ When packets drop during a voice call, live video broadcast, or multiplayer game
 | Engine | Selection (`serval_stream_params_t`) | Bounds | Wire Frame | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | **Priority** | `SERVAL_MODE_PRIORITY` (`_8` / `_16`) | `W = 16..256`, `0..16,383 B` | `20 B` `CRC-16` + unpadded data | Live video & SFU relays (`HIGH` recovers first) |
-| **Tiny (`T32`)** | `SERVAL_MODE_TINY`, or `AUTO` (`S<=64, W<=128`) | `W = 1..128`, `0..64 B` | Exact `67 B` (`3 B` overhead) | VoIP, game ticks & control (`30.56 KiB` RAM @ `W=64`) |
+| **Tiny (`T32`)** | `SERVAL_MODE_TINY`, or `AUTO` (`S<=64, W<=128`) | `W = 1..128`, `0..64 B` | Exact `67 B` (`3 B` overhead) | VoIP, game ticks & control (`29.56 KiB` RAM @ `W=64`) |
 | **General** | `SERVAL_MODE_GENERAL`, or `AUTO` (`S>64` or `W>128`) | `W = 1..16,384`, `0..65,536 B` | `8 B` + coded slot | UDP/QUIC tunnels, robotics & wide-window streams |
 
 ## Performance at a Glance
@@ -36,7 +36,7 @@ Measured on an `AMD Ryzen Threadripper 9980X` (`AVX-512+GFNI`, 1 core unless not
 | **Incremental Decode** (`1,408 B`, `W = 128`) | **`10.10 GB/s`** (`1T`, `5%`) · **`48.63 GB/s`** (`8T`, `10%`) | **`0.49 GB/s`** (`1T`, `5%`) · **`4.69 GB/s`** (`8T`, `10%`) rebuilt · **`18.73 GB/s`** (`8T`, `99%` loss) |
 | **Priority Media & SFU** (`16T`, `W = 128`) | **`209.3 GB/s`** encode · **`41.1 GB/s`** SFU relay (`16` warm) | **`261.4 GB/s`** wire · **`6.23 GB/s`** rebuilt · **`35.6` / `17.9 GB/s`** across `512` cold streams |
 | **`1080p60` Live Video** (`<= 1.25×` wire) | **`8.55 s/min`** freeze vs. `13.52 s/min` equal protection | **`37%` fewer freeze seconds** across `24` H.264/HEVC/AV1 traces with paid RTCP NACK |
-| **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | **`0.61–0.67 GB/s`** `67 B` emit · `1`–`3` packet bursts in **`30.56 KiB`** workspace |
+| **Tiny `67`-Byte Framing** (`W = 64`, `1T`) | **`100–110 ns`** emit · **`160–221 ns`** repair ingest | **`0.61–0.67 GB/s`** `67 B` emit · `1`–`3` packet bursts in **`29.56 KiB`** workspace |
 
 ![Serval Causal Sliding-Window Streaming Multi-ISA Portability & External Competitors](docs/charts/mode2_isa_and_competitors.png)
 

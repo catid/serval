@@ -40,7 +40,7 @@ Keeping six distinct integers straight makes every file in `src/internal/` trans
 | :--- | :--- | :--- |
 | **Source sequence `s`** | `uint64_t` (`0, 1, 2, ...`) | Monotonic 0-based packet counter assigned by `add_source`. Never wraps during a session. |
 | **Exclusive endpoint `E_r`** | `uint64_t` (`newest_seq + 1`) | Repair frame `r` covers `I_r = [max(0, E_r - w_r), E_r)` (`w_r = min(E_r, W)` unless narrowed by `request.span`). Sent modulo `2³²` (General `8 B`), `2¹⁶` (Priority `20 B`), or `2⁸` (Tiny `2 B`) and unwrapped against the receiver's 64-bit frontier. |
-| **Physical ring slot** | `uint32_t` | `s % W` in `R4Encoder`; `s % ring_alloc_slots` in `M2Decoder`; `s % P_phys` (`64` or `128`) in `T32`; `s & 255` in `UepEncoder`. |
+| **Physical ring slot** | `uint32_t` | `s % W` in `R4Encoder` and `s % R` (`R = W + J + 128`) in `M2Decoder` (extra `ring_alloc_slots - R` slots hold overflow pivot RHS payloads); `s % P_phys` (`64` or `128`) in `T32Encoder` and `s % (W + J)` in `T32Decoder`; `s & (next_pow2(W) - 1)` in `UepEncoder` and `s & (next_pow2(W + J + 64) - 1)` in `UepDecoder`. |
 | **Rolling ordinal `r` vs. Cauchy cursor `k`** | `31`-bit (`0 .. 2³¹ - 1`) | In General mode, `bit 63 == 0` carries rolling ordinal `r` (`rolling_next++`); `bit 63 == 1` carries persistent Cauchy cursor `k` (`cauchy_cursor`, which persists modulo `2³¹` across advancing endpoints!). |
 | **General odd-moment coordinate `y(s)`** | `GF(2⁸)×` or `GF(2¹⁶)×` | Fixed to global sequence `s` (`0` moving-origin shifts!): `y_8(s) = (s % 255) + 1` (`1..255`) on Tier 0 (`W = 64..255`); `y_16(s) = (s % 65535) + 1` (`1..65535`) on Tiers 1–2 (`W = 256..16,384`). |
 | **General Cauchy labels `(x_k, y_s)`** | `GF(2³²)` | `x_k = 0x80000000 \| (k & 0x7FFFFFFF)` (`MSB = 1`) and `y_s = s & 0x7FFFFFFF` (`MSB = 0`). Disjoint hyperplanes guarantee `x_k ⊕ y_s != 0`. |
@@ -197,7 +197,7 @@ Because every row label `x_k` has bit `31` set (`1`) and every column label `y_s
 
 1. **Fast In-Order Systematic Ingest (`30 ns` `p50`):** When `active_pivots == 0` and `deferred_count == 0`, arriving in-order source packets write directly into the circular source ring (`R = W + J + 128`) and bump `known_contig_end` in `O(1)` without touching solver memory.
 2. **4-Mode Adaptive Known-Source Cancellation:** When a rolling repair arrives covering `I_r`, `M2-DEC` cancels known packets `K_I` to isolate missing packets `X_I` by picking the cheapest of four exact paths:
-   - *Direct sparse ring scan* when `|K_I|` is tiny (`<= ~11..15` packets);
+   - *Direct sparse ring scan* when `|K_I|` is small (`<= 22` on Tier 0 or `<= 44` on Tiers 1–2 when cold, or `<= 10` when `diff_ops >= |K_I|` on a warm cache);
    - *Non-mutating shadow frozen-diff* during dense bursts so a stationary cached summary is reused without thrashing;
    - *Paired symmetric-difference cache patch* (`stream_v3_patch_cache_batch`) updating only `K_prev △ K_I`;
    - *Full CRT + odd-moment cache rebuild* after large jumps.
@@ -213,7 +213,7 @@ Because every row label `x_k` has bit `31` set (`1`) and every column label `y_s
 
 ## 4. Tiny Mode (`T32`, 67-Byte Self-Describing Frames)
 
-When `max_packet_bytes <= 64` and `window_packets <= 128`, `SERVAL_MODE_AUTO` (or explicit `SERVAL_MODE_TINY`) routes to **`T32`** (`src/internal/v2_stream/t32_stream.cpp`). An `8 B` General header + `4 B` length prefix would add `12 B` (`18.8%`) of framing overhead to a `64 B` VoIP/game packet; `T32` cuts total framing overhead to **3 bytes** (`67 B` fixed wire frame) inside a **`30.56 KiB`** (`5,568 + 25,728 B`) total encoder + decoder workspace at `W = 64`.
+When `max_packet_bytes <= 64` and `window_packets <= 128`, `SERVAL_MODE_AUTO` (or explicit `SERVAL_MODE_TINY`) routes to **`T32`** (`src/internal/v2_stream/t32_stream.cpp`). An `8 B` General header + `4 B` length prefix would add `12 B` (`18.8%`) of framing overhead to a `64 B` VoIP/game packet; `T32` cuts total framing overhead to **3 bytes** (`67 B` fixed wire frame) inside a **`29.56 KiB`** (`4,544 + 25,728 B` = `30,272 B`) total encoder + decoder workspace at `W = 64` (`40.06 KiB` = `8,640 + 32,384 B` at `W = 128`).
 
 ![Tiny Mode T32 Causal Staircase & 67-Byte Wire Frame](docs/diagrams/t32_staircase_and_frame.svg)
 
@@ -334,7 +334,7 @@ z_0^-1 ^ z_1^-1 ^ z_2^-1  =  192 ^ (y_0 ^ y_1 ^ y_2).
 | **Rows `68 .. 70`** (`0xB0` `GF(2⁸)`) | `{z_2, z_2², z_2³}`, `z_2 = (128 ⊕ y)⁻¹` (pole `128 ∉ H`) | Shifted Priority Bank **`B2`** for 3rd overlapping causal sub-window |
 | **Rows `71 .. 73`** (`0xB0` `GF(2⁸)`) | `{z_3, z_3², z_3³}`, `z_3 = (129 ⊕ y)⁻¹` (pole `129 ∉ H`) | Shifted Priority Bank **`B3`** for 4th overlapping causal sub-window |
 | **`4th` Mixed Row** (`0xAC..0xAF`, `ord16 = 0..3`, `2`-plane `GF(2¹⁶)`) | `z_0² + u · z_0³` (`b = 0`), or `z_b³ + u · z_b⁴` (`b = 1..3`) | **Why `z² + u·z³` works:** Over `GF(2⁸)` source bytes `w_j`, `Sum (z_j² + u·z_j³) w_j = (Sum z_j² w_j) + u·(Sum z_j³ w_j) = 0` in `GF(2¹⁶)` forces **BOTH** `GF(2⁸)` sums to vanish (`A + u·B = 0 => A = 0` and `B = 0`!). That single `2`-plane repair (`2` byte-muls/B instead of `9`!) cures `100%` of `4 × 4` 2-scope rank drops (such as `y = (0, 1, 2, 78)`, where a pure-`GF(2⁸)` `z³` row drops to rank `3`!) |
-| **`5th+` / 3-Tier / `SERVAL_TAIL`** (`0xA4..0xAB`, `ord16 = 0..65535`, `4`-plane `GF(2³²)`) | `((0x80000000 \| k) ⊕ y_s)⁻¹` in `GF(2³²)` | Lossless single-pass `GF(2⁸) -> GF(2³²)` Cauchy promotion (`stream_uep_gf8_to_gf32_dot_1dst_*`, Lean Thm 23 proves strict `+1` rank on any `<= 4`-support `GF(2⁸)` nullvector) |
+| **`5th+` / 3-Tier / `SERVAL_TAIL`** (`0xA4..0xAB`, `ord16 = 0..65535`, `4`-plane `GF(2³²)`) | `(x_r(epoch, ord16) ⊕ (s & 0x7FFFFFFF))⁻¹` in `GF(2³²)` (`x_r = 0x80000000 \| (perm30(epoch, ord16>>1) << 1) \| (ord16 & 1)`) | Lossless single-pass `GF(2⁸) -> GF(2³²)` Cauchy promotion (`stream_uep_gf8_to_gf32_dot_1dst_*`, Lean Thm 23 proves strict `+1` rank on any `<= 4`-support `GF(2⁸)` nullvector) |
 
 ### 5.3 Priority Profile Selection Table (`16 <= W <= 256`)
 
@@ -350,7 +350,7 @@ Partition missing packets into `HIGH`-classified unknowns `x_H` and `MED`/`LOW` 
 - **Stage 1 (`piv_stage == 1`):** Rows supported **solely** on `x_H` (`[A | 0]`).
 - **Stage 2 (`piv_stage == 2`):** Mixed rows with nonzero `x_ML` entries (`[B | C]`), which **always pivot on `x_ML` (`C`) columns first** so `x_ML` unknowns never contaminate Stage 1! Whenever eliminating `C` cancels a Stage-2 row's entire `x_ML` tail, that Schur-complement row **promotes into Stage 1**, potentially solving `x_H` singletons immediately even while `x_ML` remains underdetermined!
 
-- *Worked `3 × 4` Schur trace (`verify_doc_examples.py` Part B Test 5):* `4` packets are lost: `2` `LOW` (`s = 0, 1` with bytes `x_L0 = 0x31, x_L1 = 0x0F`) and `2` `HIGH` (`s = 2, 3` with bytes `x_H2 = 0x9C, x_H3 = 0xE2`). Only **`3` repairs** arrive (`3 < 4`, so the full `4`-packet system is unsolvable!):
+- *Worked `3 × 4` Schur trace (`verify_doc_examples.py` Part B Test 5):* `4` packets are lost: `2` `LOW` (`s = 0, 1` with bytes `x_L0 = 0x41, x_L1 = 0x7F`) and `2` `HIGH` (`s = 2, 3` with bytes `x_H2 = 0x9C, x_H3 = 0xE2`). Only **`3` repairs** arrive (`3 < 4`, so the full `4`-packet system is unsolvable!):
   1. `HIGH_ONLY` (`B0` row `64`, `z_2² = 0x76, z_3² = 0x78`): `0x76·x_H2 ⊕ 0x78·x_H3 = 0x12` (enters **Stage 1**).
   2. `ALL #1` (covering `{0, 1, 2}`, row `0` pure XOR): `x_H2 ⊕ x_L0 ⊕ x_L1 = 0xA2` (enters **Stage 2**, pivots on `x_L0`).
   3. `ALL #2` (covering `{0, 1, 2, 3}`, row `0` pure XOR): `x_H2 ⊕ x_H3 ⊕ x_L0 ⊕ x_L1 = 0x40` (enters **Stage 2**; eliminating pivot `x_L0` via `ALL #2 ⊕ ALL #1` cancels **both** `x_L0` and `x_L1`, leaving `x_H3 = 0xA2 ⊕ 0x40 = 0xE2` -> promotes to **Stage 1**!).
@@ -399,7 +399,7 @@ k * (A_0 + A_1 * v)  =  (k * A_0)  +  (k * A_1) * v     (no v^2 reduction needed
 | **`emit_repair`** | **`O(T_tier · S)`** (`10` summary slots on Tier 0, `22` on Tier 1, `28` on Tier 2 — **independent of `W`!**) | `O(w_r · S)` (`2.25` byte-muls/B across `w_r <= W` slots; L1D strip-mined in batch) | `O(w_r · 64 B)` (`100–110 ns` `p50` at `W = 64`) | `O(\|S_r\| · u · q_wire)` (`0` muls on Row `0`; `1` mul/B in `GF(2⁸)`) |
 | **Decoder known cancellation** | **Amortized:** `O((1 + \|K_prev △ K_I\| + T_tier) · S)` via sym-diff cache; **Worst-case jump:** `O(\|K_I\| · S)` cache rebuild | `O(\|K_I\| · S)` (`2.25` byte-muls/B) | `O(\|K_I\| · 64 B)` (`160 ns` 1-hole ingest `p50`) | `O(\|S_r ∩ K\| · u · q_wire)` |
 | **Decoder matrix solve (`e` losses)** | `1`-hole: `O(S)`; Incremental RREF: `O(e²)` scalar + `O(e · S)`/row (`B = 8` panels); Pure-Cauchy burst (`e >= 32`): **Schechter `O(e² + e² · S)`** | Same `M2-DEC` solver + Schechter `O(e²)` burst fastpath | Joint `GF(2³²)` (`64 B`) + `F₂` flag (`8` bits/rep) RREF (`e <= U <= 128`) | 2-Stage `H`-First Schur RREF in `GF(2⁸)` / `GF(2¹⁶)` / promoted `GF(2³²)` |
-| **Preallocated RAM (`serval_plan`)** | Enc: `(W + crt_slots + 5)·S`; Dec: `O(4·U·V + (W + J + U + Q + C_cache)·S)` (`0.21 + 1.14 MiB` at `W=128, S=1408`) | Same (`crt_slots = 0` when `W < 64`) | **`30.56 KiB`** total (`5.44 + 25.13 KiB`) at `W = 64`; `42.06 KiB` at `W = 128` | **`165.5 + 401.2 KiB`** (`U=32, J=16`) or `459.7 KiB` (`U=64, J=32`) at `W=128, S=1200` |
+| **Preallocated RAM (`serval_plan`)** | Enc: `(W + crt_slots + 5)·S`; Dec: `O(4·U·V + (W + J + U + Q + C_cache)·S)` (`0.21 + 1.14 MiB` at `W=128, S=1408`) | Same (`crt_slots = 0` when `W < 64`) | **`29.56 KiB`** total (`4.44 + 25.13 KiB`) at `W = 64`; `40.06 KiB` at `W = 128` | **`164.8 + 401.3 KiB`** (`U=32, J=16`) or `459.8 KiB` (`U=64, J=32`) at `W=128, S=1200` |
 
 ### 7.2 Honest Crossovers — When Rolling Summaries Do NOT Beat Direct Coding
 

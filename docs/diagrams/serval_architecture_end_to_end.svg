@@ -42,7 +42,7 @@
   <text x="362" y="286" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• 0..64 B via 0x01 sentinel + f_s bit</text>
   <text x="362" y="304" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#334155">• (T ^ z) 0-inversion 1-hole fastpath</text>
   <text x="362" y="324" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="bold" fill="#115E59">Decoder: Joint GF(2^32) + F_2 Preflight</text>
-  <text x="362" y="340" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#475569">100-110 ns emit · 30.56 KiB @ W=64</text>
+  <text x="362" y="340" font-family="DejaVu Sans Mono, monospace" font-size="10.2" fill="#475569">100-110 ns emit · 29.56 KiB @ W=64</text>
 
   <!-- Column 3: General Mode -->
   <rect x="672" y="152" width="304" height="196" rx="10" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
