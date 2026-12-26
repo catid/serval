@@ -14,7 +14,10 @@ package serval
 */
 import "C"
 
-import "unsafe"
+import (
+	"math"
+	"unsafe"
+)
 
 const (
 	NoneLimit      uint32 = C.SERVAL_NONE
@@ -233,6 +236,11 @@ func MakePlan(params StreamParams, limits *DecoderLimits) (Plan, error) {
 	var out C.serval_plan_t
 	if err := checkStatus(C.serval_plan(&cp, lptr, &out)); err != nil {
 		return Plan{}, err
+	}
+	if uint64(out.encoder_workspace_bytes) > uint64(math.MaxInt)-320 ||
+		uint64(out.decoder_workspace_bytes) > uint64(math.MaxInt)-320 ||
+		uint64(out.max_repair_bytes) > uint64(math.MaxInt)-64 {
+		return Plan{}, errBoxedNoMemory
 	}
 	return Plan{
 		EncoderWorkspaceBytes: int(out.encoder_workspace_bytes),

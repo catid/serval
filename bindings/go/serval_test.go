@@ -700,3 +700,82 @@ func TestSVBug09EmitRepairBatchErrSizeFrames(t *testing.T) {
 		t.Fatalf("expected frames[1].Bytes == %d required wire bytes, got %d", plan.MaxRepairBytes, frames[1].Bytes)
 	}
 }
+
+
+func TestR6AddRepairBatchNonNilEmptyOutcomesAndConcurrentStreams(t *testing.T) {
+	params := StreamParams{
+		WindowPackets:  64,
+		MaxPacketBytes: 128,
+		Mode:           ModeGeneral,
+		Framing:        FramingVarlen,
+	}
+	plan, err := MakePlan(params, nil)
+	if err != nil {
+		t.Fatalf("MakePlan: %v", err)
+	}
+	enc, err := NewEncoder(params)
+	if err != nil {
+		t.Fatalf("NewEncoder: %v", err)
+	}
+	defer enc.Close()
+
+	dec, err := NewDecoder(params, nil)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	const total = 36
+	const erased = 32
+	payloads := make([][]byte, total)
+	for i := 0; i < total; i++ {
+		p := make([]byte, (i*5)%97)
+		for j := range p {
+			p[j] = byte(i ^ j ^ 0x3C)
+		}
+		payloads[i] = p
+		if _, err := enc.AddSource(p, PriorityHigh); err != nil {
+			t.Fatalf("enc.AddSource(%d): %v", i, err)
+		}
+		if i >= erased {
+			if _, err := dec.AddSource(uint64(i), p, PriorityHigh); err != nil {
+				t.Fatalf("dec.AddSource(%d): %v", i, err)
+			}
+		}
+	}
+
+	dsts := make([][]byte, erased)
+	for i := range dsts {
+		dsts[i] = make([]byte, plan.MaxRepairBytes)
+	}
+	frames := make([]Frame, erased)
+	emitted, err := enc.EmitRepairBatch(dsts, frames, Request{Scope: ScopeTail})
+	if err != nil || emitted != erased {
+		t.Fatalf("EmitRepairBatch: emitted=%d err=%v", emitted, err)
+	}
+	wires := make([][]byte, erased)
+	for i := range wires {
+		wires[i] = dsts[i][:frames[i].Bytes]
+	}
+
+	// [SV-R6-05] Non-nil empty outcomes slice (< len(wires)) MUST be rejected with ErrInvalid!
+	emptyOutcomes := []Outcome{}
+	if n, err := dec.AddRepairBatch(wires, emptyOutcomes); err != ErrInvalid || n != 0 {
+		t.Fatalf("expected (0, ErrInvalid) for non-nil empty outcomes slice, got (%d, %v)", n, err)
+	}
+
+	// Valid 32-repair Cauchy batch recovery with nil outcomes
+	if n, err := dec.AddRepairBatch(wires, nil); err != nil || n != erased {
+		t.Fatalf("AddRepairBatch(nil outcomes): n=%d err=%v", n, err)
+	}
+	out := make([]byte, params.MaxPacketBytes)
+	for i := 0; i < erased; i++ {
+		pkt, ok, err := dec.PopRecovered(out)
+		if err != nil || !ok {
+			t.Fatalf("PopRecovered(%d): ok=%v err=%v", i, ok, err)
+		}
+		if pkt.Seq != uint64(i) || pkt.Bytes != len(payloads[i]) || !bytes.Equal(out[:pkt.Bytes], payloads[i]) {
+			t.Fatalf("recovered seq=%d len=%d mismatch", pkt.Seq, pkt.Bytes)
+		}
+	}
+}

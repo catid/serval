@@ -25,9 +25,17 @@
 // These interposers call private glibc entry points. Bionic has no __libc_*
 // equivalents and does not provide aligned_alloc before Android API 28.
 // Keep the C++ allocation checks active on every platform.
-#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_THREAD__)
+# define SERVAL_TSAN_ACTIVE 1
+#elif defined(__has_feature)
+# if __has_feature(thread_sanitizer)
+#  define SERVAL_TSAN_ACTIVE 1
+# endif
+#endif
+
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__SANITIZE_ADDRESS__) && !defined(SERVAL_TSAN_ACTIVE)
 # if defined(__has_feature)
-#  if !__has_feature(address_sanitizer)
+#  if !__has_feature(address_sanitizer) && !__has_feature(memory_sanitizer)
 #   define SERVAL_INTERCEPT_LIBC_MALLOC 1
 #  endif
 # else
@@ -48,7 +56,7 @@ namespace {
 std::atomic<int> g_deny_alloc_depth{0};
 std::atomic<uint64_t> g_alloc_violations{0};
 
-inline void note_alloc_if_denied() noexcept {
+[[maybe_unused]] inline void note_alloc_if_denied() noexcept {
     if (g_deny_alloc_depth.load(std::memory_order_relaxed) > 0) {
         g_alloc_violations.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -140,6 +148,7 @@ void free(void* ptr) {
 }  // extern "C"
 #endif
 
+#if !defined(SERVAL_TSAN_ACTIVE)
 void* operator new(std::size_t sz) {
     note_alloc_if_denied();
     void* p = std::malloc(sz == 0u ? 1u : sz);
@@ -160,24 +169,44 @@ void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
     note_alloc_if_denied();
     return std::malloc(sz == 0u ? 1u : sz);
 }
+void* operator new(std::size_t sz, std::align_val_t al) {
+    note_alloc_if_denied();
+    const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), sizeof(void*));
+    void* p = nullptr;
+    if (posix_memalign(&p, align, sz == 0u ? align : sz) != 0 || !p) {
+        std::abort();
+    }
+    return p;
+}
+void* operator new[](std::size_t sz, std::align_val_t al) {
+    return ::operator new(sz, al);
+}
 void* operator new(std::size_t sz, std::align_val_t al, const std::nothrow_t&) noexcept {
     note_alloc_if_denied();
+    const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), sizeof(void*));
     void* p = nullptr;
-    if (posix_memalign(&p, static_cast<size_t>(al), sz == 0u ? static_cast<size_t>(al) : sz) != 0) {
+    if (posix_memalign(&p, align, sz == 0u ? align : sz) != 0) {
         return nullptr;
     }
     return p;
+}
+void* operator new[](std::size_t sz, std::align_val_t al, const std::nothrow_t& nt) noexcept {
+    return ::operator new(sz, al, nt);
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+#endif  // !defined(SERVAL_TSAN_ACTIVE)
 
 namespace {
 
 void test_zero_hot_path_allocs_all_modes() {
+#if !defined(SERVAL_TSAN_ACTIVE)
     {
         const uint64_t b = g_alloc_violations.load();
         g_deny_alloc_depth.fetch_add(1);
@@ -187,6 +216,7 @@ void test_zero_hot_path_allocs_all_modes() {
         ::operator delete(probe);
         CHECK(a > b);
     }
+#endif
 
     for (int mode = 0; mode < 5; ++mode) {
         serval_stream_params_t params;

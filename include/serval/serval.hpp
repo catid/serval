@@ -601,6 +601,10 @@ public:
             return (handle_ != nullptr && !is_in_callback()) ? SERVAL_SIZE : SERVAL_INVALID;
         }
         Status* st_ptr = out_statuses.empty() ? nullptr : out_statuses.data();
+        if (is_in_callback_fast()) {
+            return serval_decoder_add_repair_batch(
+                handle_, repairs.data(), repairs.size(), st_ptr, &out_consumed);
+        }
         ActiveGuard guard(this);
         return serval_decoder_add_repair_batch(
             handle_, repairs.data(), repairs.size(), st_ptr, &out_consumed);

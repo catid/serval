@@ -5710,11 +5710,14 @@ SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_pop_recovered(UepDecoder* dec
 
     const uint32_t cap = dec->layout.deliv_cap;
     const uint32_t max_slot = uep_max_slot_bytes(dec->opts);
-    if (dec->deliv_count == 0u && dec->pending_harvest) {
-        dec->pending_harvest = false;
-        (void)harvest_determined_variables(dec);
-    }
-    while (dec->deliv_count > 0u) {
+    for (;;) {
+        if (dec->deliv_count == 0u && dec->pending_harvest) {
+            dec->pending_harvest = false;
+            (void)harvest_determined_variables(dec);
+        }
+        if (dec->deliv_count == 0u) {
+            break;
+        }
         const uint64_t seq = dec->deliv_seq[dec->deliv_head];
         uint32_t rsl = 0u;
         if (!ring_has_seq(dec, seq, rsl)) {

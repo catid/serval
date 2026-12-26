@@ -787,11 +787,13 @@ export class ServalDecoder {
     }
     const u8 = this.wasm.heapU8;
     const wasmBuf = u8.buffer;
+    const arenaStart = this._arenaBlk.aligned;
     const repRegionStart = this._repPtr;
-    const repRegionEnd = repRegionStart + count * this._repSlotStride;
+    const arenaMutEnd = repRegionStart + count * this._repSlotStride;
 
     // 1. Validate every element before touching WASM staging memory, and snapshot any
-    //    view overlapping the batch staging region at a different slot offset (TA-S11).
+    //    view overlapping the decoder staging arena (metadata or repair slots) at a
+    //    different offset (TA-S11 + SV-R6-06).
     let stagedWires = wires;
     let cloned = false;
     for (let i = 0; i < count; i++) {
@@ -806,8 +808,8 @@ export class ServalDecoder {
         w.buffer === wasmBuf &&
         w.byteLength > 0 &&
         w.byteOffset !== dst &&
-        w.byteOffset < repRegionEnd &&
-        w.byteOffset + w.byteLength > repRegionStart
+        w.byteOffset < arenaMutEnd &&
+        w.byteOffset + w.byteLength > arenaStart
       ) {
         if (!cloned) {
           stagedWires = wires.slice();

@@ -482,3 +482,105 @@ def test_sv_bug_11_non_buffer_raises_type_error() -> None:
             raise AssertionError("expected TypeError for enc.add_source(123)")
         except TypeError:
             pass
+
+
+
+def test_r6_zero_byte_varlen_cauchy_batch_and_concurrent_streams() -> None:
+    import threading
+
+    # 1. 0-byte varlen packet recovery into empty bytearray(0) across General, Tiny, and Priority
+    for mode, w, s in (
+        (serval.Mode.GENERAL, 32, 64),
+        (serval.Mode.TINY, 32, 64),
+        (serval.Mode.PRIORITY_8, 32, 64),
+    ):
+        params = serval.StreamParams(
+            window_packets=w,
+            max_packet_bytes=s,
+            mode=mode,
+            framing=serval.Framing.VARLEN,
+        )
+        pl = params.plan()
+        with serval.Encoder(params) as enc, serval.Decoder(params) as dec:
+            assert enc.add_source(b"") == 0
+            assert enc.add_source(b"non-empty-1") == 1
+            assert dec.add_source(1, b"non-empty-1") == serval.Outcome.ACCEPTED
+            wire = bytearray(pl.max_repair_bytes)
+            fr = enc.emit_repair_into(wire, serval.Request(scope=serval.Scope.TAIL))
+            assert dec.add_repair(memoryview(wire)[: fr.bytes]) == serval.Outcome.ACCEPTED
+            peek = dec.peek_recovered()
+            assert peek is not None and peek.seq == 0 and peek.bytes == 0
+            pkt = dec.pop_recovered_into(bytearray(0))
+            assert pkt is not None and pkt.seq == 0 and pkt.bytes == 0
+
+    # 2. 32-repair Schechter Cauchy batch + mid-batch corrupt wire partial outcomes + closed-handle safety
+    cparams = serval.StreamParams(window_packets=64, max_packet_bytes=64, mode=serval.Mode.GENERAL)
+    cpl = cparams.plan()
+    with serval.Encoder(cparams) as enc, serval.Decoder(cparams) as dec:
+        payloads = [bytes([(i + j) & 0xFF for j in range(i % 41)]) for i in range(36)]
+        for p in payloads:
+            enc.add_source(p)
+        for i in range(32, 36):
+            dec.add_source(i, payloads[i])
+        dsts = [bytearray(cpl.max_repair_bytes) for _ in range(32)]
+        frames = enc.emit_repair_batch_into(dsts, serval.Request(scope=serval.Scope.TAIL))
+        wires = [bytes(dsts[i][: frames[i].bytes]) for i in range(32)]
+
+        # Corrupt final repair in a separate decoder to verify partial outcomes reporting
+        with serval.Decoder(cparams) as dec_bad:
+            for i in range(32, 36):
+                dec_bad.add_source(i, payloads[i])
+            bad_wires = list(wires)
+            bad_wires[31] = bad_wires[31][:3]  # truncated
+            try:
+                dec_bad.add_repair_batch(bad_wires)
+                raise AssertionError("expected SIZE error on truncated 32nd repair")
+            except serval.ServalError as exc:
+                assert exc.status == serval.Status.SIZE
+                assert exc.done == 31
+                assert len(exc.outcomes) == 31
+
+        outcomes = dec.add_repair_batch(wires)
+        assert len(outcomes) == 32
+        out = bytearray(64)
+        for i in range(32):
+            pkt = dec.pop_recovered_into(out)
+            assert pkt is not None and pkt.seq == i and bytes(out[: pkt.bytes]) == payloads[i]
+
+    # Closed handles reject subsequent calls cleanly without crash
+    try:
+        enc.add_source(b"after-close")
+        raise AssertionError("expected ServalError on closed encoder")
+    except serval.ServalError as exc:
+        assert exc.status == serval.Status.INVALID
+
+    # 3. Multi-threaded independent Python stream isolation
+    errs: list[BaseException] = []
+
+    def worker(tid: int) -> None:
+        try:
+            wp = serval.StreamParams(
+                epoch=100 + tid,
+                window_packets=64,
+                max_packet_bytes=96,
+                mode=serval.Mode.PRIORITY_16 if (tid & 1) else serval.Mode.GENERAL,
+            )
+            wpl = wp.plan()
+            with serval.Encoder(wp) as wenc, serval.Decoder(wp) as wdec:
+                msg = bytes([(tid * 17 + k) & 0xFF for k in range(37)])
+                wenc.add_source(msg)
+                buf = bytearray(wpl.max_repair_bytes)
+                fr = wenc.emit_repair_into(buf, serval.Request(scope=serval.Scope.TAIL))
+                wdec.add_repair(memoryview(buf)[: fr.bytes])
+                rbuf = bytearray(96)
+                rp = wdec.pop_recovered_into(rbuf)
+                assert rp is not None and bytes(rbuf[: rp.bytes]) == msg
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errs, f"worker errors: {errs}"

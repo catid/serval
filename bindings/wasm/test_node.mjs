@@ -798,6 +798,52 @@ async function main() {
     console.log(`  [PASS] Bit-exact wire & recovery parity: ${suite.label}`);
   }
 
+  // Round-6 [SV-R6-06]: Intra-arena WASM metadata view overlap in addRepairBatch + byteOffset === 0 check!
+  {
+    const r6Params = { windowPackets: 32, maxPacketBytes: 64, mode: SERVAL_MODE.GENERAL, framing: SERVAL_FRAMING.VARLEN };
+    const enc = simdMod.createEncoder(r6Params, SERVAL_ISA.WASM_SIMD128, 8);
+    const dec = simdMod.createDecoder(r6Params, { isa: SERVAL_ISA.WASM_SIMD128 }, 8);
+    try {
+      // byteOffset === 0 zero-length WASM view must be accepted as a valid 0-byte varlen packet
+      const zeroAtZero = simdMod.view(0, 0);
+      assert.equal(zeroAtZero.byteOffset, 0);
+      assert.equal(enc.addSource(zeroAtZero), 0n);
+
+      const p1 = new Uint8Array(23);
+      for (let i = 0; i < p1.length; i++) p1[i] = (i * 13 + 7) & 0xff;
+      assert.equal(enc.addSource(p1), 1n);
+
+      const r0 = enc.emitRepairCopy({ scope: SERVAL_SCOPE.TAIL }).wire;
+      const r1 = enc.emitRepairCopy({ scope: SERVAL_SCOPE.TAIL }).wire;
+
+      // Stage r1 inside dec's internal metadata region [_spansPtr .. _srcPtr) BEFORE addRepairBatch
+      // overwrites _spansPtr/_statusesPtr in iteration 0!
+      const metaView = simdMod.view(dec._spansPtr, r1.byteLength);
+      metaView.set(r1);
+
+      const res = dec.addRepairBatch([r0, metaView]);
+      assert.equal(res.status, SERVAL_STATUS.OK);
+      assert.equal(res.consumed, 2);
+      assert.equal(res.statuses[0], SERVAL_STATUS.OK);
+      assert.equal(res.statuses[1], SERVAL_STATUS.OK);
+
+      const rec0 = dec.popRecoveredCopy();
+      assert.ok(rec0 !== null);
+      assert.equal(rec0.seq, 0n);
+      assert.equal(rec0.bytes, 0);
+
+      const rec1 = dec.popRecoveredCopy();
+      assert.ok(rec1 !== null);
+      assert.equal(rec1.seq, 1n);
+      assert.equal(rec1.bytes, p1.length);
+      assert.deepEqual(rec1.payload, p1);
+      console.log("  [PASS] Round-6 WASM intra-arena metadata overlap & byteOffset===0 checks");
+    } finally {
+      dec.destroy();
+      enc.destroy();
+    }
+  }
+
   // 3. Live Node V8 SIMD128 vs Scalar Throughput Benchmarks
   const benches = [
     { name: "GENERAL R4 + M2-DEC (W=128, S=1408, 20% loss)", W: 128, S: 1408, mode: SERVAL_MODE.GENERAL, usePriority: false, numPackets: 1000, rounds: 10 },

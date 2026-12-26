@@ -554,7 +554,8 @@ namespace {
     return st;
 }
 
-SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* dec) noexcept {
+SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* dec,
+                                                            bool take_pending_error = true) noexcept {
     for (;;) {
         serval_packet_t pkt{};
         const serval_status_t pst =
@@ -574,7 +575,7 @@ SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* de
             continue;
         }
         if (pst == SERVAL_EMPTY) {
-            if (dec->kind == BackendKind::General) {
+            if (take_pending_error && dec->kind == BackendKind::General) {
                 return m2_decoder_take_pending_error(dec->m2, dec->m2_fast_empty);
             }
             return SERVAL_OK;
@@ -1533,7 +1534,7 @@ SERVAL_NOINLINE serval_status_t decoder_add_source_slow(
         ++dec->expired_count;
     }
     if (dec->has_callback) {
-        const serval_status_t dst = drain_recovered_to_callback(dec);
+        const serval_status_t dst = drain_recovered_to_callback(dec, st >= 0);
         if (dst != SERVAL_OK) return dst;
     }
     return st;
@@ -1709,7 +1710,7 @@ SERVAL_NOINLINE serval_status_t decoder_add_repair_slow(
         ++dec->expired_count;
     }
     if (dec->has_callback) {
-        const serval_status_t dst = drain_recovered_to_callback(dec);
+        const serval_status_t dst = drain_recovered_to_callback(dec, st >= 0);
         if (dst != SERVAL_OK) return dst;
     }
     return st;
@@ -1877,7 +1878,12 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair_batch(
         if (all_spans_valid) {
             if (dec->has_callback && !dec->m2_fast_empty) {
                 const serval_status_t dst = drain_recovered_to_callback(dec);
-                if (dst != SERVAL_OK) return dst;
+                if (dst != SERVAL_OK) {
+                    if (out_statuses != nullptr) {
+                        out_statuses[0] = dst;
+                    }
+                    return dst;
+                }
             }
             uint64_t resolved_end = 0u;
             serval_status_t bst = SERVAL_OK;
@@ -1946,7 +1952,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_peek_recovered(
             out_packet->priority = SERVAL_HIGH;
             return SERVAL_EMPTY;
         }
-        return m2_decoder_peek_packet(dec->m2, out_packet, const_cast<serval_decoder_t*>(dec)->m2_fast_empty);
+        return m2_decoder_peek_packet(dec->m2, out_packet);
     }
     if (dec->kind == BackendKind::Tiny) {
         return t32_decoder_peek_recovered(dec->t32, out_packet);
@@ -2017,7 +2023,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_flush(
         st = flush_once();
     }
     if (dec->has_callback) {
-        const serval_status_t dst = drain_recovered_to_callback(dec);
+        const serval_status_t dst = drain_recovered_to_callback(dec, st >= 0);
         if (dst != SERVAL_OK) return dst;
     }
     return st;

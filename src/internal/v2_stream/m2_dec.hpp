@@ -94,9 +94,8 @@ void m2_decoder_prefetch_next_slot(M2Decoder* dec) noexcept;
                                                            bool& out_fast_empty,
                                                            bool prevalidated = false) noexcept;
 
-[[nodiscard]] serval_status_t m2_decoder_peek_packet(M2Decoder* dec,
-                                                     serval_packet_t* out_pkt,
-                                                     bool& out_fast_empty) noexcept;
+[[nodiscard]] serval_status_t m2_decoder_peek_packet(const M2Decoder* dec,
+                                                     serval_packet_t* out_pkt) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_pop_packet(M2Decoder* dec,
                                                     uint8_t* out_data,

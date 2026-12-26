@@ -620,7 +620,7 @@ func (d *Decoder) AddRepairBatch(repairs [][]byte, outcomes []Outcome) (int, err
 	if d == nil || d.inner == nil {
 		return 0, errBoxedInvalid
 	}
-	if len(outcomes) > 0 && len(outcomes) < len(repairs) {
+	if outcomes != nil && len(outcomes) < len(repairs) {
 		return 0, errBoxedInvalid
 	}
 	if len(repairs) == 0 {
