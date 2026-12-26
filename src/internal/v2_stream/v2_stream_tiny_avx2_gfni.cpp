@@ -1865,6 +1865,101 @@ static SERVAL_NOINLINE void v3_pair_crt_avx2_gfni_core(const uint8_t* const* pat
     }
 }
 
+struct V3Gf8Pair32Ctx {
+    uint8_t* d0;
+    uint8_t* d1;
+    uint8_t* d2;
+    uint8_t* d3;
+    const uint8_t* sa;
+    const uint8_t* sb;
+    uint8_t* b0a;
+    uint8_t* b1a;
+    uint8_t* b2a;
+    uint8_t* b0b;
+    uint8_t* b1b;
+    uint8_t* b2b;
+    uint64_t ma[4];
+    uint64_t mb[4];
+};
+
+static SERVAL_NOINLINE void v3_patch_gf8_pair32_leaf_avx2_gfni(
+    const V3Gf8Pair32Ctx* SERVAL_RESTRICT ctx,
+    bool is_sh02,
+    size_t S) noexcept {
+    auto ld256 = [](const uint8_t* p) noexcept -> __m256i {
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    };
+    auto st256 = [](uint8_t* p, __m256i v) noexcept {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v);
+    };
+    auto bcast_m64 = [](const uint64_t* mp) noexcept -> __m256i {
+        __m256i r;
+        asm("vbroadcastsd %1, %0" : "=x"(r) : "m"(*mp));
+        return r;
+    };
+    auto xor_rmw32 = [&](uint8_t* bp, size_t off, __m256i x) noexcept {
+        st256(bp + off, _mm256_xor_si256(ld256(bp + off), x));
+    };
+
+    const __m256i c0 = bcast_m64(&ctx->ma[0]), c1 = bcast_m64(&ctx->ma[1]), c2 = bcast_m64(&ctx->ma[2]), c3 = bcast_m64(&ctx->ma[3]);
+    const __m256i e0 = bcast_m64(&ctx->mb[0]), e1 = bcast_m64(&ctx->mb[1]), e2 = bcast_m64(&ctx->mb[2]), e3 = bcast_m64(&ctx->mb[3]);
+
+    uint8_t* const d0 = ctx->d0;
+    uint8_t* const d1 = ctx->d1;
+    uint8_t* const d2 = ctx->d2;
+    uint8_t* const d3 = ctx->d3;
+    const uint8_t* const sa = ctx->sa;
+    const uint8_t* const sb = ctx->sb;
+    uint8_t* const b0a = ctx->b0a;
+    uint8_t* const b1a = ctx->b1a;
+    uint8_t* const b2a = ctx->b2a;
+
+    if (is_sh02) {
+        uint8_t* const b1b = ctx->b1b;
+#if defined(__clang__)
+        _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__)
+        _Pragma("GCC unroll 1")
+#endif
+        for (size_t off = 0u; off < S; off += 32u) {
+            __m256i va = ld256(sa + off);
+            const __m256i ua = ld256(sb + off);
+            xor_rmw32(d0, off, _mm256_xor_si256(gfmul256(va, c0), gfmul256(ua, e0)));
+            xor_rmw32(d1, off, _mm256_xor_si256(gfmul256(va, c1), gfmul256(ua, e1)));
+            xor_rmw32(d2, off, _mm256_xor_si256(gfmul256(va, c2), gfmul256(ua, e2)));
+            xor_rmw32(d3, off, _mm256_xor_si256(gfmul256(va, c3), gfmul256(ua, e3)));
+            xor_rmw32(b1a, off, va);
+            xor_rmw32(b1b, off, ua);
+            va = _mm256_xor_si256(va, ua);
+            xor_rmw32(b0a, off, va);
+            xor_rmw32(b2a, off, va);
+        }
+    } else {
+        uint8_t* const b0b = ctx->b0b;
+        uint8_t* const b1b = ctx->b1b;
+        uint8_t* const b2b = ctx->b2b;
+#if defined(__clang__)
+        _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__)
+        _Pragma("GCC unroll 1")
+#endif
+        for (size_t off = 0u; off < S; off += 32u) {
+            const __m256i va = ld256(sa + off);
+            const __m256i ua = ld256(sb + off);
+            xor_rmw32(d0, off, _mm256_xor_si256(gfmul256(va, c0), gfmul256(ua, e0)));
+            xor_rmw32(d1, off, _mm256_xor_si256(gfmul256(va, c1), gfmul256(ua, e1)));
+            xor_rmw32(d2, off, _mm256_xor_si256(gfmul256(va, c2), gfmul256(ua, e2)));
+            xor_rmw32(d3, off, _mm256_xor_si256(gfmul256(va, c3), gfmul256(ua, e3)));
+            if (b0a) xor_rmw32(b0a, off, va);
+            if (b1a) xor_rmw32(b1a, off, va);
+            if (b2a) xor_rmw32(b2a, off, va);
+            if (b0b) xor_rmw32(b0b, off, ua);
+            if (b1b) xor_rmw32(b1b, off, ua);
+            if (b2b) xor_rmw32(b2b, off, ua);
+        }
+    }
+}
+
 static SERVAL_NOINLINE void v3_patch_gf8_avx2_gfni_core(uint8_t* SERVAL_RESTRICT mom_base,
                                                          const uint8_t* const* SERVAL_RESTRICT patch_srcs,
                                                          uint8_t* const* SERVAL_RESTRICT b0p,
@@ -1887,6 +1982,50 @@ static SERVAL_NOINLINE void v3_patch_gf8_avx2_gfni_core(uint8_t* SERVAL_RESTRICT
         asm("vbroadcastsd %1, %0" : "=x"(r) : "m"(*mp));
         return r;
     };
+
+    if (!no_crt_patch && (S & 31u) == 0u && patch_cnt >= 12u && patch_cnt <= 32u) {
+        V3Gf8Pair32Ctx ctx;
+        ctx.d0 = mom_base + 0u * S;
+        ctx.d1 = mom_base + 1u * S;
+        ctx.d2 = mom_base + 2u * S;
+        ctx.d3 = mom_base + 3u * S;
+        uint32_t k = 0u;
+        for (; k + 2u <= patch_cnt; k += 2u) {
+            if (k + 2u < patch_cnt) {
+                _mm_prefetch(reinterpret_cast<const char*>(patch_srcs[k + 2u]), _MM_HINT_T0);
+                if (k + 3u < patch_cnt) {
+                    _mm_prefetch(reinterpret_cast<const char*>(patch_srcs[k + 3u]), _MM_HINT_T0);
+                }
+            }
+            ctx.sa = patch_srcs[k];
+            ctx.sb = patch_srcs[k + 1u];
+            ctx.b0a = b0p[k]; ctx.b1a = b1p[k]; ctx.b2a = b2p[k];
+            ctx.b0b = b0p[k + 1u]; ctx.b1b = b1p[k + 1u]; ctx.b2b = b2p[k + 1u];
+            ctx.ma[0] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 0u] & 0xFFu];
+            ctx.ma[1] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 1u] & 0xFFu];
+            ctx.ma[2] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 2u] & 0xFFu];
+            ctx.ma[3] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 3u] & 0xFFu];
+            ctx.mb[0] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 4u] & 0xFFu];
+            ctx.mb[1] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 5u] & 0xFFu];
+            ctx.mb[2] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 6u] & 0xFFu];
+            ctx.mb[3] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 7u] & 0xFFu];
+            const bool is_sh02 = ((sh02_nn_mask & (UINT32_C(1) << (k >> 1u))) != 0u);
+            v3_patch_gf8_pair32_leaf_avx2_gfni(&ctx, is_sh02, S);
+        }
+        if (k < patch_cnt) {
+            ctx.sa = patch_srcs[k];
+            ctx.sb = patch_srcs[k];
+            ctx.b0a = b0p[k]; ctx.b1a = b1p[k]; ctx.b2a = b2p[k];
+            ctx.b0b = nullptr; ctx.b1b = nullptr; ctx.b2b = nullptr;
+            ctx.ma[0] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 0u] & 0xFFu];
+            ctx.ma[1] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 1u] & 0xFFu];
+            ctx.ma[2] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 2u] & 0xFFu];
+            ctx.ma[3] = kGf8Gfni.mul_mat[patch_yp4[4u * k + 3u] & 0xFFu];
+            ctx.mb[0] = 0ULL; ctx.mb[1] = 0ULL; ctx.mb[2] = 0ULL; ctx.mb[3] = 0ULL;
+            v3_patch_gf8_pair32_leaf_avx2_gfni(&ctx, false, S);
+        }
+        return;
+    }
 
     if (!no_crt_patch && patch_cnt > 0u) {
         v3_pair_crt_avx2_gfni_core(patch_srcs, b0p, b1p, b2p, sh02_nn_mask, sh1_nn_mask, patch_cnt, S);

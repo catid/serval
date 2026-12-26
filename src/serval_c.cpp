@@ -420,6 +420,7 @@ struct alignas(64) serval_decoder {
     bool is_fixed = false;
     bool has_callback = false;
     bool in_callback = false;
+    bool m2_cold_pf = false;
 
     // Cold Cache Line 1+ (exact 192 B total on 64-bit, matching baseline workspace footprint!)
     serval_recovered_fn on_recovered = nullptr;
@@ -433,7 +434,7 @@ struct alignas(64) serval_decoder {
     bool* cb_destroyed_flag = nullptr;
     serval_stream_params_t params{};
 };
-static_assert(offsetof(serval_decoder, in_callback) < 64u,
+static_assert(offsetof(serval_decoder, m2_cold_pf) < 64u,
               "serval_decoder hot fastpath fields must reside in cache line 0");
 static_assert((sizeof(void*) != 8u) || (sizeof(serval_decoder) == 192u),
               "serval_decoder must remain 192 B (3 cache lines) on 64-bit ABIs");
@@ -1408,6 +1409,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_create(
     if (cfg.kind == BackendKind::General) {
         dec->m2 = nullptr;
         cst = m2_decoder_create(&cfg.v2, sub_ws, sub_ws_cap, &dec->m2);
+        if (cst == SERVAL_OK) dec->m2_cold_pf = m2_decoder_has_cold_pf(dec->m2);
     } else if (cfg.kind == BackendKind::Tiny) {
         dec->t32 = nullptr;
         cst = t32_decoder_create(&cfg.v2, sub_ws, sub_ws_cap, &dec->t32);
@@ -1455,6 +1457,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_reset(
     serval_status_t st = SERVAL_INVALID;
     if (dec->kind == BackendKind::General) {
         st = m2_decoder_reset(dec->m2, epoch);
+        if (st == SERVAL_OK) dec->m2_cold_pf = m2_decoder_has_cold_pf(dec->m2);
     } else if (dec->kind == BackendKind::Tiny) {
         st = t32_decoder_reset(dec->t32, epoch);
     } else {
@@ -1977,6 +1980,9 @@ SERVAL_C_HOT_ALIGN64 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_r
 
     if (SERVAL_LIKELY(dec->kind == BackendKind::General)) {
         if (SERVAL_LIKELY(dec->m2_fast_empty)) {
+            if (SERVAL_UNLIKELY(dec->m2_cold_pf)) {
+                m2_decoder_prefetch_next_slot(dec->m2);
+            }
             out_packet->seq = 0u;
             out_packet->bytes = 0u;
             out_packet->priority = SERVAL_HIGH;

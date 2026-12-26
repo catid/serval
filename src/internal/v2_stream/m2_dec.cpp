@@ -466,6 +466,7 @@ struct alignas(64) M2Decoder {
     bool cache_valid = false;
     bool crt_cache_valid = false;
     bool crt_cache_dirty = false;
+    bool ring_pf_cold = false;
     bool exact_fixed_framing = false;
     uint8_t panel_count = 0u;
     uint16_t u_hi_words = 1u;
@@ -1188,6 +1189,7 @@ inline void free_var_slot(M2Decoder* dec, uint16_t v) noexcept {
 
 #if !defined(__wasm__)
 constinit std::atomic<uint32_t> g_live_tier1_decoders{0u};
+constinit std::atomic<uint32_t> g_live_tier0_decoders{0u};
 inline void m2_tier1_inc_live() noexcept { g_live_tier1_decoders.fetch_add(1u, std::memory_order_relaxed); }
 inline void m2_tier1_dec_live() noexcept {
     uint32_t cur = g_live_tier1_decoders.load(std::memory_order_relaxed);
@@ -1197,7 +1199,18 @@ inline bool m2_tier1_is_multistream() noexcept { return g_live_tier1_decoders.lo
 inline bool m2_tier1_is_cold_sfu(uint32_t w) noexcept {
     return (w >= 512u) && (g_live_tier1_decoders.load(std::memory_order_relaxed) > 16u);
 }
+inline void m2_tier0_inc_live() noexcept { g_live_tier0_decoders.fetch_add(1u, std::memory_order_relaxed); }
+inline void m2_tier0_dec_live() noexcept {
+    uint32_t cur = g_live_tier0_decoders.load(std::memory_order_relaxed);
+    while (cur > 0u && !g_live_tier0_decoders.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed)) {}
+}
+inline bool m2_tier0_is_cold_sfu() noexcept {
+    return g_live_tier0_decoders.load(std::memory_order_relaxed) > 16u;
+}
 #else
+inline void m2_tier0_inc_live() noexcept {}
+inline void m2_tier0_dec_live() noexcept {}
+inline bool m2_tier0_is_cold_sfu() noexcept { return false; }
 inline void m2_tier1_inc_live() noexcept {}
 inline void m2_tier1_dec_live() noexcept {}
 inline bool m2_tier1_is_multistream() noexcept { return false; }
@@ -1423,6 +1436,7 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool init
     dec->deferred_replay_pending = false;
     dec->panel_count = 0u;
     dec->lazy_rhs_count = 0u;
+    dec->ring_pf_cold = (dec->crt.tier == 0u) && m2_tier0_is_cold_sfu();
     dec->u_hi_words = 1u;
     dec->v_hi_words = 1u;
     dec->stats = M2DecCounters{};
@@ -5983,8 +5997,9 @@ serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
     dec->delivery_q = start_trivial_array<DeliveryEntry>(
         base + layout.delivery_off, static_cast<size_t>(layout.u_cap) + 1u);
 
-    if (dec->has_r4_profile && dec->crt.tier == 1u) {
-        m2_tier1_inc_live();
+    if (dec->has_r4_profile) {
+        if (dec->crt.tier == 1u) m2_tier1_inc_live();
+        else if (dec->crt.tier == 0u) m2_tier0_inc_live();
     }
     reset_m2_state(dec, opts->session_epoch);
     *out_dec = dec;
@@ -6003,8 +6018,9 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept {
     if (dec == nullptr || dec->magic != kM2DecMagic) {
         return;
     }
-    if (dec->has_r4_profile && dec->crt.tier == 1u) {
-        m2_tier1_dec_live();
+    if (dec->has_r4_profile) {
+        if (dec->crt.tier == 1u) m2_tier1_dec_live();
+        else if (dec->crt.tier == 0u) m2_tier0_dec_live();
     }
     dec->magic = 0u;
 #if UINTPTR_MAX > UINT32_MAX
@@ -6017,6 +6033,23 @@ void m2_decoder_destroy(M2Decoder* dec) noexcept {
     return (dec->delivery_count == 0u) &&
            !dec->pending_replay_inconsistent &&
            !(dec->deferred_replay_pending && dec->deferred_count > 0u);
+}
+
+bool m2_decoder_has_cold_pf(const M2Decoder* dec) noexcept { return (dec != nullptr) && dec->ring_pf_cold; }
+void m2_decoder_prefetch_next_slot(M2Decoder* dec) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    if (SERVAL_LIKELY(dec == nullptr || !dec->ring_pf_cold)) return;
+    const uint32_t slot = dec->ring_anchor_slot;
+    const uint32_t nxt = (slot + 1u < dec->ring_cap) ? (slot + 1u) : 0u;
+    const size_t S = dec->coded_bytes;
+    const uint8_t* const np = dec->ring_data + static_cast<size_t>(nxt) * S;
+    __builtin_prefetch(&dec->ring_tags[nxt], 1, 2);
+    for (size_t off = 0u; off < S; off += 64u) {
+        __builtin_prefetch(np + off, 1, 2);
+    }
+#else
+    (void)dec;
+#endif
 }
 
 bool m2_decoder_is_fast_empty(const M2Decoder* dec) noexcept {

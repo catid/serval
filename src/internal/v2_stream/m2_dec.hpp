@@ -50,6 +50,8 @@ struct M2Decoder;
 void m2_decoder_destroy(M2Decoder* dec) noexcept;
 
 [[nodiscard]] bool m2_decoder_is_fast_empty(const M2Decoder* dec) noexcept;
+[[nodiscard]] bool m2_decoder_has_cold_pf(const M2Decoder* dec) noexcept;
+void m2_decoder_prefetch_next_slot(M2Decoder* dec) noexcept;
 [[nodiscard]] uint64_t m2_decoder_high_end(const M2Decoder* dec) noexcept;
 
 [[nodiscard]] serval_status_t m2_decoder_add_source(M2Decoder* dec,
