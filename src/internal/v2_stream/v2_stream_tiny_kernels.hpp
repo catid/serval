@@ -317,4 +317,12 @@ bool stream_is_zero_buf_avx2(const uint8_t* p, size_t nbytes) noexcept;
 bool stream_is_zero_buf_avx512(const uint8_t* p, size_t nbytes) noexcept;
 #endif
 
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
+void stream_v3_fused_lazy_crt_4x1_avx512_gfni(uint8_t* out_rhs, uint8_t* s0, const uint8_t* x0, uint8_t c0, uint8_t* s1, const uint8_t* x1, uint8_t c1, uint8_t* s2, const uint8_t* x2, uint8_t c2, uint8_t* s3, const uint8_t* x3, uint8_t c3, size_t coded_bytes) noexcept;
+void stream_v3_fused_lazy_crt_2x3_ovw_avx512_gfni(uint8_t* out_rhs, uint8_t* slot_a, const uint8_t* xa0, const uint8_t* xa1, const uint8_t* xa2, uint8_t cf_a, uint8_t* slot_b, const uint8_t* xb0, const uint8_t* xb1, const uint8_t* xb2, uint8_t cf_b, size_t coded_bytes) noexcept;
+void stream_v3_sfence_avx512_gfni() noexcept;
+void stream_v3_fused_lazy_crt_2x2_avx512_gfni(uint8_t* out_rhs, uint8_t* slot_a, const uint8_t* xa0, const uint8_t* xa1, uint8_t cf_a, uint8_t* slot_b, const uint8_t* xb0, const uint8_t* xb1, uint8_t cf_b, size_t coded_bytes) noexcept;
+void stream_v3_fused_lazy_crt_2x1_avx512_gfni(uint8_t* out_rhs, uint8_t* slot_a, const uint8_t* x_a, uint8_t cf_a, uint8_t* slot_b, const uint8_t* x_b, uint8_t cf_b, size_t coded_bytes) noexcept;
+void stream_v3_fused_lazy_crt_avx512_gfni(uint8_t* out_rhs, uint8_t* slot_buf, const uint8_t* const* srcs, uint32_t cnt, uint8_t coeff, size_t coded_bytes, bool overwrite_slot) noexcept;
+#endif
 }  // namespace serval::v2::stream

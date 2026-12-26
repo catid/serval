@@ -720,6 +720,25 @@ struct V3DiffBatch {
     uint32_t p_cnt = 0u;
 };
 
+struct V3LazyDirtyOp1 {
+    uint8_t*       dst_slot;
+    const uint8_t* xor_ptr;
+    uint8_t        cf;
+};
+struct V3LazyDirtyOp2 {
+    uint8_t*       dst_slot;
+    const uint8_t* xp0;
+    const uint8_t* xp1;
+    uint8_t        cf;
+};
+struct V3LazyDirtyOpVar {
+    uint8_t* dst_slot;
+    uint16_t xor_off;
+    uint8_t  xor_cnt;
+    uint8_t  cf;
+    bool     ovw;
+};
+
 struct V3RowPlan {
     uint16_t eval_slots[48]{};
     uint8_t  eval_coeffs[48]{};
@@ -733,6 +752,15 @@ struct V3RowPlan {
     uint8_t  slot_w1[128]{};
     uint8_t  slot_w2[130]{};
     uint64_t crt_pop_bits[6]{};
+    uint64_t crt_q_lo[192]{};
+    uint64_t crt_q_mask[192]{};
+    const uint8_t* lazy_xor_ptrs[640]{};
+    const uint8_t* lazy_unch_ptrs[96]{};
+    uint8_t lazy_unch_cf[96]{};
+    V3LazyDirtyOp1 lazy_ops1[24]{};
+    V3LazyDirtyOp2 lazy_ops2[24]{};
+    V3LazyDirtyOpVar lazy_ops_var[24]{};
+    bool lazy_all3_crt = false;
     V3DiffBatch diff_batch{};
 };
 

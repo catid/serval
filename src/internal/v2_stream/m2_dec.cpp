@@ -7,6 +7,8 @@
 #include "internal/v2_stream/v2_stream_kernels_dispatch.hpp"
 
 #include <cassert>
+#include <atomic>
+
 #include <cstring>
 #include <limits>
 #include <new>
@@ -1181,6 +1183,21 @@ inline void free_var_slot(M2Decoder* dec, uint16_t v) noexcept {
     return kInvalidIdx;
 }
 
+
+#if !defined(__wasm__)
+constinit std::atomic<uint32_t> g_live_tier1_decoders{0u};
+inline void m2_tier1_inc_live() noexcept { g_live_tier1_decoders.fetch_add(1u, std::memory_order_relaxed); }
+inline void m2_tier1_dec_live() noexcept {
+    uint32_t cur = g_live_tier1_decoders.load(std::memory_order_relaxed);
+    while (cur > 0u && !g_live_tier1_decoders.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed)) {}
+}
+inline bool m2_tier1_is_multistream() noexcept { return g_live_tier1_decoders.load(std::memory_order_relaxed) > 36u; }
+#else
+inline void m2_tier1_inc_live() noexcept {}
+inline void m2_tier1_dec_live() noexcept {}
+inline bool m2_tier1_is_multistream() noexcept { return false; }
+#endif
+
 inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool initial_init = true) noexcept {
     dec->opts.session_epoch = new_session_epoch;
     if (!initial_init &&
@@ -1359,9 +1376,14 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool init
     if (dec->has_r4_profile && dec->cache_slots > 0u && dec->cache_data != nullptr) {
         if (initial_init || !dec->cache_valid || dec->cache_count > 0u) {
             std::memset(dec->cache_bits, 0, static_cast<size_t>(dec->bit_words) * sizeof(uint64_t));
-            const bool always_crt = (dec->crt.tier != 0u) || (dec->crt.m0 == 7u) || (dec->dispatch_isa != StreamIsa::Avx512Gfni);
-            if (!always_crt && !initial_init && !dec->crt_cache_dirty) {
+            if (dec->row_plan != nullptr) {
+                dec->row_plan->lazy_all3_crt = (dec->crt.tier == 1u) && m2_tier1_is_multistream();
+            }
+            const bool is_lazy3 = (dec->row_plan != nullptr && dec->row_plan->lazy_all3_crt);
+            const bool always_crt = (!is_lazy3) && ((dec->crt.tier != 0u) || (dec->crt.m0 == 7u) || (dec->dispatch_isa != StreamIsa::Avx512Gfni));
+            if (is_lazy3 || (!always_crt && !initial_init && !dec->crt_cache_dirty)) {
                 std::memset(dec->cache_data, 0, 4u * dec->coded_bytes);
+                dec->crt_cache_dirty = false;
             } else {
                 const size_t active_slots = static_cast<size_t>(dec->crt.crt_slots) + 4u;
                 std::memset(dec->cache_data, 0, active_slots * dec->coded_bytes);
@@ -1801,6 +1823,351 @@ inline void m2_ensure_crt_slots(M2Decoder* dec,
     }
 }
 
+
+static constexpr uint64_t kInv63Mod2_64 = UINT64_C(0xEFBEFBEFBEFBEFBF);
+static constexpr uint64_t kInv65Mod2_64 = UINT64_C(0x0FC0FC0FC0FC0FC1);
+static_assert(UINT64_C(63) * kInv63Mod2_64 == UINT64_C(1));
+static_assert(UINT64_C(65) * kInv65Mod2_64 == UINT64_C(1));
+
+SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
+                                                            uint8_t* crt_base,
+                                                            uint64_t target_lo,
+                                                            uint64_t target_hi,
+                                                            uint8_t* out_rhs) noexcept {
+    if (target_lo >= target_hi) return;
+    V3RowPlan& plan = *dec->row_plan;
+    if (!dec->crt_cache_valid) {
+        plan.crt_pop_bits[0] = 0ULL;
+        plan.crt_pop_bits[1] = 0ULL;
+        plan.crt_pop_bits[2] = 0ULL;
+        dec->crt_cache_valid = true;
+    }
+    const size_t S = dec->coded_bytes;
+    const uint32_t bmask = dec->bit_mask;
+    const bool bits_ok = !(dec->bit_hi > static_cast<uint64_t>(dec->bit_cap) &&
+                           target_lo < dec->bit_hi - static_cast<uint64_t>(dec->bit_cap));
+    const uint64_t scan_hi = (bits_ok && target_hi > dec->bit_hi) ? dec->bit_hi : target_hi;
+
+    uint32_t ws_r0 = 0u, ws_r1 = 0u, ws_r2 = 0u;
+    v3_crt_residues(dec->crt, target_lo, ws_r0, ws_r1, ws_r2);
+    const uint64_t q_ws0 = (target_lo - static_cast<uint64_t>(ws_r0)) * kInv63Mod2_64;
+    const uint64_t q_ws1 = target_lo >> 6u;
+    const uint64_t q_ws2 = (target_lo - static_cast<uint64_t>(ws_r2)) * kInv65Mod2_64;
+
+    const uint32_t eval_cnt = static_cast<uint32_t>(dec->crt.taps) * 3u;
+    using DirtyOp1 = V3LazyDirtyOp1;
+    using DirtyOp2 = V3LazyDirtyOp2;
+    using DirtyOpVar = V3LazyDirtyOpVar;
+    const uint8_t** const all_xor_ptrs = plan.lazy_xor_ptrs;
+    uint16_t total_xors = 0u;
+    DirtyOp1* const ops1 = plan.lazy_ops1;
+    uint32_t n_ops1 = 0u;
+    DirtyOp2* const ops2 = plan.lazy_ops2;
+    uint32_t n_ops2 = 0u;
+    DirtyOpVar* const ops_var = plan.lazy_ops_var;
+    uint32_t n_var = 0u;
+    uint32_t n_new_init = 0u;
+
+    const uint8_t** const unch_ptrs = plan.lazy_unch_ptrs;
+    uint8_t* const unch_cf = plan.lazy_unch_cf;
+    uint32_t n_unch = 0u;
+
+    for (uint32_t i = 0u; i < eval_cnt; ++i) {
+        const uint16_t sl = plan.eval_slots[i];
+        const uint8_t cf = plan.eval_coeffs[i];
+        if (cf == 0u) continue;
+
+        uint32_t m = 63u, r = sl, ws_r = ws_r0;
+        uint64_t q_ws = q_ws0;
+        if (sl >= 127u) {
+            m = 65u; r = static_cast<uint32_t>(sl - 127u); ws_r = ws_r2; q_ws = q_ws2;
+        } else if (sl >= 63u) {
+            m = 64u; r = static_cast<uint32_t>(sl - 63u); ws_r = ws_r1; q_ws = q_ws1;
+        }
+        const uint64_t s_first = target_lo + static_cast<uint64_t>((r >= ws_r) ? (r - ws_r) : (r + m - ws_r));
+        const uint64_t q_first = q_ws + static_cast<uint64_t>(r < ws_r ? 1u : 0u);
+
+        uint64_t want = 0ULL;
+        uint32_t bit_idx = 0u;
+        if (bits_ok) {
+            if (m == 64u) {
+                const uint32_t bo = static_cast<uint32_t>(s_first) & 63u;
+                uint32_t wi = (static_cast<uint32_t>(s_first) & bmask) >> 6u;
+                const uint32_t wmask = dec->bit_words - 1u;
+                for (uint64_t s = s_first; s < scan_hi; s += 64ULL, ++bit_idx) {
+                    want |= ((dec->known_bits[wi] >> bo) & UINT64_C(1)) << bit_idx;
+                    wi = (wi + 1u) & wmask;
+                }
+            } else {
+                for (uint64_t s = s_first; s < scan_hi; s += m, ++bit_idx) {
+                    const uint32_t pos = static_cast<uint32_t>(s) & bmask;
+                    want |= ((dec->known_bits[pos >> 6u] >> (pos & 63u)) & UINT64_C(1)) << bit_idx;
+                }
+            }
+        } else {
+            for (uint64_t s = s_first; s < target_hi; s += m, ++bit_idx) {
+                const uint32_t rs = ring_slot_fast(dec, s);
+                if (dec->ring_tags[rs].valid != 0u && dec->ring_tags[rs].seq == s) {
+                    want |= (UINT64_C(1) << bit_idx);
+                }
+            }
+        }
+
+        const uint32_t p_wi = sl >> 6u;
+        const uint64_t p_bit = (UINT64_C(1) << (sl & 63u));
+        if (want == 0ULL) {
+            plan.crt_pop_bits[p_wi] &= ~p_bit;
+            plan.crt_q_mask[sl] = 0ULL;
+            continue;
+        }
+
+        const bool was_init = ((plan.crt_pop_bits[p_wi] & p_bit) != 0ULL) && (plan.crt_q_mask[sl] != 0ULL);
+        const uint32_t want_pop = popcount64_baseline(want);
+        if (!was_init && (want_pop <= 2u || (want_pop == 3u && n_new_init >= 5u)) && (n_unch + want_pop) <= 96u) {
+            uint64_t wm = want;
+            while (wm != 0ULL) {
+                const uint32_t b = ctz64_baseline(wm);
+                wm &= (wm - 1ULL);
+                const uint64_t s = (q_first + static_cast<uint64_t>(b)) * static_cast<uint64_t>(m) + static_cast<uint64_t>(r);
+                unch_ptrs[n_unch] = ring_slot_ptr(dec, ring_slot_fast(dec, s));
+                unch_cf[n_unch] = cf;
+                ++n_unch;
+            }
+            continue;
+        }
+
+        uint8_t* const dst_slot = crt_base + static_cast<size_t>(sl) * S;
+        const uint16_t base_x = total_xors;
+
+        if (was_init) {
+            const uint64_t old_q = plan.crt_q_lo[sl];
+            const uint64_t old_m = plan.crt_q_mask[sl];
+            uint32_t d_cnt = 0u;
+            bool ring_ok = true;
+            auto push_q_bits = [&](uint64_t q_base, uint64_t bmask64) noexcept {
+                while (bmask64 != 0ULL) {
+                    const uint32_t b = ctz64_baseline(bmask64);
+                    bmask64 &= (bmask64 - 1ULL);
+                    const uint64_t s = (q_base + static_cast<uint64_t>(b)) * static_cast<uint64_t>(m) + static_cast<uint64_t>(r);
+                    const uint32_t rs = ring_slot_fast(dec, s);
+                    if (SERVAL_UNLIKELY(dec->ring_tags[rs].valid == 0u || dec->ring_tags[rs].seq != s || total_xors + d_cnt >= 640u)) {
+                        ring_ok = false;
+                        return;
+                    }
+                    all_xor_ptrs[base_x + d_cnt++] = ring_slot_ptr(dec, rs);
+                }
+            };
+
+            if (q_first >= old_q && (q_first - old_q) < 64ULL) {
+                const uint32_t sh = static_cast<uint32_t>(q_first - old_q);
+                const uint64_t only_old = (sh == 0u) ? 0ULL : (old_m & ((UINT64_C(1) << sh) - 1ULL));
+                const uint64_t ov_diff = ((sh == 0u) ? old_m : (old_m >> sh)) ^ want;
+                if (only_old == 0ULL && ov_diff == 0ULL) {
+                    plan.crt_q_lo[sl] = q_first;
+                    plan.crt_q_mask[sl] = want;
+                    unch_ptrs[n_unch] = dst_slot;
+                    unch_cf[n_unch] = cf;
+                    ++n_unch;
+                    continue;
+                }
+                push_q_bits(old_q, only_old);
+                if (ring_ok) push_q_bits(q_first, ov_diff);
+                if (ring_ok && d_cnt < want_pop) {
+                    if (d_cnt == 1u) {
+                        ops1[n_ops1++] = DirtyOp1{dst_slot, all_xor_ptrs[base_x], cf};
+                    } else if (d_cnt == 2u) {
+                        ops2[n_ops2++] = DirtyOp2{dst_slot, all_xor_ptrs[base_x], all_xor_ptrs[base_x + 1u], cf};
+                    } else {
+                        total_xors = static_cast<uint16_t>(base_x + d_cnt);
+                        ops_var[n_var++] = DirtyOpVar{dst_slot, base_x, static_cast<uint8_t>(d_cnt), cf, false};
+                    }
+                    plan.crt_pop_bits[p_wi] |= p_bit;
+                    plan.crt_q_lo[sl] = q_first;
+                    plan.crt_q_mask[sl] = want;
+                    continue;
+                }
+            } else if (old_q > q_first && (old_q - q_first) < 64ULL) {
+                const uint32_t sh = static_cast<uint32_t>(old_q - q_first);
+                const uint64_t only_want = want & ((UINT64_C(1) << sh) - 1ULL);
+                const uint64_t ov_diff = (want >> sh) ^ old_m;
+                const uint64_t hi_old = old_m >> (64u - sh);
+                push_q_bits(q_first, only_want);
+                if (ring_ok) push_q_bits(old_q, ov_diff);
+                if (ring_ok && hi_old != 0ULL) push_q_bits(old_q + (64u - sh), hi_old);
+                if (ring_ok && d_cnt < want_pop) {
+                    if (d_cnt == 0u) {
+                        unch_ptrs[n_unch] = dst_slot;
+                        unch_cf[n_unch] = cf;
+                        ++n_unch;
+                    } else if (d_cnt == 1u) {
+                        ops1[n_ops1++] = DirtyOp1{dst_slot, all_xor_ptrs[base_x], cf};
+                    } else if (d_cnt == 2u) {
+                        ops2[n_ops2++] = DirtyOp2{dst_slot, all_xor_ptrs[base_x], all_xor_ptrs[base_x + 1u], cf};
+                    } else {
+                        total_xors = static_cast<uint16_t>(base_x + d_cnt);
+                        ops_var[n_var++] = DirtyOpVar{dst_slot, base_x, static_cast<uint8_t>(d_cnt), cf, false};
+                    }
+                    plan.crt_pop_bits[p_wi] |= p_bit;
+                    plan.crt_q_lo[sl] = q_first;
+                    plan.crt_q_mask[sl] = want;
+                    continue;
+                }
+            }
+        }
+
+        uint32_t w_cnt = 0u;
+        uint64_t wm = want;
+        while (wm != 0ULL) {
+            const uint32_t b = ctz64_baseline(wm);
+            wm &= (wm - 1ULL);
+            const uint64_t s = (q_first + static_cast<uint64_t>(b)) * static_cast<uint64_t>(m) + static_cast<uint64_t>(r);
+            all_xor_ptrs[base_x + w_cnt++] = ring_slot_ptr(dec, ring_slot_fast(dec, s));
+        }
+        total_xors = static_cast<uint16_t>(base_x + w_cnt);
+        ops_var[n_var++] = DirtyOpVar{dst_slot, base_x, static_cast<uint8_t>(w_cnt), cf, true};
+        if (!was_init) ++n_new_init;
+        plan.crt_pop_bits[p_wi] |= p_bit;
+        plan.crt_q_lo[sl] = q_first;
+        plan.crt_q_mask[sl] = want;
+    }
+
+    auto pf_op1 = [&](uint32_t idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        const DirtyOp1& op = ops1[idx];
+        __builtin_prefetch(op.dst_slot, 1, 3);
+        __builtin_prefetch(op.dst_slot + 512u, 1, 3);
+        __builtin_prefetch(op.dst_slot + 1024u, 1, 3);
+        __builtin_prefetch(op.xor_ptr, 0, 3);
+        __builtin_prefetch(op.xor_ptr + 512u, 0, 3);
+        __builtin_prefetch(op.xor_ptr + 1024u, 0, 3);
+#else
+        (void)idx;
+#endif
+    };
+    auto pf_var = [&](uint32_t idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        const DirtyOpVar& op = ops_var[idx];
+        if (!op.ovw) {
+            __builtin_prefetch(op.dst_slot, 1, 3);
+            __builtin_prefetch(op.dst_slot + 512u, 1, 3);
+            __builtin_prefetch(op.dst_slot + 1024u, 1, 3);
+        }
+        for (uint32_t k = 0u; k < op.xor_cnt; ++k) {
+            const uint8_t* const xp = all_xor_ptrs[op.xor_off + k];
+            __builtin_prefetch(xp, 0, 3);
+            __builtin_prefetch(xp + 512u, 0, 3);
+            __builtin_prefetch(xp + 1024u, 0, 3);
+        }
+#else
+        (void)idx;
+#endif
+    };
+
+    const uint32_t init_pf1 = (n_ops1 < 4u) ? n_ops1 : 4u;
+    for (uint32_t j = 0u; j < init_pf1; ++j) pf_op1(j);
+    if (n_ops1 < 4u) {
+        const uint32_t rem_pf = 4u - n_ops1;
+        for (uint32_t j = 0u; j < rem_pf && j < n_var; ++j) pf_var(j);
+    }
+
+    uint32_t j1 = 0u;
+#if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
+    if (dec->dispatch_isa == StreamIsa::Avx512Gfni) {
+        for (; j1 + 4u <= n_ops1; j1 += 4u) {
+            for (uint32_t p = 4u; p < 8u; ++p) {
+                if (j1 + p < n_ops1) pf_op1(j1 + p);
+                else if ((j1 + p - n_ops1) < n_var) pf_var(j1 + p - n_ops1);
+            }
+            stream_v3_fused_lazy_crt_4x1_avx512_gfni(
+                out_rhs,
+                ops1[j1 + 0u].dst_slot, ops1[j1 + 0u].xor_ptr, ops1[j1 + 0u].cf,
+                ops1[j1 + 1u].dst_slot, ops1[j1 + 1u].xor_ptr, ops1[j1 + 1u].cf,
+                ops1[j1 + 2u].dst_slot, ops1[j1 + 2u].xor_ptr, ops1[j1 + 2u].cf,
+                ops1[j1 + 3u].dst_slot, ops1[j1 + 3u].xor_ptr, ops1[j1 + 3u].cf,
+                S);
+        }
+        for (; j1 + 2u <= n_ops1; j1 += 2u) {
+            stream_v3_fused_lazy_crt_2x1_avx512_gfni(
+                out_rhs,
+                ops1[j1 + 0u].dst_slot, ops1[j1 + 0u].xor_ptr, ops1[j1 + 0u].cf,
+                ops1[j1 + 1u].dst_slot, ops1[j1 + 1u].xor_ptr, ops1[j1 + 1u].cf,
+                S);
+        }
+        if (j1 < n_ops1) {
+            stream_v3_fused_lazy_crt_avx512_gfni(out_rhs, ops1[j1].dst_slot, &ops1[j1].xor_ptr, 1u, ops1[j1].cf, S, false);
+        }
+        auto pf_op2 = [&](uint32_t idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+            const DirtyOp2& op = ops2[idx];
+            __builtin_prefetch(op.dst_slot, 1, 3); __builtin_prefetch(op.dst_slot + 512u, 1, 3); __builtin_prefetch(op.dst_slot + 1024u, 1, 3);
+            __builtin_prefetch(op.xp0, 0, 3);      __builtin_prefetch(op.xp0 + 512u, 0, 3);      __builtin_prefetch(op.xp0 + 1024u, 0, 3);
+            __builtin_prefetch(op.xp1, 0, 3);      __builtin_prefetch(op.xp1 + 512u, 0, 3);      __builtin_prefetch(op.xp1 + 1024u, 0, 3);
+#else
+            (void)idx;
+#endif
+        };
+        for (uint32_t j2 = 0u; j2 < 2u && j2 < n_ops2; ++j2) pf_op2(j2);
+        uint32_t j2 = 0u;
+        for (; j2 + 2u <= n_ops2; j2 += 2u) {
+            if (j2 + 2u < n_ops2) pf_op2(j2 + 2u);
+            if (j2 + 3u < n_ops2) pf_op2(j2 + 3u);
+            stream_v3_fused_lazy_crt_2x2_avx512_gfni(
+                out_rhs,
+                ops2[j2 + 0u].dst_slot, ops2[j2 + 0u].xp0, ops2[j2 + 0u].xp1, ops2[j2 + 0u].cf,
+                ops2[j2 + 1u].dst_slot, ops2[j2 + 1u].xp0, ops2[j2 + 1u].xp1, ops2[j2 + 1u].cf,
+                S);
+        }
+        if (j2 < n_ops2) {
+            const uint8_t* x2[2] = {ops2[j2].xp0, ops2[j2].xp1};
+            stream_v3_fused_lazy_crt_avx512_gfni(out_rhs, ops2[j2].dst_slot, x2, 2u, ops2[j2].cf, S, false);
+        }
+        bool used_nt_ovw = false;
+        uint32_t jv = 0u;
+        while (jv < n_var) {
+            if (jv + 3u < n_var) pf_var(jv + 3u);
+            const DirtyOpVar& op = ops_var[jv];
+            if (op.ovw) used_nt_ovw = true;
+            if (op.ovw && op.xor_cnt == 3u && (jv + 1u) < n_var && ops_var[jv + 1u].ovw && ops_var[jv + 1u].xor_cnt == 3u) {
+                if (jv + 4u < n_var) pf_var(jv + 4u);
+                const DirtyOpVar& opb = ops_var[jv + 1u];
+                const uint8_t* const* xa = all_xor_ptrs + op.xor_off;
+                const uint8_t* const* xb = all_xor_ptrs + opb.xor_off;
+                stream_v3_fused_lazy_crt_2x3_ovw_avx512_gfni(
+                    out_rhs,
+                    op.dst_slot, xa[0], xa[1], xa[2], op.cf,
+                    opb.dst_slot, xb[0], xb[1], xb[2], opb.cf,
+                    S);
+                jv += 2u;
+                continue;
+            }
+            stream_v3_fused_lazy_crt_avx512_gfni(out_rhs, op.dst_slot, all_xor_ptrs + op.xor_off, op.xor_cnt, op.cf, S, op.ovw);
+            ++jv;
+        }
+        if (used_nt_ovw) stream_v3_sfence_avx512_gfni();
+    } else
+#endif
+    {
+        for (; j1 < n_ops1; ++j1) {
+            dispatch_stream_xor_1dst(dec->dispatch_isa, ops1[j1].dst_slot, &ops1[j1].xor_ptr, 1u, S, true);
+            dispatch_stream_scale_gf8_1src(dec->dispatch_isa, out_rhs, ops1[j1].dst_slot, ops1[j1].cf, S, true);
+        }
+        for (uint32_t j2 = 0u; j2 < n_ops2; ++j2) {
+            const uint8_t* x2[2] = {ops2[j2].xp0, ops2[j2].xp1};
+            dispatch_stream_xor_1dst(dec->dispatch_isa, ops2[j2].dst_slot, x2, 2u, S, true);
+            dispatch_stream_scale_gf8_1src(dec->dispatch_isa, out_rhs, ops2[j2].dst_slot, ops2[j2].cf, S, true);
+        }
+        for (uint32_t jv = 0u; jv < n_var; ++jv) {
+            const DirtyOpVar& op = ops_var[jv];
+            dispatch_stream_xor_1dst(dec->dispatch_isa, op.dst_slot, all_xor_ptrs + op.xor_off, op.xor_cnt, S, !op.ovw);
+            dispatch_stream_scale_gf8_1src(dec->dispatch_isa, out_rhs, op.dst_slot, op.cf, S, true);
+        }
+    }
+
+    if (n_unch > 0u) {
+        dispatch_stream_dot_gf8_1dst(dec->dispatch_isa, out_rhs, unch_ptrs, unch_cf, n_unch, S, true);
+    }
+}
+
 SERVAL_NOINLINE_NOVEC void eval_v3_cache_with_patch(M2Decoder* dec,
                                      const V3RowPlan& plan,
                                      const uint8_t* wire_data,
@@ -1814,6 +2181,13 @@ SERVAL_NOINLINE_NOVEC void eval_v3_cache_with_patch(M2Decoder* dec,
     const size_t S = dec->coded_bytes;
     uint8_t* const mom_base = dec->cache_data;
     uint8_t* const crt_base = mom_base + 4u * S;
+    if (plan.lazy_all3_crt) {
+        dispatch_stream_v3_eval_cache(dec->dispatch_isa, out_rhs, wire_data, nullptr, nullptr,
+                                      nullptr, 0u, mom_base, plan.wm16,
+                                      p_ptrs, nullptr, nullptr, nullptr, p_yp, p_cnt, S, false);
+        m2_eval_tier1_all3_lazy_into_rhs(dec, crt_base, dec->cache_lo, dec->cache_hi, out_rhs);
+        return;
+    }
     if (p_cnt > 0u) {
         m2_ensure_crt_slots(dec, crt_base, p_s0, p_s1, p_s2, p_cnt, S);
     }
@@ -1935,9 +2309,10 @@ SERVAL_NOINLINE void rebuild_and_eval_v3_cache_full(M2Decoder* dec,
     uint8_t* const mom_base = dec->cache_data;
     uint8_t* const crt_base = mom_base + 4u * S;
     const bool already_zero = dec->cache_valid && (dec->cache_count == 0u) && !dec->crt_cache_dirty;
-    if (!already_zero) {
+    const bool is_lazy3 = plan.lazy_all3_crt;
+    if (!already_zero || is_lazy3) {
         std::memset(dec->cache_bits, 0, static_cast<size_t>(dec->bit_words) * sizeof(uint64_t));
-        std::memset(dec->cache_data, 0, (static_cast<size_t>(ct.crt_slots) + 4u) * S);
+        std::memset(dec->cache_data, 0, (is_lazy3 ? 4u : (static_cast<size_t>(ct.crt_slots) + 4u)) * S);
         dec->crt_cache_dirty = false;
     }
     std::memset(dec->row_plan->crt_pop_bits, 0, sizeof(dec->row_plan->crt_pop_bits));
@@ -1950,9 +2325,10 @@ SERVAL_NOINLINE void rebuild_and_eval_v3_cache_full(M2Decoder* dec,
     uint32_t total_cached = 0u;
 
     auto flush_full_batch = [&]() noexcept {
-        m2_ensure_crt_slots(dec, crt_base, s0, s1, s2, 32u, S);
+        if (!is_lazy3) m2_ensure_crt_slots(dec, crt_base, s0, s1, s2, 32u, S);
         dispatch_stream_v3_patch_cache_batch(
-            dec->dispatch_isa, crt_base, mom_base, p_ptrs, s0, s1, s2, yp, 32u, S);
+            dec->dispatch_isa, is_lazy3 ? nullptr : crt_base, mom_base, p_ptrs,
+            is_lazy3 ? nullptr : s0, is_lazy3 ? nullptr : s1, is_lazy3 ? nullptr : s2, yp, 32u, S);
         p_cnt = 0u;
     };
 
@@ -2006,10 +2382,11 @@ SERVAL_NOINLINE void pair_and_prep_diff_batch(M2Decoder* dec,
 
     auto maybe_flush = [&](uint32_t need) noexcept {
         if (batch.p_cnt + need > kDiffBatchCap) {
-            m2_ensure_crt_slots(dec, crt_base, batch.s0, batch.s1, batch.s2, batch.p_cnt, S);
+            const bool is_lazy3 = dec->row_plan->lazy_all3_crt;
+            if (!is_lazy3) m2_ensure_crt_slots(dec, crt_base, batch.s0, batch.s1, batch.s2, batch.p_cnt, S);
             dispatch_stream_v3_patch_cache_batch(
-                dec->dispatch_isa, crt_base, mom_base, batch.p_ptrs,
-                batch.s0, batch.s1, batch.s2, batch.yp, batch.p_cnt, S);
+                dec->dispatch_isa, is_lazy3 ? nullptr : crt_base, mom_base, batch.p_ptrs,
+                is_lazy3 ? nullptr : batch.s0, is_lazy3 ? nullptr : batch.s1, is_lazy3 ? nullptr : batch.s2, batch.yp, batch.p_cnt, S);
             batch.p_cnt = 0u;
         }
     };
@@ -2267,11 +2644,12 @@ SERVAL_NOINLINE_NOVEC bool patch_and_eval_v3_cache_diff(M2Decoder* dec,
 
     batch.p_cnt = 0u;
 
+    const bool is_lazy3 = plan.lazy_all3_crt;
     auto flush_full_batch = [&]() noexcept {
-        m2_ensure_crt_slots(dec, crt_base, batch.s0, batch.s1, batch.s2, kDiffBatchCap, S);
+        if (!is_lazy3) m2_ensure_crt_slots(dec, crt_base, batch.s0, batch.s1, batch.s2, kDiffBatchCap, S);
         dispatch_stream_v3_patch_cache_batch(
-            dec->dispatch_isa, crt_base, mom_base, batch.p_ptrs,
-            batch.s0, batch.s1, batch.s2, batch.yp, kDiffBatchCap, S);
+            dec->dispatch_isa, is_lazy3 ? nullptr : crt_base, mom_base, batch.p_ptrs,
+            is_lazy3 ? nullptr : batch.s0, is_lazy3 ? nullptr : batch.s1, is_lazy3 ? nullptr : batch.s2, batch.yp, kDiffBatchCap, S);
         batch.p_cnt = 0u;
     };
 
@@ -2285,7 +2663,8 @@ SERVAL_NOINLINE_NOVEC bool patch_and_eval_v3_cache_diff(M2Decoder* dec,
 #endif
         const uint32_t k = batch.p_cnt++;
         batch.p_ptrs[k] = rp;
-        v3_prep_patch_pkt(ct, tbl, s, batch.s0[k], batch.s1[k], batch.s2[k], batch.yp + 4u * k);
+        if (is_lazy3) v3_ypows4(ct, tbl, s, batch.yp + 4u * k);
+        else v3_prep_patch_pkt(ct, tbl, s, batch.s0[k], batch.s1[k], batch.s2[k], batch.yp + 4u * k);
     };
 
     uint16_t* const add_small = batch.add_small;
@@ -2410,7 +2789,10 @@ SERVAL_NOINLINE_NOVEC bool patch_and_eval_v3_cache_diff(M2Decoder* dec,
     dec->cache_lo = win_start;
     dec->cache_hi = win_end;
 
-    if (!overflowed_pair) {
+    if (!overflowed_pair && is_lazy3) {
+        for (uint32_t i = 0u; i < n_rem_small; ++i) emit_pkt(base_seq + rem_small[i]);
+        for (uint32_t i = 0u; i < n_add_small; ++i) emit_pkt(base_seq + add_small[i]);
+    } else if (!overflowed_pair) {
         if (!pre_sorted_add) {
             for (uint32_t i = 1u; i < n_add_small; ++i) {
                 const uint16_t v = add_small[i];
@@ -2517,21 +2899,18 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
         w1 = mw1;
         w2 = mw2;
     }
-    const bool nz0 = (plan.wm16[0] != 0u), nz1 = (plan.wm16[1] != 0u);
-    const bool nz2 = (plan.wm16[2] != 0u), nz3 = (plan.wm16[3] != 0u);
-    uint32_t lw_0[4], lw_1[4];
+    (void)tbl;
+    (void)has_row_coeffs;
+    const uint32_t l_a20 = kV3Gf16FastPow.log_z[0x20u];
+    uint32_t lw_0[4], lw_1[4], lw_1a[4], lw_s[4];
     for (uint32_t j = 0u; j < 4u; ++j) {
-        lw_0[j] = kV3Gf16FastPow.log_z[plan.wm16[j] & 0xFFu];
-        lw_1[j] = kV3Gf16FastPow.log_z[plan.wm16[j] >> 8u];
-    }
-    uint32_t lw0 = 0u, lw1 = 0u, lw2 = 0u, lw3 = 0u;
-    bool have_lw16 = false;
-    if (has_row_coeffs && ct.tier != 0u) {
-        lw0 = plan.log_wm16[0];
-        lw1 = plan.log_wm16[1];
-        lw2 = plan.log_wm16[2];
-        lw3 = plan.log_wm16[3];
-        have_lw16 = true;
+        const uint8_t w0j = static_cast<uint8_t>(plan.wm16[j] & 0xFFu);
+        const uint8_t w1j = static_cast<uint8_t>(plan.wm16[j] >> 8u);
+        const uint8_t w1aj = kV3Gf16FastPow.exp_z[l_a20 + kV3Gf16FastPow.log_z[w1j]];
+        lw_0[j] = kV3Gf16FastPow.log_z[w0j];
+        lw_1[j] = kV3Gf16FastPow.log_z[w1j];
+        lw_1a[j] = kV3Gf16FastPow.log_z[w1aj];
+        lw_s[j] = kV3Gf16FastPow.log_z[static_cast<uint8_t>(w0j ^ w1j)];
     }
 
     // Pack wire + 4 moments + diff packets into row_plan->diff_batch (64-cap heap scratch, 0 stack bloat!)
@@ -2539,7 +2918,7 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     const uint8_t** const g16_ptrs = batch.p_ptrs;
     uint16_t* const g16_c16 = batch.yp;
     uint32_t g16_cnt = 0u;
-    const bool wire_in_g16 = (dec->dispatch_isa == StreamIsa::Avx512Gfni);
+    const bool wire_in_g16 = (dec->dispatch_isa == StreamIsa::Avx512Gfni || dec->dispatch_isa == StreamIsa::Avx2Gfni || dec->dispatch_isa == StreamIsa::Avx2);
     if (wire_data != nullptr && wire_in_g16) {
         g16_ptrs[g16_cnt] = wire_data;
         g16_c16[g16_cnt] = 1u;
@@ -2592,22 +2971,20 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
             }
             c = static_cast<uint16_t>(c_lo) | static_cast<uint16_t>(static_cast<uint16_t>(c_hi) << 8u);
         } else {
-            if (!have_lw16) {
-                lw0 = nz0 ? tbl.log_table[plan.wm16[0]] : 0u;
-                lw1 = nz1 ? tbl.log_table[plan.wm16[1]] : 0u;
-                lw2 = nz2 ? tbl.log_table[plan.wm16[2]] : 0u;
-                lw3 = nz3 ? tbl.log_table[plan.wm16[3]] : 0u;
-                have_lw16 = true;
+            uint16_t yp[4];
+            v3_gf16_odd_pows_fast(static_cast<uint16_t>(cur_y), yp);
+            uint8_t c_lo = static_cast<uint8_t>(c);
+            uint8_t c_hi = 0u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint8_t a0 = static_cast<uint8_t>(yp[j] & 0xFFu);
+                const uint8_t a1 = static_cast<uint8_t>(yp[j] >> 8u);
+                const uint8_t p0 = kV3Gf16FastPow.exp_z[lw_0[j] + kV3Gf16FastPow.log_z[a0]];
+                const uint8_t p1 = kV3Gf16FastPow.exp_z[lw_1a[j] + kV3Gf16FastPow.log_z[a1]];
+                const uint8_t p2 = kV3Gf16FastPow.exp_z[lw_s[j] + kV3Gf16FastPow.log_z[static_cast<uint8_t>(a0 ^ a1)]];
+                c_lo ^= static_cast<uint8_t>(p0 ^ p1);
+                c_hi ^= static_cast<uint8_t>(p0 ^ p2);
             }
-            const uint32_t ly = tbl.log_table[cur_y];
-            uint32_t l2 = ly + ly; l2 -= (l2 >= 65535u) ? 65535u : 0u;
-            uint32_t l3 = l2 + ly; l3 -= (l3 >= 65535u) ? 65535u : 0u;
-            uint32_t l5 = l3 + l2; l5 -= (l5 >= 65535u) ? 65535u : 0u;
-            uint32_t l7 = l5 + l2; l7 -= (l7 >= 65535u) ? 65535u : 0u;
-            if (nz0) c ^= tbl.exp_table[lw0 + ly];
-            if (nz1) c ^= tbl.exp_table[lw1 + l3];
-            if (nz2) c ^= tbl.exp_table[lw2 + l5];
-            if (nz3) c ^= tbl.exp_table[lw3 + l7];
+            c = static_cast<uint16_t>(c_lo) | static_cast<uint16_t>(static_cast<uint16_t>(c_hi) << 8u);
         }
         if (c != 0u) {
             const uint8_t* const rp = ring_slot_ptr(dec, ring_slot_fast(dec, s));
@@ -2689,39 +3066,41 @@ inline void compute_known_window_sum(M2Decoder* dec,
         eval_v3_direct_window(dec, plan, wire_data, win_start, win_end, bits_valid, out_rhs);
         return;
     }
+    if (SERVAL_UNLIKELY(dec->crt.tier == 1u && dec->cache_count == 0u && !dec->row_plan->lazy_all3_crt)) {
+        if (m2_tier1_is_multistream()) {
+            dec->row_plan->lazy_all3_crt = true;
+            dec->crt_cache_valid = false;
+        }
+    }
 
     const uint32_t rebuild_margin = static_cast<uint32_t>(dec->cache_slots >> 3u) + 4u;
     if (can_diff && (diff_ops <= known_in_win + rebuild_margin)) {
         if (diff_ops > 0u) {
             bool allow_freeze = false;
             const bool use_cadence =
-                (dec->dispatch_isa >= StreamIsa::Avx128 && dec->dispatch_isa <= StreamIsa::Avx512);
+                (dec->dispatch_isa == StreamIsa::Avx128 ||
+                 dec->dispatch_isa == StreamIsa::Avx2 ||
+                 dec->dispatch_isa == StreamIsa::Avx2Gfni ||
+                 dec->dispatch_isa == StreamIsa::Avx512);
             if (use_cadence) {
-                const bool tier_ok =
-                    (dec->crt.tier >= 1u) ||
-                    (dec->dispatch_isa == StreamIsa::Avx2 || dec->dispatch_isa == StreamIsa::Avx128);
+                const bool tier_ok = (dec->crt.tier >= 1u);
                 const bool steady = !(win_start == 0u && dec->cache_lo == 0u);
-                const uint8_t cap = (dec->crt.tier == 0u) ? 20u : 19u;
-                const uint8_t ph = (dec->frozen_streak < cap) ? dec->frozen_streak : 0u;
-                const bool fz_slot = (dec->crt.tier == 0u)
-                    ? (ph == 0u || ph == 3u || ph == 6u || ph == 9u ||
-                       ph == 12u || ph == 15u || ph == 18u)
-                    : ((UINT32_C(0x00029249) & (UINT32_C(1) << ph)) != 0u);
-                if (tier_ok && steady && fz_slot && diff_ops <= 26u) {
-                    allow_freeze = true;
-                }
-                if (allow_freeze && dec->cache_count > 0u && bits_valid && pre_add_off != nullptr) {
-                    if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
-                                                  add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
-                        const uint8_t nx = static_cast<uint8_t>(ph + 1u);
-                        dec->frozen_streak = (nx >= cap) ? 0u : nx;
-                        return;
+                if (steady && tier_ok && !plan.lazy_all3_crt && dec->cache_count > 0u && bits_valid && pre_add_off != nullptr) {
+                    static constexpr uint8_t cap = 13u;
+                    const uint8_t ph = (dec->frozen_streak < cap) ? dec->frozen_streak : 0u;
+                    const bool fz_slot = (ph == 0u || ph == 2u || ph == 5u || ph == 8u || ph == 10u);
+                    static constexpr uint32_t fz_cap = 32u;
+                    if (fz_slot && diff_ops <= fz_cap) {
+                        if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
+                                                      add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
+                            const uint8_t nx = static_cast<uint8_t>(ph + 1u);
+                            dec->frozen_streak = (nx >= cap) ? 0u : nx;
+                            return;
+                        }
                     }
-                }
-                if (tier_ok && steady) {
-                    const uint8_t nx = static_cast<uint8_t>(ph + (fz_slot ? 2u : 1u));
-                    dec->frozen_streak = (nx >= cap) ? static_cast<uint8_t>(nx - cap) : nx;
-                } else {
+                    const uint8_t nx = static_cast<uint8_t>(ph + 1u);
+                    dec->frozen_streak = (nx >= cap) ? 0u : nx;
+                } else if (!steady) {
                     dec->frozen_streak = 0u;
                 }
             } else {
@@ -2735,13 +3114,9 @@ inline void compute_known_window_sum(M2Decoder* dec,
                         } else {
                             allow_freeze = (diff_ops <= 23u) || (diff_ops <= 25u && (zero_unknowns || ((win_end & 1ULL) == 0ULL)));
                         }
-                    } else if (dec->frozen_streak == 1u &&
-                               dec->dispatch_isa == StreamIsa::Avx512Gfni &&
-                               win_start == 0u && dec->cache_lo == 0u) {
-                        allow_freeze = (diff_ops <= 17u);
                     }
                 }
-                if (allow_freeze && dec->cache_count > 0u &&
+                if (!plan.lazy_all3_crt && allow_freeze && dec->cache_count > 0u &&
                     bits_valid && pre_add_off != nullptr) {
                     if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
                                                   add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
@@ -2755,7 +3130,12 @@ inline void compute_known_window_sum(M2Decoder* dec,
                 return;
             }
         } else {
-            dec->frozen_streak = 0u;
+            if (!(dec->dispatch_isa == StreamIsa::Avx128 ||
+                  dec->dispatch_isa == StreamIsa::Avx2 ||
+                  dec->dispatch_isa == StreamIsa::Avx2Gfni ||
+                  dec->dispatch_isa == StreamIsa::Avx512)) {
+                dec->frozen_streak = 0u;
+            }
             dec->cache_lo = win_start;
             dec->cache_hi = win_end;
             eval_v3_cache_with_patch(dec, plan, wire_data, out_rhs,
@@ -4759,6 +5139,9 @@ serval_status_t m2_decoder_create(const InternalStreamOptions* opts,
     dec->delivery_q = start_trivial_array<DeliveryEntry>(
         base + layout.delivery_off, static_cast<size_t>(layout.u_cap) + 1u);
 
+    if (dec->has_r4_profile && dec->crt.tier == 1u) {
+        m2_tier1_inc_live();
+    }
     reset_m2_state(dec, opts->session_epoch);
     *out_dec = dec;
     return SERVAL_STATUS_OK;
@@ -4775,6 +5158,9 @@ serval_status_t m2_decoder_reset(M2Decoder* dec, uint64_t session_epoch) noexcep
 void m2_decoder_destroy(M2Decoder* dec) noexcept {
     if (dec == nullptr || dec->magic != kM2DecMagic) {
         return;
+    }
+    if (dec->has_r4_profile && dec->crt.tier == 1u) {
+        m2_tier1_dec_live();
     }
     dec->magic = 0u;
 #if UINTPTR_MAX > UINT32_MAX

@@ -598,9 +598,10 @@ uint32_t r4_coeff(uint32_t m_mom,
     (void)m_mom;
     const auto& tbl = serval::gf16_log_exp_tables();
     const V3CrtTier ct = v3_crt_tier_for_w(p.w);
-    V3RowPlan plan{};
-    v3_make_row_coeffs(ct, code_seed, session_epoch, repair_ord, tbl, plan);
-    return static_cast<uint32_t>(v3_eval_coeff16(ct, plan, tbl, source_seq));
+    uint16_t slots[48];
+    uint8_t coeffs[48];
+    uint16_t wm16[4];
+    return static_cast<uint32_t>(v3_make_emit_and_1coeff(ct, code_seed, session_epoch, repair_ord, source_seq, tbl, slots, coeffs, wm16));
 }
 
 serval_status_t resolve_v2_kernels(uint32_t isa, const serval::KernelTable*& out_kt) noexcept {
