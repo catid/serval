@@ -1462,8 +1462,7 @@ namespace {
     }
     const uint32_t max_slot = uep_max_slot_bytes(opts);
     if (opts.w < 16u || opts.w > max_w || opts.packet_bytes == 0u || max_slot > 16384u ||
-        opts.pending_capacity > 64u ||
-        (out_fk == UepFieldKind::Gf8Cauchy && (opts.w + 2u * opts.pending_capacity > 240u))) {
+        opts.pending_capacity > 64u) {
         return false;
     }
     const size_t tot = static_cast<size_t>(max_slot) + 2u;

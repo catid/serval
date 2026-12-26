@@ -754,13 +754,38 @@ struct V3RowPlan {
     uint64_t crt_pop_bits[6]{};
     uint64_t crt_q_lo[192]{};
     uint64_t crt_q_mask[192]{};
-    const uint8_t* lazy_xor_ptrs[640]{};
+    static constexpr uint32_t kMaxLazyXorPtrs = 432u;
+    static constexpr uint32_t kMaxLazyRhs = 5u;
+    static constexpr uint32_t kMaxLazyOps = 56u;
+    struct LazyRhsOp {
+        uint32_t coeff32;
+        uint16_t piv_slot;
+        uint16_t pad;
+    };
+    struct LazyRhsItem {
+        uint64_t repair_ord;
+        uint64_t win_start;
+        uint64_t win_end;
+        uint32_t inv_piv;
+        uint16_t p_slot;
+        uint8_t  down_off;
+        uint8_t  down_cnt;
+        uint8_t  up_off;
+        uint8_t  up_cnt;
+        uint16_t pad;
+    };
+    const uint8_t* lazy_xor_ptrs[kMaxLazyXorPtrs]{};
     const uint8_t* lazy_unch_ptrs[96]{};
     uint8_t lazy_unch_cf[96]{};
     V3LazyDirtyOp1 lazy_ops1[24]{};
     V3LazyDirtyOp2 lazy_ops2[24]{};
     V3LazyDirtyOpVar lazy_ops_var[24]{};
     bool lazy_all3_crt = false;
+    uint16_t n_lazy_ops = 0u;
+    uint64_t lazy_min_win_start = ~uint64_t{0u};
+    uint64_t lazy_max_win_end = 0u;
+    LazyRhsItem lazy_rhs_items[kMaxLazyRhs]{};
+    LazyRhsOp   lazy_rhs_ops[kMaxLazyOps]{};
     V3DiffBatch diff_batch{};
 };
 

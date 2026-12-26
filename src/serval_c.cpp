@@ -8,12 +8,13 @@
 //   - Tiny (SERVAL_MODE_TINY, or SERVAL_MODE_AUTO with max_packet_bytes <= 64 && W <= 128):
 //     67-byte self-describing 1-byte marker shifted-Cauchy T32 with continuous label renewal.
 //   - General (SERVAL_MODE_GENERAL, or SERVAL_MODE_AUTO outside Tiny): Hybrid Rolling R4
-//     (across all 9 power-of-two profile windows 64..16384) + deterministic GF(2^32) Cauchy
+//     (all integer windows W = 1..16384: 1..63 GF(2^32) Cauchy, 64..16384 tiered CRT R4) + GF(2^32) Cauchy
 //     overflow + sticky SERVAL_TAIL + M2-DEC (supporting max_active_erasures <= 16384).
 
 #include "serval/serval.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -210,13 +211,7 @@ struct ResolvedConfig {
         if (w < 16u || w > 256u) {
             return SERVAL_INVALID;
         }
-        const uint32_t q_auto = resolve_limit_with_zero_default(raw_q, 0u);
-        if (q_auto > 64u) {
-            return SERVAL_INVALID;
-        }
-        eff_mode = (w <= 176u && (w + 2u * q_auto <= 240u))
-                       ? SERVAL_MODE_PRIORITY_8
-                       : SERVAL_MODE_PRIORITY_16;
+        eff_mode = (w <= 176u) ? SERVAL_MODE_PRIORITY_8 : SERVAL_MODE_PRIORITY_16;
     }
 
     out = ResolvedConfig{};
@@ -252,11 +247,8 @@ struct ResolvedConfig {
         }
         const uint32_t v_max = std::min<uint32_t>(std::max<uint32_t>(2u * u_cap, 128u), 512u);
         const uint32_t j_cap = resolve_limit_with_zero_default(raw_j, 32u);
-        const uint32_t q_cap = resolve_limit_with_zero_default(raw_q, 0u);
-        if (j_cap > 64u || q_cap > 64u) {
-            return SERVAL_INVALID;
-        }
-        if (eff_mode == SERVAL_MODE_PRIORITY_8 && (w + 2u * q_cap > 240u)) {
+        const uint32_t q_req = resolve_limit_with_zero_default(raw_q, 0u);
+        if (j_cap > 64u || q_req > 64u) {
             return SERVAL_INVALID;
         }
 
@@ -270,7 +262,7 @@ struct ResolvedConfig {
         out.v2.u_cap = u_cap;
         out.v2.v_max = std::max(u_cap, v_max);
         out.v2.reorder_capacity = j_cap;
-        out.v2.pending_capacity = q_cap;
+        out.v2.pending_capacity = 0u;
         return SERVAL_OK;
     }
 
@@ -674,6 +666,10 @@ SERVAL_API serval_status_t SERVAL_CALL serval_plan(
     st = resolve_config(*params, limits, SERVAL_V2_ROLE_DECODER, dec_cfg);
     if (st != SERVAL_OK) {
         return st;
+    }
+    assert(enc_cfg.resolved_mode == dec_cfg.resolved_mode);
+    if (SERVAL_UNLIKELY(enc_cfg.resolved_mode != dec_cfg.resolved_mode)) {
+        return SERVAL_INVALID;
     }
 
     size_t eh = 0u, es = 0u, etot = 0u;

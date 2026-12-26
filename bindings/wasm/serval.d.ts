@@ -24,7 +24,7 @@ export type ServalStatusCode = (typeof SERVAL_STATUS)[keyof typeof SERVAL_STATUS
 export interface ServalStatusError extends Error {
   status: ServalStatusCode | number;
   emitted?: number;
-  frames?: ServalFrame[];
+  frames?: ServalEmittedRepair[];
 }
 
 export declare const SERVAL_ISA: {
@@ -153,6 +153,7 @@ export declare class ServalWasmModule {
   readonly heapU8: Uint8Array;
   readonly dataView: DataView;
   constructor(instance: WebAssembly.Instance, module: WebAssembly.Module);
+  /** Zero-copy view into WASM linear memory; invalidated if WASM memory grows. */
   view(ptr: number, len: number): Uint8Array;
   allocAligned(bytes: number, align?: number): ServalAlignedBlock;
   freeAligned(block: ServalAlignedBlock | null | undefined): void;
@@ -175,11 +176,14 @@ export declare class ServalEncoder {
   readonly maxBatch: number;
   ptr: number;
   constructor(wasm: ServalWasmModule, params?: ServalStreamParams, isa?: number, maxBatch?: number);
+  /** Borrowed zero-copy view into internal scratch; overwritten on the next sourceView/addSource call or invalidated on destroy/memory growth. */
   sourceView(bytes?: number): Uint8Array;
   addSourceInPlace(bytes: number, priority?: number): bigint;
   addSource(payload: Uint8Array, priority?: number): bigint;
+  /** Emits a repair whose `wire` is an aliased view into encoder scratch; invalidated on the next emitRepair or destroy call or WASM memory growth. */
   emitRepairView(request?: ServalRequest | null): ServalEmittedRepair;
   emitRepairCopy(request?: ServalRequest | null): ServalEmittedRepair;
+  /** Emits up to `maxBatch` repairs whose `wire` slices alias encoder batch scratch; invalidated on the next emitRepair or destroy call or WASM memory growth. */
   emitRepairBatchViews(count: number, request?: ServalRequest | null): ServalEmittedRepair[];
   reset(epoch?: bigint | number): void;
   destroy(): void;
@@ -191,7 +195,9 @@ export declare class ServalDecoder {
   readonly maxBatch: number;
   ptr: number;
   constructor(wasm: ServalWasmModule, params?: ServalStreamParams, limits?: ServalDecoderLimits, maxBatch?: number);
+  /** Borrowed zero-copy view into internal scratch; overwritten on the next sourceView/addSource call or invalidated on destroy/memory growth. */
   sourceView(bytes?: number): Uint8Array;
+  /** Borrowed zero-copy view into decoder repair scratch `slot`; overwritten on reuse of `slot` or invalidated on destroy/memory growth. */
   repairView(bytes?: number, slot?: number): Uint8Array;
   addSourceInPlace(seq: bigint | number, bytes: number, priority?: number): number;
   addSource(seq: bigint | number, payload: Uint8Array, priority?: number): number;
@@ -199,6 +205,7 @@ export declare class ServalDecoder {
   addRepair(wire: Uint8Array): number;
   addRepairBatch(wires: Uint8Array[]): { status: number; consumed: number; statuses: Int32Array };
   peekRecovered(): { seq: bigint; bytes: number; priority: number } | null;
+  /** Pops a recovered packet whose `payload` aliases decoder scratch; invalidated on the next popRecovered or destroy call or WASM memory growth. */
   popRecoveredView(): ServalRecoveredPacket | null;
   popRecoveredCopy(): ServalRecoveredPacket | null;
   flush(): number;

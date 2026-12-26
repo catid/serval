@@ -1202,136 +1202,255 @@ static SERVAL_FORCE_INLINE void nibble_vec_fence2([[maybe_unused]] V& a,
 }
 
 template <typename Ops>
-[[maybe_unused]] static SERVAL_NOINLINE void dot_gf16_small_regfile_2w_leaf(
-    uint8_t* SERVAL_RESTRICT d0,
-    uint8_t* SERVAL_RESTRICT d1,
-    const uint8_t* const* SERVAL_RESTRICT u_s,
-    uint32_t n_u,
-    const uint8_t* const* SERVAL_RESTRICT g8_s,
-    const NibblePair* const* SERVAL_RESTRICT g8_lp,
-    uint32_t n_g8,
-    const uint8_t* const* SERVAL_RESTRICT g16_s,
-    const NibblePair* const (* SERVAL_RESTRICT g16_lp)[3],
-    uint32_t n_g16,
-    size_t vec_len,
-    size_t half,
-    bool acc_cur) noexcept {
+static SERVAL_NOINLINE_NOCLONE void impl_stream_dot_gf8_1dst(
+    uint8_t* dst, const uint8_t* const* srcs, const uint8_t* coeffs,
+    uint32_t cnt, size_t coded_bytes, bool accumulate) noexcept;
+
+template <typename Ops>
+[[maybe_unused]] static SERVAL_NOINLINE void dot_gf16_1dst_chunked_core(uint8_t* dst,
+                                                       const uint8_t* const* srcs,
+                                                       const uint16_t* coeffs,
+                                                       uint32_t cnt,
+                                                       size_t coded_bytes,
+                                                       bool accumulate,
+                                                       bool has_dst_alias) noexcept {
     using V = typename Ops::Vec;
+    using Lut = typename Ops::Lut;
     constexpr size_t W = Ops::kW;
-    size_t o = 0u;
-#if defined(__clang__)
-    _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-    _Pragma("GCC unroll 1")
-#endif
-    for (; o + 2u * W <= vec_len; o += 2u * W) {
-        V a0 = acc_cur ? Ops::loadu(d0 + o) : Ops::zero();
-        V a1 = acc_cur ? Ops::loadu(d1 + o) : Ops::zero();
-        V b0 = acc_cur ? Ops::loadu(d0 + o + W) : Ops::zero();
-        V b1 = acc_cur ? Ops::loadu(d1 + o + W) : Ops::zero();
-#if defined(__clang__)
-        _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-        _Pragma("GCC unroll 1")
-#endif
-        for (uint32_t i = 0u; i < n_u; ++i) {
-            const uint8_t* const sp = u_s[i];
-            a0 = Ops::vxor(a0, Ops::loadu(sp + o));
-            a1 = Ops::vxor(a1, Ops::loadu(sp + half + o));
-            b0 = Ops::vxor(b0, Ops::loadu(sp + o + W));
-            b1 = Ops::vxor(b1, Ops::loadu(sp + half + o + W));
-        }
-#if defined(__clang__)
-        _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-        _Pragma("GCC unroll 1")
-#endif
-        for (uint32_t i = 0u; i < n_g8; ++i) {
+    const size_t half = coded_bytes >> 1u;
+    uint8_t* const dst_hi = dst + half;
+
+    static constexpr uint32_t kBatch = (Ops::kW == 64u) ? 30u : 32u;
+    static constexpr bool kStreamLut512 = false;
+    static constexpr uint32_t kLutRows = kStreamLut512 ? 1u : kBatch;
+    alignas(64) Lut k_luts_buf[kLutRows][3];
+    Lut (*k_luts)[3] = k_luts_buf;
 #if defined(__GNUC__) || defined(__clang__)
-            if (i + 3u < n_g8) {
-                __builtin_prefetch(g8_s[i + 3u] + o, 0, 3);
-                __builtin_prefetch(g8_s[i + 3u] + half + o, 0, 3);
-            }
+    asm volatile("" : "+r"(k_luts) : : "memory");
 #endif
-            const uint8_t* const sp = g8_s[i];
-            const auto l0 = Ops::load_lut(g8_lp[i]->lo, g8_lp[i]->hi);
-            a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(sp + o)), l0);
-            a1 = Ops::madd_split(a1, Ops::split(Ops::loadu(sp + half + o)), l0);
-            nibble_vec_fence2(a0, a1);
-            b0 = Ops::madd_split(b0, Ops::split(Ops::loadu(sp + o + W)), l0);
-            b1 = Ops::madd_split(b1, Ops::split(Ops::loadu(sp + half + o + W)), l0);
-            nibble_vec_fence2(b0, b1);
+
+    bool acc_cur = accumulate;
+    for (uint32_t base = 0u; base < cnt; base += kBatch) {
+        const uint32_t lim = (cnt - base > kBatch) ? (base + kBatch) : cnt;
+        const uint8_t* act_s[kBatch];
+        uint8_t k_sc[kBatch][3];
+        uint16_t first_c = 0u;
+        uint32_t n_act = 0u;
+
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+        SERVAL_AVX128_NOVEC_LOOP
+#elif defined(__clang__)
+        _Pragma("clang loop vectorize(disable)")
+#elif defined(__GNUC__) && (__GNUC__ >= 14)
+        _Pragma("GCC novector")
+#endif
+        for (uint32_t i = base; i < lim; ++i) {
+            if (has_dst_alias && srcs[i] == dst) continue;
+            const uint16_t c = coeffs[i];
+            if (c == 0u) continue;
+            if (n_act == 0u) first_c = c;
+            act_s[n_act] = srcs[i];
+            const uint8_t b0 = static_cast<uint8_t>(c & 0xFFu);
+            const uint8_t b1 = static_cast<uint8_t>(c >> 8u);
+            k_sc[n_act][0] = b0;
+            k_sc[n_act][1] = kNibble.a20[b1];
+            k_sc[n_act][2] = static_cast<uint8_t>(b0 ^ b1);
+            ++n_act;
         }
-        const NibblePair* const (*kpf)[3] = g16_lp;
-        asm volatile("" : "+r"(kpf));
+        if (n_act == 0u) continue;
+        if (n_act == 1u) {
+            vec_mul_gf16_c16_range<Ops>(dst, dst_hi, act_s[0], act_s[0] + half, first_c, half, acc_cur);
+            acc_cur = true;
+            continue;
+        }
+
+        if constexpr (!kStreamLut512) {
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+            SERVAL_AVX128_NOVEC_LOOP
+#elif defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+            for (uint32_t k = 0u; k < n_act; ++k) {
+                k_luts[k][0] = lut_of<Ops>(k_sc[k][0]);
+                k_luts[k][1] = lut_of<Ops>(k_sc[k][1]);
+                k_luts[k][2] = lut_of<Ops>(k_sc[k][2]);
+            }
+        }
+        auto get_lut = [&](uint32_t kk, uint32_t jj) noexcept -> Lut {
+            if constexpr (kStreamLut512) return lut_streamed_of<Ops>(k_sc[kk][jj]);
+            else return k_luts[kk][jj];
+        };
+
+        size_t off = 0u;
+        for (; off + 2u * W <= half; off += 2u * W) {
+            V a0_0 = acc_cur ? Ops::loadu(dst + off) : Ops::zero();
+            V a1_0 = acc_cur ? Ops::loadu(dst_hi + off) : Ops::zero();
+            V a0_1 = acc_cur ? Ops::loadu(dst + off + W) : Ops::zero();
+            V a1_1 = acc_cur ? Ops::loadu(dst_hi + off + W) : Ops::zero();
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+            nibble_vec_fence2(a0_0, a1_0);
+            nibble_vec_fence2(a0_1, a1_1);
+#endif
 #if defined(__clang__)
-        _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-        _Pragma("GCC unroll 1")
+            _Pragma("clang loop unroll(disable)")
 #endif
-        for (uint32_t i = 0u; i < n_g16; ++i) {
+            for (uint32_t k = 0u; k < n_act; ++k) {
 #if defined(__GNUC__) || defined(__clang__)
-            if (i + 3u < n_g16) {
-                __builtin_prefetch(g16_s[i + 3u] + o, 0, 3);
-                __builtin_prefetch(g16_s[i + 3u] + half + o, 0, 3);
+                if (k + 3u < n_act) {
+                    const uint8_t* const pf = act_s[k + 3u] + off;
+                    __builtin_prefetch(pf, 0, 3);
+                    __builtin_prefetch(pf + half, 0, 3);
+                }
+#endif
+                const uint8_t* const sp0 = act_s[k] + off;
+                const uint8_t* const sp1 = sp0 + half;
+                V r0_0 = Ops::loadu(sp0);
+                V r0_1 = Ops::loadu(sp0 + W);
+                V m_0, m_1;
+                if constexpr (kStreamLut512) {
+                    { const Lut l0 = lut_streamed_of<Ops>(k_sc[k][0]); m_0 = Ops::mul_split(Ops::split(r0_0), l0); m_1 = Ops::mul_split(Ops::split(r0_1), l0); }
+                    { const Lut l1 = lut_streamed_of<Ops>(k_sc[k][1]);
+                      { const V r1 = Ops::loadu(sp1);     r0_0 = Ops::vxor(r0_0, r1); a0_0 = Ops::vxor(a0_0, Ops::madd_split(m_0, Ops::split(r1), l1)); }
+                      { const V r1 = Ops::loadu(sp1 + W); r0_1 = Ops::vxor(r0_1, r1); a0_1 = Ops::vxor(a0_1, Ops::madd_split(m_1, Ops::split(r1), l1)); } }
+                    { const Lut l2 = lut_streamed_of<Ops>(k_sc[k][2]);
+                      a1_0 = Ops::vxor(a1_0, Ops::madd_split(m_0, Ops::split(r0_0), l2));
+                      a1_1 = Ops::vxor(a1_1, Ops::madd_split(m_1, Ops::split(r0_1), l2)); }
+                } else {
+                    { const Lut& l0 = k_luts[k][0]; m_0 = Ops::mul_split(Ops::split(r0_0), l0); m_1 = Ops::mul_split(Ops::split(r0_1), l0); }
+                    nibble_vec_fence2(m_0, m_1);
+                    { const Lut& l1 = k_luts[k][1];
+                      { const V r1 = Ops::loadu(sp1);     r0_0 = Ops::vxor(r0_0, r1); a0_0 = Ops::vxor(a0_0, Ops::madd_split(m_0, Ops::split(r1), l1)); }
+                      { const V r1 = Ops::loadu(sp1 + W); r0_1 = Ops::vxor(r0_1, r1); a0_1 = Ops::vxor(a0_1, Ops::madd_split(m_1, Ops::split(r1), l1)); } }
+                    nibble_vec_fence2(a0_0, a0_1);
+                    { const Lut& l2 = k_luts[k][2];
+                      a1_0 = Ops::vxor(a1_0, Ops::madd_split(m_0, Ops::split(r0_0), l2));
+                      a1_1 = Ops::vxor(a1_1, Ops::madd_split(m_1, Ops::split(r0_1), l2)); }
+                }
+            }
+            Ops::storeu(dst + off, a0_0);
+            Ops::storeu(dst_hi + off, a1_0);
+            Ops::storeu(dst + off + W, a0_1);
+            Ops::storeu(dst_hi + off + W, a1_1);
+        }
+
+        for (; off + W <= half; off += W) {
+            V a0 = acc_cur ? Ops::loadu(dst + off) : Ops::zero();
+            V a1 = acc_cur ? Ops::loadu(dst_hi + off) : Ops::zero();
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+            if (!acc_cur) {
+                if constexpr (Ops::kW == 16u) {
+                    asm volatile("" : "+x"(a0), "+x"(a1));
+                }
             }
 #endif
-            const uint8_t* const sp = g16_s[i];
-            const NibblePair* const* const lp = kpf[i];
-            V v0_a = Ops::loadu(sp + o);
-            V v0_b = Ops::loadu(sp + o + W);
-            {
-                const auto l0 = Ops::load_lut(lp[0]->lo, lp[0]->hi);
-                Ops::madd_split_both(a0, a1, Ops::split(v0_a), l0);
-                Ops::madd_split_both(b0, b1, Ops::split(v0_b), l0);
+#if defined(__clang__)
+            _Pragma("clang loop unroll(disable)")
+#endif
+            for (uint32_t k = 0u; k < n_act; ++k) {
+                const uint8_t* const sp = act_s[k];
+                const auto s0 = Ops::split(Ops::loadu(sp + off));
+                const V m = Ops::mul_split(s0, get_lut(k, 0u));
+                const auto s1 = Ops::split(Ops::loadu(sp + half + off));
+                a0 = Ops::vxor(a0, Ops::madd_split(m, s1, get_lut(k, 1u)));
+                const auto ss = Ops::split_xor(s0, s1);
+                a1 = Ops::vxor(a1, Ops::madd_split(m, ss, get_lut(k, 2u)));
             }
-            nibble_vec_fence2(a0, b0);
-            {
-                const V v1_a = Ops::loadu(sp + half + o);
-                const V v1_b = Ops::loadu(sp + half + o + W);
-                const auto l1 = Ops::load_lut(lp[1]->lo, lp[1]->hi);
-                a0 = Ops::madd_split(a0, Ops::split(v1_a), l1);
-                b0 = Ops::madd_split(b0, Ops::split(v1_b), l1);
-                v0_a = Ops::vxor(v0_a, v1_a);
-                v0_b = Ops::vxor(v0_b, v1_b);
-            }
-            nibble_vec_fence2(v0_a, v0_b);
-            {
-                const auto l2 = Ops::load_lut(lp[2]->lo, lp[2]->hi);
-                a1 = Ops::madd_split(a1, Ops::split(v0_a), l2);
-                b1 = Ops::madd_split(b1, Ops::split(v0_b), l2);
-            }
-            nibble_vec_fence2(a1, b1);
+            Ops::storeu(dst + off, a0);
+            Ops::storeu(dst_hi + off, a1);
         }
-        Ops::storeu(d0 + o, a0);     Ops::storeu(d1 + o, a1);
-        Ops::storeu(d0 + o + W, b0); Ops::storeu(d1 + o + W, b1);
+
+        if constexpr (Ops::kHasMaskedTail) {
+            if (off < half) {
+                const auto mk = Ops::tail_mask(half - off);
+                V a0 = acc_cur ? Ops::maskz_loadu(mk, dst + off) : Ops::zero();
+                V a1 = acc_cur ? Ops::maskz_loadu(mk, dst_hi + off) : Ops::zero();
+                for (uint32_t k = 0u; k < n_act; ++k) {
+                    const uint8_t* const sp = act_s[k];
+                    const auto s0 = Ops::split(Ops::maskz_loadu(mk, sp + off));
+                    const V m = Ops::mul_split(s0, get_lut(k, 0u));
+                    const auto s1 = Ops::split(Ops::maskz_loadu(mk, sp + half + off));
+                    a0 = Ops::vxor(a0, Ops::madd_split(m, s1, get_lut(k, 1u)));
+                    const auto ss = Ops::split_xor(s0, s1);
+                    a1 = Ops::vxor(a1, Ops::madd_split(m, ss, get_lut(k, 2u)));
+                }
+                Ops::mask_storeu(dst + off, mk, a0);
+                Ops::mask_storeu(dst_hi + off, mk, a1);
+            }
+        } else {
+            if (off < half && half >= W) {
+                const size_t rem = half - off;
+                const size_t toff = half - W;
+                const size_t skip = W - rem;
+                V t0 = Ops::zero();
+                V t1 = Ops::zero();
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+                if constexpr (Ops::kW == 16u) {
+                    asm volatile("" : "+x"(t0), "+x"(t1));
+                }
+#endif
+#if defined(__clang__)
+                _Pragma("clang loop unroll(disable)")
+#endif
+                for (uint32_t k = 0u; k < n_act; ++k) {
+                    const uint8_t* const sp = act_s[k];
+                    const auto s0 = Ops::split(Ops::loadu(sp + toff));
+                    const V m = Ops::mul_split(s0, get_lut(k, 0u));
+                    const auto s1 = Ops::split(Ops::loadu(sp + half + toff));
+                    t0 = Ops::vxor(t0, Ops::madd_split(m, s1, get_lut(k, 1u)));
+                    const auto ss = Ops::split_xor(s0, s1);
+                    t1 = Ops::vxor(t1, Ops::madd_split(m, ss, get_lut(k, 2u)));
+                }
+                alignas(64) uint8_t tmp0[64], tmp1[64];
+                Ops::storeu(tmp0, t0);
+                Ops::storeu(tmp1, t1);
+                if (acc_cur) {
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+                    SERVAL_AVX128_NOVEC_LOOP
+#elif defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                    for (size_t b = 0u; b < rem; ++b) {
+                        dst[off + b] ^= tmp0[skip + b];
+                        dst_hi[off + b] ^= tmp1[skip + b];
+                    }
+                } else {
+                    std::memcpy(dst + off, tmp0 + skip, rem);
+                    std::memcpy(dst_hi + off, tmp1 + skip, rem);
+                }
+                off = half;
+            }
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+            SERVAL_AVX128_NOVEC_LOOP
+#elif defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+            for (; off < half; ++off) {
+                uint8_t a0 = acc_cur ? dst[off] : 0u;
+                uint8_t a1 = acc_cur ? dst_hi[off] : 0u;
+#if defined(SERVAL_AVX128_NOVEC_LOOP)
+                SERVAL_AVX128_NOVEC_LOOP
+#elif defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (uint32_t k = 0u; k < n_act; ++k) {
+                    const uint8_t* const sp = act_s[k];
+                    const uint8_t x0 = sp[off];
+                    const uint8_t x1 = sp[half + off];
+                    const uint8_t xs = static_cast<uint8_t>(x0 ^ x1);
+                    const uint8_t* const kp = k_sc[k];
+                    const uint8_t m = gf8_mul_rt(x0, kp[0]);
+                    a0 = static_cast<uint8_t>(a0 ^ m ^ gf8_mul_rt(x1, kp[1]));
+                    a1 = static_cast<uint8_t>(a1 ^ m ^ gf8_mul_rt(xs, kp[2]));
+                }
+                dst[off] = a0;
+                dst_hi[off] = a1;
+            }
+        }
+        acc_cur = true;
     }
-    for (; o + W <= vec_len; o += W) {
-        V a0 = acc_cur ? Ops::loadu(d0 + o) : Ops::zero();
-        V a1 = acc_cur ? Ops::loadu(d1 + o) : Ops::zero();
-        for (uint32_t i = 0u; i < n_u; ++i) {
-            a0 = Ops::vxor(a0, Ops::loadu(u_s[i] + o));
-            a1 = Ops::vxor(a1, Ops::loadu(u_s[i] + half + o));
-        }
-        for (uint32_t i = 0u; i < n_g8; ++i) {
-            const auto l0 = Ops::load_lut(g8_lp[i]->lo, g8_lp[i]->hi);
-            a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(g8_s[i] + o)), l0);
-            a1 = Ops::madd_split(a1, Ops::split(Ops::loadu(g8_s[i] + half + o)), l0);
-            nibble_vec_fence2(a0, a1);
-        }
-        const NibblePair* const (*kpf)[3] = g16_lp;
-        asm volatile("" : "+r"(kpf));
-        for (uint32_t i = 0u; i < n_g16; ++i) {
-            const uint8_t* const sp = g16_s[i];
-            const NibblePair* const* const lp = kpf[i];
-            const auto s0 = Ops::split(Ops::loadu(sp + o));
-            Ops::madd_split_both(a0, a1, s0, Ops::load_lut(lp[0]->lo, lp[0]->hi));
-            const auto s1 = Ops::split(Ops::loadu(sp + half + o));
-            a0 = Ops::madd_split(a0, s1, Ops::load_lut(lp[1]->lo, lp[1]->hi));
-            const auto ss = Ops::split_xor(s0, s1);
-            a1 = Ops::madd_split(a1, ss, Ops::load_lut(lp[2]->lo, lp[2]->hi));
-        }
-        Ops::storeu(d0 + o, a0); Ops::storeu(d1 + o, a1);
+
+    if (!acc_cur) {
+        vec_zero_range<Ops>(dst, coded_bytes);
     }
 }
 
@@ -1375,129 +1494,80 @@ static SERVAL_NOINLINE_NOCLONE void impl_stream_dot_gf16_1dst(uint8_t* dst, cons
     }
 
     if constexpr (Ops::kLargeRegFile) {
-        static constexpr size_t kSlab =
-            (sizeof(typename Ops::Vec) == 16u) ? kNibbleEvalSlab : 2048u;
-        for (size_t sl = 0u; sl < half; sl += kSlab) {
-            const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
-            uint8_t* const d0 = dst + sl;
-            uint8_t* const d1 = dst_hi + sl;
-            bool acc_cur = accumulate;
-            const uint8_t* p_s[3];
-            uint16_t p_c[3];
-            uint32_t n_p = 0u;
-            for (uint32_t i = 0u; i < cnt; ++i) {
+        const size_t even_bytes = half << 1u;
+        static constexpr uint32_t kPartCap = 32u;
+        bool acc_any = accumulate;
+        for (uint32_t base = 0u; base < cnt; base += kPartCap) {
+            const uint32_t lim = (cnt - base > kPartCap) ? (base + kPartCap) : cnt;
+            const uint8_t* g8_s[kPartCap];
+            uint8_t g8_c[kPartCap];
+            const uint8_t* g16_s[kPartCap];
+            uint16_t g16_c[kPartCap];
+            uint32_t n_g8 = 0u, n_g16 = 0u;
+            for (uint32_t i = base; i < lim; ++i) {
                 const uint16_t c = coeffs[i];
-                if (c == 0u || srcs[i] == dst) continue;
-                const uint8_t* const s0 = srcs[i] + sl;
-                if (c == 1u) {
-                    if (acc_cur) {
-                        vec_xor_range<Ops>(d0, s0, sl_len);
-                        vec_xor_range<Ops>(d1, s0 + half, sl_len);
-                    } else {
-                        if (d0 != s0) vec_copy_range<Ops>(d0, s0, sl_len);
-                        if (d1 != s0 + half) vec_copy_range<Ops>(d1, s0 + half, sl_len);
-                        acc_cur = true;
-                    }
-                    continue;
-                }
-                p_s[n_p] = s0;
-                p_c[n_p] = c;
-                if (++n_p == 3u) {
-                    if (acc_cur) {
-                        vec_mul_gf16_3src_range<Ops, true>(d0, d1, p_s[0], p_s[1], p_s[2],
-                                                           half, p_c[0], p_c[1], p_c[2], sl_len);
-                    } else {
-                        vec_mul_gf16_3src_range<Ops, false>(d0, d1, p_s[0], p_s[1], p_s[2],
-                                                            half, p_c[0], p_c[1], p_c[2], sl_len);
-                        acc_cur = true;
-                    }
-                    n_p = 0u;
-                }
-            }
-            if (n_p == 2u) {
-                if (acc_cur) {
-                    vec_mul_gf16_2src_range<Ops, true>(d0, d1, p_s[0], p_s[1],
-                                                       half, p_c[0], p_c[1], sl_len);
+                if (c == 0u || (has_dst_alias && srcs[i] == dst)) continue;
+                if ((c >> 8u) == 0u) {
+                    g8_s[n_g8] = srcs[i];
+                    g8_c[n_g8] = static_cast<uint8_t>(c);
+                    ++n_g8;
                 } else {
-                    vec_mul_gf16_2src_range<Ops, false>(d0, d1, p_s[0], p_s[1],
-                                                        half, p_c[0], p_c[1], sl_len);
-                    acc_cur = true;
+                    g16_s[n_g16] = srcs[i];
+                    g16_c[n_g16] = c;
+                    ++n_g16;
                 }
-            } else if (n_p == 1u) {
-                vec_mul_gf16_c16_range<Ops>(d0, d1, p_s[0], p_s[0] + half, p_c[0], sl_len, acc_cur);
-                acc_cur = true;
             }
-            if (!acc_cur) {
-                vec_zero_range<Ops>(d0, sl_len);
-                vec_zero_range<Ops>(d1, sl_len);
+            if (n_g8 > 0u) {
+                impl_stream_dot_gf8_1dst<Ops>(dst, g8_s, g8_c, n_g8, even_bytes, acc_any);
+                acc_any = true;
             }
+            if (n_g16 > 0u) {
+                static constexpr size_t kSlab =
+                    (sizeof(typename Ops::Vec) == 16u) ? kNibbleEvalSlab : 2048u;
+                for (size_t sl = 0u; sl < half; sl += kSlab) {
+                    const size_t sl_len = (half - sl > kSlab) ? kSlab : (half - sl);
+                    uint8_t* const d0 = dst + sl;
+                    uint8_t* const d1 = dst_hi + sl;
+                    bool acc_sl = acc_any;
+                    uint32_t j = 0u;
+                    for (; j + 3u <= n_g16; j += 3u) {
+                        if (acc_sl) {
+                            vec_mul_gf16_3src_range<Ops, true>(
+                                d0, d1, g16_s[j] + sl, g16_s[j + 1u] + sl, g16_s[j + 2u] + sl,
+                                half, g16_c[j], g16_c[j + 1u], g16_c[j + 2u], sl_len);
+                        } else {
+                            vec_mul_gf16_3src_range<Ops, false>(
+                                d0, d1, g16_s[j] + sl, g16_s[j + 1u] + sl, g16_s[j + 2u] + sl,
+                                half, g16_c[j], g16_c[j + 1u], g16_c[j + 2u], sl_len);
+                            acc_sl = true;
+                        }
+                    }
+                    if (n_g16 - j == 2u) {
+                        if (acc_sl) {
+                            vec_mul_gf16_2src_range<Ops, true>(
+                                d0, d1, g16_s[j] + sl, g16_s[j + 1u] + sl,
+                                half, g16_c[j], g16_c[j + 1u], sl_len);
+                        } else {
+                            vec_mul_gf16_2src_range<Ops, false>(
+                                d0, d1, g16_s[j] + sl, g16_s[j + 1u] + sl,
+                                half, g16_c[j], g16_c[j + 1u], sl_len);
+                            acc_sl = true;
+                        }
+                    } else if (n_g16 - j == 1u) {
+                        vec_mul_gf16_c16_range<Ops>(
+                            d0, d1, g16_s[j] + sl, g16_s[j] + sl + half, g16_c[j], sl_len, acc_sl);
+                    }
+                }
+                acc_any = true;
+            }
+        }
+        if (!acc_any) {
+            vec_zero_range<Ops>(dst, even_bytes);
         }
         return;
     }
 
-    constexpr size_t W = Ops::kW;
-    const size_t vec_len = (half / W) * W;
-    static constexpr uint32_t kBatch = 64u;
-    bool acc_cur = accumulate;
-    bool any_written = false;
-    for (uint32_t base = 0u; base < cnt; base += kBatch) {
-        const uint32_t lim = (cnt - base > kBatch) ? (base + kBatch) : cnt;
-        const uint8_t* u_s[kBatch];
-        const uint8_t* g8_s[kBatch];
-        const NibblePair* g8_lp[kBatch];
-        const uint8_t* g16_s[kBatch];
-        const NibblePair* g16_lp_buf[kBatch][3];
-        const NibblePair* (*g16_lp)[3] = g16_lp_buf;
-        asm volatile("" : "+r"(g16_lp) : : "memory");
-        uint32_t n_u = 0u, n_g8 = 0u, n_g16 = 0u;
-        for (uint32_t i = base; i < lim; ++i) {
-            const uint16_t c = coeffs[i];
-            if (c == 0u || srcs[i] == dst) continue;
-            if (c == 1u) {
-                u_s[n_u++] = srcs[i];
-            } else if ((c >> 8u) == 0u) {
-                g8_s[n_g8] = srcs[i];
-                g8_lp[n_g8] = &kNibble.entry[c & 0xFFu];
-                ++n_g8;
-            } else {
-                const uint8_t b0 = static_cast<uint8_t>(c & 0xFFu);
-                const uint8_t b1 = static_cast<uint8_t>(c >> 8u);
-                g16_s[n_g16] = srcs[i];
-                g16_lp[n_g16][0] = &kNibble.entry[b0];
-                g16_lp[n_g16][1] = &kNibble.entry[kNibble.a20[b1]];
-                g16_lp[n_g16][2] = &kNibble.entry[static_cast<uint8_t>(b0 ^ b1)];
-                ++n_g16;
-            }
-        }
-        const uint32_t n_tot = n_u + n_g8 + n_g16;
-        if (n_tot == 0u) continue;
-        any_written = true;
-        if (n_tot == 1u || vec_len == 0u) {
-            for (uint32_t i = base; i < lim; ++i) {
-                const uint16_t c = coeffs[i];
-                if (c == 0u || srcs[i] == dst) continue;
-                vec_mul_gf16_c16_range<Ops>(dst, dst_hi, srcs[i], srcs[i] + half, c, half, acc_cur);
-                acc_cur = true;
-            }
-            continue;
-        }
-        dot_gf16_small_regfile_2w_leaf<Ops>(dst, dst_hi, u_s, n_u, g8_s, g8_lp, n_g8, g16_s, g16_lp, n_g16, vec_len, half, acc_cur);
-        if (vec_len < half) {
-            const size_t tail = half - vec_len;
-            bool acc_t = acc_cur;
-            for (uint32_t i = base; i < lim; ++i) {
-                const uint16_t c = coeffs[i];
-                if (c == 0u || srcs[i] == dst) continue;
-                vec_mul_gf16_c16_range<Ops>(dst + vec_len, dst_hi + vec_len, srcs[i] + vec_len, srcs[i] + half + vec_len, c, tail, acc_t);
-                acc_t = true;
-            }
-        }
-        acc_cur = true;
-    }
-    if (!any_written && !accumulate) {
-        vec_zero_range<Ops>(dst, half);
-        vec_zero_range<Ops>(dst_hi, half);
-    }
+    dot_gf16_1dst_chunked_core<Ops>(dst, srcs, coeffs, cnt, coded_bytes, accumulate, has_dst_alias);
 }
 
 // ============================================================================
@@ -2407,12 +2477,6 @@ static SERVAL_NOINLINE_NOCLONE void v3_eval_small_crt_nibble_core(
             _Pragma("GCC unroll 1")
 #endif
             for (uint32_t i = 0u; i < pre_mul; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-                if (i + 3u < pre_mul) {
-                    __builtin_prefetch(a->p_act[i + 3u] + off, 0, 3);
-                    __builtin_prefetch(a->p_act[i + 3u] + half + off, 0, 3);
-                }
-#endif
                 const uint8_t* const p0 = a->p_act[i];
                 const Lut lut = el[12u + i];
                 lo0 = Ops::madd_split(lo0, Ops::split(Ops::loadu(p0 + off)), lut);
@@ -2499,95 +2563,6 @@ static SERVAL_NOINLINE_NOCLONE void v3_eval_small_crt_nibble_core(
 }
 
 template <typename Ops>
-static SERVAL_NOINLINE void v3_eval_gf8_fast_nibble_core(uint8_t* SERVAL_RESTRICT dst,
-                                                         const uint8_t* wire_or_null,
-                                                         const uint8_t* const* SERVAL_RESTRICT ptrs,
-                                                         const uint8_t* SERVAL_RESTRICT cs,
-                                                         uint32_t n_mul,
-                                                         size_t S) noexcept {
-    using V = typename Ops::Vec;
-    constexpr size_t W = Ops::kW;
-    if (SERVAL_UNLIKELY(n_mul == 0u)) {
-        if (wire_or_null != nullptr) vec_copy_range<Ops>(dst, wire_or_null, S);
-        else vec_zero_range<Ops>(dst, S);
-        return;
-    }
-    size_t off = 0u;
-#if defined(SERVAL_AVX128_NOVEC_LOOP)
-    SERVAL_AVX128_NOVEC_LOOP
-#elif defined(__clang__)
-    _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-    _Pragma("GCC unroll 1")
-#endif
-    for (; off + 4u * W <= S; off += 4u * W) {
-        V a0 = (wire_or_null != nullptr) ? Ops::loadu(wire_or_null + off)          : Ops::zero();
-        V a1 = (wire_or_null != nullptr) ? Ops::loadu(wire_or_null + off + W)      : Ops::zero();
-        V a2 = (wire_or_null != nullptr) ? Ops::loadu(wire_or_null + off + 2u * W) : Ops::zero();
-        V a3 = (wire_or_null != nullptr) ? Ops::loadu(wire_or_null + off + 3u * W) : Ops::zero();
-#if defined(__clang__)
-        _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-        _Pragma("GCC unroll 1")
-#endif
-        for (uint32_t i = 0u; i < n_mul; ++i) {
-            const uint8_t c = cs[i];
-            const uint8_t* const p = ptrs[i] + off;
-            if (c == 1u) {
-                a0 = Ops::vxor(a0, Ops::loadu(p));
-                a1 = Ops::vxor(a1, Ops::loadu(p + W));
-                a2 = Ops::vxor(a2, Ops::loadu(p + 2u * W));
-                a3 = Ops::vxor(a3, Ops::loadu(p + 3u * W));
-            } else {
-                const auto& e = kNibble.entry[c];
-                const auto lut = Ops::load_lut(e.lo, e.hi);
-                a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(p)), lut);
-                a1 = Ops::madd_split(a1, Ops::split(Ops::loadu(p + W)), lut);
-                nibble_vec_fence2(a0, a1);
-                a2 = Ops::madd_split(a2, Ops::split(Ops::loadu(p + 2u * W)), lut);
-                a3 = Ops::madd_split(a3, Ops::split(Ops::loadu(p + 3u * W)), lut);
-                nibble_vec_fence2(a2, a3);
-            }
-        }
-        Ops::storeu(dst + off,          a0);
-        nibble_vec_fence2(a1, a2);
-        Ops::storeu(dst + off + W,      a1);
-        Ops::storeu(dst + off + 2u * W, a2);
-        Ops::storeu(dst + off + 3u * W, a3);
-    }
-#if defined(SERVAL_AVX128_NOVEC_LOOP)
-    SERVAL_AVX128_NOVEC_LOOP
-#endif
-    for (; off + W <= S; off += W) {
-        V a0 = (wire_or_null != nullptr) ? Ops::loadu(wire_or_null + off) : Ops::zero();
-        for (uint32_t i = 0u; i < n_mul; ++i) {
-            const uint8_t c = cs[i];
-            const uint8_t* const p = ptrs[i] + off;
-            if (c == 1u) {
-                a0 = Ops::vxor(a0, Ops::loadu(p));
-            } else {
-                const auto& e = kNibble.entry[c];
-                a0 = Ops::madd_split(a0, Ops::split(Ops::loadu(p)), Ops::load_lut(e.lo, e.hi));
-            }
-        }
-        Ops::storeu(dst + off, a0);
-    }
-    if (off < S) {
-        const size_t rem = S - off;
-        bool acc = false;
-        if (wire_or_null != nullptr) {
-            vec_copy_range<Ops>(dst + off, wire_or_null + off, rem);
-            acc = true;
-        }
-        for (uint32_t i = 0u; i < n_mul; ++i) {
-            vec_mul_gf8_range<Ops>(dst + off, ptrs[i] + off, cs[i], rem, acc);
-            acc = true;
-        }
-        if (!acc) vec_zero_range<Ops>(dst + off, rem);
-    }
-}
-
-template <typename Ops>
 static inline void impl_stream_v3_eval_cache_core(uint8_t* dst,
                                                            const uint8_t* wire_or_null,
                                                            uint8_t* crt_base,
@@ -2604,6 +2579,7 @@ static inline void impl_stream_v3_eval_cache_core(uint8_t* dst,
         const uint8_t* all_ptrs[104];
         uint8_t all_c[104];
         uint32_t n_all = 0u;
+        if (wire_or_null != nullptr) { all_ptrs[n_all] = wire_or_null; all_c[n_all] = 1u; ++n_all; }
         for (uint32_t j = 0u; j < 4u; ++j) {
             const uint8_t c8 = static_cast<uint8_t>(wm16[j] & 0xFFu);
             if (c8 != 0u) { all_ptrs[n_all] = mom_base + static_cast<size_t>(j) * S; all_c[n_all] = c8; ++n_all; }
@@ -2612,13 +2588,13 @@ static inline void impl_stream_v3_eval_cache_core(uint8_t* dst,
             const uint8_t* const* cpo = crt_ptrs_or_null;
             asm("" : "+r"(i), "+r"(cpo));
             const uint8_t c8 = crt_coeffs[i];
-            if (c8 != 0u && n_all < 104u) {
+            if (c8 != 0u) {
                 all_ptrs[n_all] = (cpo != nullptr) ? cpo[i] : (crt_base + static_cast<size_t>(i) * S);
                 all_c[n_all] = c8;
                 ++n_all;
             }
         }
-        v3_eval_gf8_fast_nibble_core<Ops>(dst, wire_or_null, all_ptrs, all_c, n_all, S);
+        impl_stream_dot_gf8_1dst<Ops>(dst, all_ptrs, all_c, n_all, S, false);
         return;
     }
 
@@ -2710,23 +2686,7 @@ static SERVAL_NOINLINE_NOCLONE void v3_pair_crt_range_core(const uint8_t* const*
         using V = typename Ops::Vec;
         constexpr size_t W = Ops::kW;
         uint32_t k = k_begin;
-        auto pf_w_nib = [&](const uint8_t* p) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-            if (p == nullptr) return;
-            for (size_t o = 0u; o < S; o += 256u) __builtin_prefetch(p + o, 1, 3);
-#else
-            (void)p;
-#endif
-        };
         for (; k + 2u <= k_end; k += 2u) {
-            if (k + 2u < k_end) {
-                pf_w_nib(b0p[k + 2u]); pf_w_nib(b1p[k + 2u]); pf_w_nib(b2p[k + 2u]);
-                if (k + 3u < k_end) {
-                    if (b0p[k + 3u] != b0p[k + 2u]) pf_w_nib(b0p[k + 3u]);
-                    if (b1p[k + 3u] != b1p[k + 2u]) pf_w_nib(b1p[k + 3u]);
-                    if (b2p[k + 3u] != b2p[k + 2u]) pf_w_nib(b2p[k + 3u]);
-                }
-            }
             const uint8_t* const sp0 = patch_srcs[k];
             const uint8_t* const sp1 = patch_srcs[k + 1u];
             uint8_t* const d0 = b0p[k]; uint8_t* const e0 = b0p[k + 1u];
@@ -2735,18 +2695,6 @@ static SERVAL_NOINLINE_NOCLONE void v3_pair_crt_range_core(const uint8_t* const*
             const uint32_t bit = (UINT32_C(1) << (k >> 1u));
             size_t off = 0u;
             if ((sh02_nn_mask & bit) != 0u) {
-                for (; off + 2u * W <= S; off += 2u * W) {
-                    const V v0 = Ops::loadu(sp0 + off),     u0 = Ops::loadu(sp1 + off);
-                    const V v1 = Ops::loadu(sp0 + off + W), u1 = Ops::loadu(sp1 + off + W);
-                    Ops::storeu(d0 + off,     Ops::vxor3(Ops::loadu(d0 + off),     v0, u0));
-                    Ops::storeu(d0 + off + W, Ops::vxor3(Ops::loadu(d0 + off + W), v1, u1));
-                    Ops::storeu(d2 + off,     Ops::vxor3(Ops::loadu(d2 + off),     v0, u0));
-                    Ops::storeu(d2 + off + W, Ops::vxor3(Ops::loadu(d2 + off + W), v1, u1));
-                    Ops::storeu(d1 + off,     Ops::vxor(Ops::loadu(d1 + off),     v0));
-                    Ops::storeu(d1 + off + W, Ops::vxor(Ops::loadu(d1 + off + W), v1));
-                    Ops::storeu(e1 + off,     Ops::vxor(Ops::loadu(e1 + off),     u0));
-                    Ops::storeu(e1 + off + W, Ops::vxor(Ops::loadu(e1 + off + W), u1));
-                }
                 for (; off + W <= S; off += W) {
                     const V v = Ops::loadu(sp0 + off), u = Ops::loadu(sp1 + off);
                     Ops::storeu(d0 + off, Ops::vxor3(Ops::loadu(d0 + off), v, u));
@@ -2755,20 +2703,6 @@ static SERVAL_NOINLINE_NOCLONE void v3_pair_crt_range_core(const uint8_t* const*
                     Ops::storeu(e1 + off, Ops::vxor(Ops::loadu(e1 + off), u));
                 }
             } else if ((sh1_nn_mask & bit) != 0u) {
-                for (; off + 2u * W <= S; off += 2u * W) {
-                    const V v0 = Ops::loadu(sp0 + off),     u0 = Ops::loadu(sp1 + off);
-                    const V v1 = Ops::loadu(sp0 + off + W), u1 = Ops::loadu(sp1 + off + W);
-                    Ops::storeu(d1 + off,     Ops::vxor3(Ops::loadu(d1 + off),     v0, u0));
-                    Ops::storeu(d1 + off + W, Ops::vxor3(Ops::loadu(d1 + off + W), v1, u1));
-                    Ops::storeu(d0 + off,     Ops::vxor(Ops::loadu(d0 + off),     v0));
-                    Ops::storeu(d0 + off + W, Ops::vxor(Ops::loadu(d0 + off + W), v1));
-                    Ops::storeu(e0 + off,     Ops::vxor(Ops::loadu(e0 + off),     u0));
-                    Ops::storeu(e0 + off + W, Ops::vxor(Ops::loadu(e0 + off + W), u1));
-                    Ops::storeu(d2 + off,     Ops::vxor(Ops::loadu(d2 + off),     v0));
-                    Ops::storeu(d2 + off + W, Ops::vxor(Ops::loadu(d2 + off + W), v1));
-                    Ops::storeu(e2 + off,     Ops::vxor(Ops::loadu(e2 + off),     u0));
-                    Ops::storeu(e2 + off + W, Ops::vxor(Ops::loadu(e2 + off + W), u1));
-                }
                 for (; off + W <= S; off += W) {
                     const V v = Ops::loadu(sp0 + off), u = Ops::loadu(sp1 + off);
                     Ops::storeu(d1 + off, Ops::vxor3(Ops::loadu(d1 + off), v, u));
@@ -2954,6 +2888,35 @@ static SERVAL_NOINLINE void v3_patch_gf8_large_core(uint8_t* SERVAL_RESTRICT mom
             nibble_vec_fence2(a2, a3);
         }
         Ops::storeu(d0 + off, a0); Ops::storeu(d1 + off, a1); Ops::storeu(d2 + off, a2); Ops::storeu(d3 + off, a3);
+    }
+    if constexpr (Ops::kHasMaskedTail) {
+        if (off < S) {
+            const auto mk = Ops::tail_mask(S - off);
+            const uint16_t* yp_base = patch_yp4;
+            asm volatile("" : "+r"(yp_base));
+            V a0 = Ops::maskz_loadu(mk, d0 + off), a1 = Ops::maskz_loadu(mk, d1 + off);
+            V a2 = Ops::maskz_loadu(mk, d2 + off), a3 = Ops::maskz_loadu(mk, d3 + off);
+            for (uint32_t k = 0u; k < patch_cnt; ++k) {
+                const V v = Ops::maskz_loadu(mk, patch_srcs[k] + off);
+                if (!no_crt_patch) {
+                    if (b0p[k]) Ops::mask_storeu(b0p[k] + off, mk, Ops::vxor(Ops::maskz_loadu(mk, b0p[k] + off), v));
+                    if (b1p[k]) Ops::mask_storeu(b1p[k] + off, mk, Ops::vxor(Ops::maskz_loadu(mk, b1p[k] + off), v));
+                    if (b2p[k]) Ops::mask_storeu(b2p[k] + off, mk, Ops::vxor(Ops::maskz_loadu(mk, b2p[k] + off), v));
+                }
+                const auto sv = Ops::split(v);
+                const uint16_t* yp = yp_base + 4u * k;
+                asm volatile("" : "+r"(yp));
+                a0 = Ops::madd_split(a0, sv, lut_streamed_of<Ops>(static_cast<uint8_t>(yp[0])));
+                a1 = Ops::madd_split(a1, sv, lut_streamed_of<Ops>(static_cast<uint8_t>(yp[1])));
+                nibble_vec_fence2(a0, a1);
+                a2 = Ops::madd_split(a2, sv, lut_streamed_of<Ops>(static_cast<uint8_t>(yp[2])));
+                a3 = Ops::madd_split(a3, sv, lut_streamed_of<Ops>(static_cast<uint8_t>(yp[3])));
+                nibble_vec_fence2(a2, a3);
+            }
+            Ops::mask_storeu(d0 + off, mk, a0); Ops::mask_storeu(d1 + off, mk, a1);
+            Ops::mask_storeu(d2 + off, mk, a2); Ops::mask_storeu(d3 + off, mk, a3);
+            off = S;
+        }
     }
 #if defined(__clang__)
     _Pragma("clang loop vectorize(disable)")
@@ -3532,18 +3495,17 @@ static SERVAL_NOINLINE_NOCLONE bool v3_patch_eval_gf16_nibble_noinline(
             nullptr, nullptr, 0u, nullptr, nullptr, 0u, S);
         return false;
     } else {
+        if (!no_crt_patch && patch_cnt > 0u) {
+            v3_pair_crt_range_core<Ops>(patch_srcs, b0p, b1p, b2p, sh02_nn_mask, sh1_nn_mask, 0u, patch_cnt, S);
+        }
         const size_t o_vec_end = (half / W) * W;
         if (patch_cnt > 0u && o_vec_end > 0u) {
-            for (uint32_t kb = 0u; kb < patch_cnt; kb += 8u) {
-                const uint32_t sub = (patch_cnt - kb > 8u) ? 8u : (patch_cnt - kb);
-                v3_patch_2mom_small_core<Ops>(mom_base,          mom_base + S,      patch_srcs + kb, kp + kb, 0u, sub, 0u, o_vec_end, half);
-                v3_patch_2mom_small_core<Ops>(mom_base + 2u * S, mom_base + 3u * S, patch_srcs + kb, kp + kb, 6u, sub, 0u, o_vec_end, half);
-                if (!no_crt_patch) {
-                    v3_pair_crt_range_core<Ops>(patch_srcs, b0p, b1p, b2p, sh02_nn_mask, sh1_nn_mask, kb, kb + sub, S);
-                }
+            constexpr size_t kMomSlab = (W < 32u) ? 128u : (4u * W);
+            for (size_t os = 0u; os < o_vec_end; os += kMomSlab) {
+                const size_t oe = (o_vec_end - os > kMomSlab) ? (os + kMomSlab) : o_vec_end;
+                v3_patch_2mom_small_core<Ops>(mom_base, mom_base + S, patch_srcs, kp, 0u, patch_cnt, os, oe, half);
+                v3_patch_2mom_small_core<Ops>(mom_base + 2u * S, mom_base + 3u * S, patch_srcs, kp, 6u, patch_cnt, os, oe, half);
             }
-        } else if (!no_crt_patch && patch_cnt > 0u) {
-            v3_pair_crt_range_core<Ops>(patch_srcs, b0p, b1p, b2p, sh02_nn_mask, sh1_nn_mask, 0u, patch_cnt, S);
         }
 #if defined(SERVAL_AVX128_NOVEC_LOOP)
         SERVAL_AVX128_NOVEC_LOOP

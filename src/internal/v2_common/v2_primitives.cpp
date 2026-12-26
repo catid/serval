@@ -686,9 +686,6 @@ serval_status_t validate_stream_options(const InternalStreamOptions* opts,
         if (opts->w < 16u || opts->w > max_w) {
             return SERVAL_STATUS_INVALID_ARGUMENT;
         }
-        if (is_gf8_law && (opts->w + 2u * opts->pending_capacity > 240u)) {
-            return SERVAL_STATUS_INVALID_ARGUMENT;
-        }
         if (opts->packet_bytes == 0u || opts->packet_bytes > 16383u) {
             return SERVAL_STATUS_INVALID_SIZE;
         }

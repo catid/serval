@@ -6,7 +6,7 @@
  * BSD-3-Clause License — see License.md.
  *
  * Unified Single-Codec Serval Streaming FEC C99 / C11 / C++20 ABI (21 exports, SERVAL_1.0):
- *   - Hybrid Rolling R4 (9 power-of-two profile windows 64..16384) + GF(2^32) Cauchy + M2-DEC
+ *   - Hybrid Rolling R4 (all integer windows W = 1..16384) + GF(2^32) Cauchy + M2-DEC
  *   - Built-in 3-Tier Priority UEP (Normalized GF(2^8) / GF(2^16) Cauchy + GF(2^32) Tail Promotion)
  *   - Automatic 67-Byte Self-Describing Tiny Framing (<= 64 B payloads, W <= 128)
  *
@@ -177,6 +177,9 @@ typedef struct {
     size_t bytes;
 } serval_mut_span_t;
 
+/* serval_frame_t::flags bit 0x1: set when General mode emitted a GF(2^32) Cauchy tail/overflow repair (0 for primary R4, Priority, and Tiny repairs). */
+#define SERVAL_FRAME_FLAG_CAUCHY 0x1u
+
 /* Emitted repair metadata (end = newest_seq + 1; wire payload itself is self-describing). */
 typedef struct {
     uint64_t end;
@@ -209,7 +212,12 @@ typedef void (SERVAL_CALL *serval_recovered_fn)(
     serval_packet_t packet,
     const uint8_t *payload) SERVAL_NOEXCEPT_FN;
 
-/* Peer-shared stream wire contract ({0}-initializing selects W=128, S=1408, AUTO, VARLEN). */
+/*
+ * Peer-shared stream wire contract ({0}-initializing selects W=128, S=1408, AUTO, VARLEN).
+ * Every field (including max_packet_bytes) MUST match identically between encoder and decoder:
+ * max_packet_bytes defines the wire coded_bytes stride and the SERVAL_MODE_AUTO <= 64 B
+ * SERVAL_MODE_TINY vs SERVAL_MODE_GENERAL boundary (it is NOT a local receiver buffer cap).
+ */
 typedef struct {
     uint64_t epoch;
     uint32_t window_packets;

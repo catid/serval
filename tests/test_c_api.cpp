@@ -1009,28 +1009,78 @@ int main() {
     };
     test_tri_audit_c_api_regressions();
 
-    // Round 3 Quad-Model Audit C API regression (SV-BUG-04: SERVAL_MODE_PRIORITY auto-promotion with pending_repairs)
+    // SERVAL_MODE_PRIORITY deterministic window-only field selection & TX(Q=0)/RX(Q=64) wire interop regression
     {
-        serval_stream_params_t p1{};
-        serval_stream_params_default(&p1);
-        p1.mode = SERVAL_MODE_PRIORITY;
-        p1.window_packets = 176u;
-        p1.max_packet_bytes = 1200u;
-        serval_decoder_limits_t l1{};
-        serval_decoder_limits_default(&l1);
-        l1.pending_repairs = 33u;  // 176 + 2 * 33 = 242 > 240 -> auto-promotes to SERVAL_MODE_PRIORITY_16
-        serval_plan_t pl1{};
-        CHECK(serval_plan(&p1, &l1, &pl1) == SERVAL_OK);
-        CHECK(pl1.resolved_mode == SERVAL_MODE_PRIORITY_16);
+        auto verify_priority_tx_rx_interop = [](serval_mode_t req_mode, uint32_t w, uint32_t rx_q, serval_mode_t expected_resolved) {
+            serval_stream_params_t pm{};
+            serval_stream_params_default(&pm);
+            pm.mode = req_mode;
+            pm.window_packets = w;
+            pm.max_packet_bytes = 512u;
+            for (uint32_t i = 0u; i < 32u; ++i) pm.code_seed[i] = static_cast<uint8_t>(0x31u + i);
 
-        serval_stream_params_t p2 = p1;
-        p2.window_packets = 224u;
-        serval_decoder_limits_t l2 = l1;
-        l2.pending_repairs = 16u;  // W=224 > 176 -> SERVAL_MODE_PRIORITY_16 with pending_repairs=16
-        serval_plan_t pl2{};
-        CHECK(serval_plan(&p2, &l2, &pl2) == SERVAL_OK);
-        CHECK(pl2.resolved_mode == SERVAL_MODE_PRIORITY_16);
-        std::printf("[PASS] Round 3 C API regression (SV-BUG-04 SERVAL_MODE_PRIORITY pending_repairs auto-promotion)\n");
+            serval_plan_t tx_plan{}, rx_plan{};
+            CHECK(serval_plan(&pm, nullptr, &tx_plan) == SERVAL_OK);
+            serval_decoder_limits_t rx_lim{};
+            serval_decoder_limits_default(&rx_lim);
+            rx_lim.pending_repairs = rx_q;
+            CHECK(serval_plan(&pm, &rx_lim, &rx_plan) == SERVAL_OK);
+            CHECK(tx_plan.resolved_mode == expected_resolved);
+            CHECK(rx_plan.resolved_mode == expected_resolved);
+            CHECK(tx_plan.pending_repairs == 0u);
+            CHECK(rx_plan.pending_repairs == 0u);
+
+            void* ews = std::aligned_alloc(64u, ((tx_plan.encoder_workspace_bytes + 63u) & ~size_t{63u}));
+            void* dws = std::aligned_alloc(64u, ((rx_plan.decoder_workspace_bytes + 63u) & ~size_t{63u}));
+            serval_encoder_t* enc = nullptr;
+            serval_decoder_t* dec = nullptr;
+            CHECK(serval_encoder_create(&pm, SERVAL_AUTO, ews, tx_plan.encoder_workspace_bytes, &enc) == SERVAL_OK);
+            CHECK(serval_decoder_create(&pm, &rx_lim, dws, rx_plan.decoder_workspace_bytes, &dec) == SERVAL_OK);
+
+            uint8_t src[12][256];
+            const serval_priority_t pris[3] = {SERVAL_HIGH, SERVAL_MED, SERVAL_LOW};
+            for (uint32_t i = 0u; i < 12u; ++i) {
+                const size_t len = 80u + 11u * i;
+                for (size_t b = 0u; b < len; ++b) src[i][b] = static_cast<uint8_t>((i * 37u + b * 13u) ^ 0x5Au);
+                uint64_t seq = 999u;
+                CHECK(serval_encoder_add_source(enc, src[i], len, pris[i % 3u], &seq) == SERVAL_OK);
+                CHECK(seq == i);
+                if (i != 3u && i != 4u && i != 5u) {
+                    CHECK(serval_decoder_add_source(dec, i, src[i], len, pris[i % 3u]) == SERVAL_OK);
+                }
+            }
+            std::vector<uint8_t> rep(rx_plan.max_repair_bytes);
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                serval_frame_t fr{};
+                CHECK(serval_encoder_emit_repair(enc, nullptr, rep.data(), rep.size(), &fr) == SERVAL_OK);
+                const serval_status_t ast = serval_decoder_add_repair(dec, rep.data(), fr.bytes);
+                CHECK(ast >= 0);
+            }
+            uint32_t rec_mask = 0u;
+            uint8_t out_buf[512];
+            serval_packet_t pkt{};
+            while (serval_decoder_pop_recovered(dec, out_buf, sizeof(out_buf), &pkt) == SERVAL_OK) {
+                CHECK(pkt.seq < 12u);
+                const size_t exp_len = 80u + 11u * static_cast<size_t>(pkt.seq);
+                CHECK(pkt.bytes == exp_len);
+                CHECK(pkt.priority == pris[pkt.seq % 3u]);
+                CHECK(std::memcmp(out_buf, src[pkt.seq], exp_len) == 0);
+                rec_mask |= (1u << static_cast<uint32_t>(pkt.seq));
+            }
+            CHECK(rec_mask == ((1u << 3u) | (1u << 4u) | (1u << 5u)));
+
+            serval_encoder_destroy(enc);
+            serval_decoder_destroy(dec);
+            std::free(ews);
+            std::free(dws);
+        };
+
+        verify_priority_tx_rx_interop(SERVAL_MODE_PRIORITY,   128u, 64u, SERVAL_MODE_PRIORITY_8);
+        verify_priority_tx_rx_interop(SERVAL_MODE_PRIORITY,   176u, 64u, SERVAL_MODE_PRIORITY_8);
+        verify_priority_tx_rx_interop(SERVAL_MODE_PRIORITY,   177u, 64u, SERVAL_MODE_PRIORITY_16);
+        verify_priority_tx_rx_interop(SERVAL_MODE_PRIORITY_8, 128u, 64u, SERVAL_MODE_PRIORITY_8);
+        verify_priority_tx_rx_interop(SERVAL_MODE_PRIORITY_8, 224u, 64u, SERVAL_MODE_PRIORITY_8);
+        std::printf("[PASS] SERVAL_MODE_PRIORITY W-only selection & TX(Q=0)/RX(Q=64) wire interop regression\n");
     }
 
     std::printf("ALL C API TESTS PASSED!\n");

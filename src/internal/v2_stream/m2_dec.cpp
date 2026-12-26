@@ -468,6 +468,7 @@ struct alignas(64) M2Decoder {
     bool crt_cache_dirty = false;
     bool exact_fixed_framing = false;
     uint8_t panel_count = 0u;
+    uint8_t lazy_rhs_count = 0u;
     uint16_t u_hi_words = 1u;
     uint16_t v_hi_words = 1u;
 
@@ -1192,10 +1193,12 @@ inline void m2_tier1_dec_live() noexcept {
     while (cur > 0u && !g_live_tier1_decoders.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed)) {}
 }
 inline bool m2_tier1_is_multistream() noexcept { return g_live_tier1_decoders.load(std::memory_order_relaxed) > 36u; }
+inline bool m2_tier1_is_cold_sfu() noexcept { return g_live_tier1_decoders.load(std::memory_order_relaxed) > 16u; }
 #else
 inline void m2_tier1_inc_live() noexcept {}
 inline void m2_tier1_dec_live() noexcept {}
 inline bool m2_tier1_is_multistream() noexcept { return false; }
+inline bool m2_tier1_is_cold_sfu() noexcept { return false; }
 #endif
 
 inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool initial_init = true) noexcept {
@@ -1416,6 +1419,7 @@ inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool init
     dec->pending_replay_inconsistent = false;
     dec->deferred_replay_pending = false;
     dec->panel_count = 0u;
+    dec->lazy_rhs_count = 0u;
     dec->u_hi_words = 1u;
     dec->v_hi_words = 1u;
     dec->stats = M2DecCounters{};
@@ -1478,7 +1482,16 @@ SERVAL_NOINLINE void unlink_pivot_row(M2Decoder* dec,
     }
 }
 
-SERVAL_NOINLINE void flush_m2_panel(M2Decoder* dec, const uint8_t* extra_src = nullptr) noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+#define SERVAL_M2_SCALAR_COMPACT __attribute__((noinline, optimize("Os")))
+#elif defined(__clang__)
+#define SERVAL_M2_SCALAR_COMPACT __attribute__((noinline, minsize))
+#else
+#define SERVAL_M2_SCALAR_COMPACT SERVAL_NOINLINE_NOVEC
+#endif
+SERVAL_M2_SCALAR_COMPACT void flush_lazy_rhs_batch(M2Decoder* dec) noexcept;
+
+SERVAL_M2_SCALAR_COMPACT void flush_m2_panel(M2Decoder* dec, const uint8_t* extra_src = nullptr) noexcept {
     if (dec->panel_count >= 8u && extra_src != nullptr) {
         flush_m2_panel(dec, nullptr);
     }
@@ -1829,12 +1842,40 @@ static constexpr uint64_t kInv65Mod2_64 = UINT64_C(0x0FC0FC0FC0FC0FC1);
 static_assert(UINT64_C(63) * kInv63Mod2_64 == UINT64_C(1));
 static_assert(UINT64_C(65) * kInv65Mod2_64 == UINT64_C(1));
 
-SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, noclone))
+#else
+SERVAL_NOINLINE_NOVEC
+#endif
+void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
                                                             uint8_t* crt_base,
                                                             uint64_t target_lo,
                                                             uint64_t target_hi,
-                                                            uint8_t* out_rhs) noexcept {
-    if (target_lo >= target_hi) return;
+                                                            uint8_t* out_rhs,
+                                                            bool prefer_readonly = false,
+                                                            const uint8_t** fuse_g16_ptrs = nullptr,
+                                                            uint16_t* fuse_g16_c16 = nullptr,
+                                                            uint32_t* io_fuse_g16_cnt = nullptr,
+                                                            bool run_mom_eval = false,
+                                                            const uint8_t* wire_or_null = nullptr,
+                                                            uint8_t* mom_base = nullptr,
+                                                            const uint8_t* const* p_ptrs = nullptr,
+                                                            const uint16_t* p_yp = nullptr,
+                                                            uint32_t p_cnt = 0u) noexcept {
+    if (target_lo >= target_hi) {
+        if (run_mom_eval) {
+            dispatch_stream_v3_eval_cache(dec->dispatch_isa, out_rhs, wire_or_null, nullptr, nullptr,
+                                          nullptr, 0u, mom_base, dec->row_plan->wm16,
+                                          p_ptrs, nullptr, nullptr, nullptr, p_yp, p_cnt, dec->coded_bytes, false);
+        } else if (io_fuse_g16_cnt != nullptr) {
+            if (*io_fuse_g16_cnt > 0u) {
+                dispatch_stream_dot_gf16_1dst(dec->dispatch_isa, out_rhs, fuse_g16_ptrs, fuse_g16_c16, *io_fuse_g16_cnt, dec->coded_bytes, false);
+            } else {
+                std::memset(out_rhs, 0, dec->coded_bytes);
+            }
+        }
+        return;
+    }
     V3RowPlan& plan = *dec->row_plan;
     if (!dec->crt_cache_valid) {
         plan.crt_pop_bits[0] = 0ULL;
@@ -1847,6 +1888,9 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
     const bool bits_ok = !(dec->bit_hi > static_cast<uint64_t>(dec->bit_cap) &&
                            target_lo < dec->bit_hi - static_cast<uint64_t>(dec->bit_cap));
     const uint64_t scan_hi = (bits_ok && target_hi > dec->bit_hi) ? dec->bit_hi : target_hi;
+    const uint64_t bit_floor = (dec->bit_hi > static_cast<uint64_t>(dec->bit_cap))
+                                   ? (dec->bit_hi - static_cast<uint64_t>(dec->bit_cap))
+                                   : 0ULL;
 
     uint32_t ws_r0 = 0u, ws_r1 = 0u, ws_r2 = 0u;
     v3_crt_residues(dec->crt, target_lo, ws_r0, ws_r1, ws_r2);
@@ -1871,8 +1915,33 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
     const uint8_t** const unch_ptrs = plan.lazy_unch_ptrs;
     uint8_t* const unch_cf = plan.lazy_unch_cf;
     uint32_t n_unch = 0u;
+    auto ro_has_room = [&](uint32_t need) noexcept -> bool {
+        const uint32_t f_avail = (io_fuse_g16_cnt != nullptr && *io_fuse_g16_cnt < 64u)
+                                     ? (64u - *io_fuse_g16_cnt)
+                                     : 0u;
+        const uint32_t u_avail = (n_unch < 96u) ? (96u - n_unch) : 0u;
+        return need <= (f_avail + u_avail);
+    };
+    auto push_ro = [&](const uint8_t* ptr, uint8_t c8) noexcept {
+        if (io_fuse_g16_cnt != nullptr && *io_fuse_g16_cnt < 64u) {
+            const uint32_t idx = (*io_fuse_g16_cnt)++;
+            fuse_g16_ptrs[idx] = ptr;
+            fuse_g16_c16[idx] = static_cast<uint16_t>(c8);
+        } else {
+            unch_ptrs[n_unch] = ptr;
+            unch_cf[n_unch] = c8;
+            ++n_unch;
+        }
+    };
 
     for (uint32_t i = 0u; i < eval_cnt; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (i + 3u < eval_cnt) {
+            const uint16_t pf_sl = plan.eval_slots[i + 3u];
+            __builtin_prefetch(&plan.crt_q_lo[pf_sl], 0, 3);
+            __builtin_prefetch(&plan.crt_q_mask[pf_sl], 0, 3);
+        }
+#endif
         const uint16_t sl = plan.eval_slots[i];
         const uint8_t cf = plan.eval_coeffs[i];
         if (cf == 0u) continue;
@@ -1923,15 +1992,14 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
 
         const bool was_init = ((plan.crt_pop_bits[p_wi] & p_bit) != 0ULL) && (plan.crt_q_mask[sl] != 0ULL);
         const uint32_t want_pop = popcount64_baseline(want);
-        if (!was_init && (want_pop <= 2u || (want_pop == 3u && n_new_init >= 5u)) && (n_unch + want_pop) <= 96u) {
+        const uint32_t ro_pop_lim = prefer_readonly ? 4u : ((n_new_init >= 5u) ? 3u : 2u);
+        if (!was_init && want_pop <= ro_pop_lim && ro_has_room(want_pop)) {
             uint64_t wm = want;
             while (wm != 0ULL) {
                 const uint32_t b = ctz64_baseline(wm);
                 wm &= (wm - 1ULL);
                 const uint64_t s = (q_first + static_cast<uint64_t>(b)) * static_cast<uint64_t>(m) + static_cast<uint64_t>(r);
-                unch_ptrs[n_unch] = ring_slot_ptr(dec, ring_slot_fast(dec, s));
-                unch_cf[n_unch] = cf;
-                ++n_unch;
+                push_ro(ring_slot_ptr(dec, ring_slot_fast(dec, s)), cf);
             }
             continue;
         }
@@ -1949,8 +2017,14 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
                     const uint32_t b = ctz64_baseline(bmask64);
                     bmask64 &= (bmask64 - 1ULL);
                     const uint64_t s = (q_base + static_cast<uint64_t>(b)) * static_cast<uint64_t>(m) + static_cast<uint64_t>(r);
+                    if (SERVAL_UNLIKELY(total_xors + d_cnt >= V3RowPlan::kMaxLazyXorPtrs)) {
+                        ring_ok = false;
+                        return;
+                    }
                     const uint32_t rs = ring_slot_fast(dec, s);
-                    if (SERVAL_UNLIKELY(dec->ring_tags[rs].valid == 0u || dec->ring_tags[rs].seq != s || total_xors + d_cnt >= 640u)) {
+                    const bool kb_known = (s >= bit_floor && s < dec->bit_hi &&
+                                           bit_test(dec->known_bits, static_cast<uint32_t>(s) & bmask));
+                    if (SERVAL_UNLIKELY(!kb_known && (dec->ring_tags[rs].valid == 0u || dec->ring_tags[rs].seq != s))) {
                         ring_ok = false;
                         return;
                     }
@@ -1962,17 +2036,20 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
                 const uint32_t sh = static_cast<uint32_t>(q_first - old_q);
                 const uint64_t only_old = (sh == 0u) ? 0ULL : (old_m & ((UINT64_C(1) << sh) - 1ULL));
                 const uint64_t ov_diff = ((sh == 0u) ? old_m : (old_m >> sh)) ^ want;
-                if (only_old == 0ULL && ov_diff == 0ULL) {
+                if (only_old == 0ULL && ov_diff == 0ULL && ro_has_room(1u)) {
                     plan.crt_q_lo[sl] = q_first;
                     plan.crt_q_mask[sl] = want;
-                    unch_ptrs[n_unch] = dst_slot;
-                    unch_cf[n_unch] = cf;
-                    ++n_unch;
+                    push_ro(dst_slot, cf);
                     continue;
                 }
                 push_q_bits(old_q, only_old);
                 if (ring_ok) push_q_bits(q_first, ov_diff);
                 if (ring_ok && d_cnt < want_pop) {
+                    if (prefer_readonly && d_cnt == 1u && ro_has_room(2u)) {
+                        push_ro(dst_slot, cf);
+                        for (uint32_t k = 0u; k < d_cnt; ++k) push_ro(all_xor_ptrs[base_x + k], cf);
+                        continue;
+                    }
                     if (d_cnt == 1u) {
                         ops1[n_ops1++] = DirtyOp1{dst_slot, all_xor_ptrs[base_x], cf};
                     } else if (d_cnt == 2u) {
@@ -1995,11 +2072,19 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
                 if (ring_ok) push_q_bits(old_q, ov_diff);
                 if (ring_ok && hi_old != 0ULL) push_q_bits(old_q + (64u - sh), hi_old);
                 if (ring_ok && d_cnt < want_pop) {
-                    if (d_cnt == 0u) {
-                        unch_ptrs[n_unch] = dst_slot;
-                        unch_cf[n_unch] = cf;
-                        ++n_unch;
-                    } else if (d_cnt == 1u) {
+                    if (d_cnt == 0u && ro_has_room(1u)) {
+                        plan.crt_pop_bits[p_wi] |= p_bit;
+                        plan.crt_q_lo[sl] = q_first;
+                        plan.crt_q_mask[sl] = want;
+                        push_ro(dst_slot, cf);
+                        continue;
+                    }
+                    if (prefer_readonly && d_cnt == 1u && ro_has_room(2u)) {
+                        push_ro(dst_slot, cf);
+                        for (uint32_t k = 0u; k < d_cnt; ++k) push_ro(all_xor_ptrs[base_x + k], cf);
+                        continue;
+                    }
+                    if (d_cnt == 1u) {
                         ops1[n_ops1++] = DirtyOp1{dst_slot, all_xor_ptrs[base_x], cf};
                     } else if (d_cnt == 2u) {
                         ops2[n_ops2++] = DirtyOp2{dst_slot, all_xor_ptrs[base_x], all_xor_ptrs[base_x + 1u], cf};
@@ -2034,9 +2119,9 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
     auto pf_op1 = [&](uint32_t idx) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
         const DirtyOp1& op = ops1[idx];
-        __builtin_prefetch(op.dst_slot, 1, 3);
-        __builtin_prefetch(op.dst_slot + 512u, 1, 3);
-        __builtin_prefetch(op.dst_slot + 1024u, 1, 3);
+        __builtin_prefetch(op.dst_slot, 0, 3);
+        __builtin_prefetch(op.dst_slot + 512u, 0, 3);
+        __builtin_prefetch(op.dst_slot + 1024u, 0, 3);
         __builtin_prefetch(op.xor_ptr, 0, 3);
         __builtin_prefetch(op.xor_ptr + 512u, 0, 3);
         __builtin_prefetch(op.xor_ptr + 1024u, 0, 3);
@@ -2063,21 +2148,60 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
 #endif
     };
 
-    const uint32_t init_pf1 = (n_ops1 < 4u) ? n_ops1 : 4u;
-    for (uint32_t j = 0u; j < init_pf1; ++j) pf_op1(j);
-    if (n_ops1 < 4u) {
-        const uint32_t rem_pf = 4u - n_ops1;
-        for (uint32_t j = 0u; j < rem_pf && j < n_var; ++j) pf_var(j);
+    auto pf_op2 = [&](uint32_t idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        const DirtyOp2& op = ops2[idx];
+        __builtin_prefetch(op.dst_slot, 1, 3); __builtin_prefetch(op.dst_slot + 512u, 1, 3); __builtin_prefetch(op.dst_slot + 1024u, 1, 3);
+        __builtin_prefetch(op.xp0, 0, 3);      __builtin_prefetch(op.xp0 + 512u, 0, 3);      __builtin_prefetch(op.xp0 + 1024u, 0, 3);
+        __builtin_prefetch(op.xp1, 0, 3);      __builtin_prefetch(op.xp1 + 512u, 0, 3);      __builtin_prefetch(op.xp1 + 1024u, 0, 3);
+#else
+        (void)idx;
+#endif
+    };
+    auto pf_unch = [&](uint32_t idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(unch_ptrs[idx], 0, 3);
+        __builtin_prefetch(unch_ptrs[idx] + 512u, 0, 3);
+        __builtin_prefetch(unch_ptrs[idx] + 1024u, 0, 3);
+#else
+        (void)idx;
+#endif
+    };
+    const uint32_t total_pf_q = n_ops1 + n_ops2 + n_var + n_unch;
+    uint32_t pf_cur = 0u;
+    auto advance_pf = [&](uint32_t target) noexcept {
+        if (target > total_pf_q) target = total_pf_q;
+        while (pf_cur < target) {
+            uint32_t idx = pf_cur++;
+            if (idx < n_ops1) { pf_op1(idx); continue; }
+            idx -= n_ops1;
+            if (idx < n_ops2) { pf_op2(idx); continue; }
+            idx -= n_ops2;
+            if (idx < n_var)  { pf_var(idx); continue; }
+            idx -= n_var;
+            pf_unch(idx);
+        }
+    };
+    advance_pf(4u);
+
+    if (run_mom_eval) {
+        dispatch_stream_v3_eval_cache(dec->dispatch_isa, out_rhs, wire_or_null, nullptr, nullptr,
+                                      nullptr, 0u, mom_base, plan.wm16,
+                                      p_ptrs, nullptr, nullptr, nullptr, p_yp, p_cnt, S, false);
+    } else if (io_fuse_g16_cnt != nullptr) {
+        if (*io_fuse_g16_cnt > 0u) {
+            dispatch_stream_dot_gf16_1dst(dec->dispatch_isa, out_rhs, fuse_g16_ptrs, fuse_g16_c16, *io_fuse_g16_cnt, S, false);
+        } else {
+            std::memset(out_rhs, 0, S);
+        }
     }
+    advance_pf(6u);
 
     uint32_t j1 = 0u;
 #if defined(SERVAL_HAS_AVX512_GFNI_KERNELS)
     if (dec->dispatch_isa == StreamIsa::Avx512Gfni) {
         for (; j1 + 4u <= n_ops1; j1 += 4u) {
-            for (uint32_t p = 4u; p < 8u; ++p) {
-                if (j1 + p < n_ops1) pf_op1(j1 + p);
-                else if ((j1 + p - n_ops1) < n_var) pf_var(j1 + p - n_ops1);
-            }
+            advance_pf(j1 + 8u);
             stream_v3_fused_lazy_crt_4x1_avx512_gfni(
                 out_rhs,
                 ops1[j1 + 0u].dst_slot, ops1[j1 + 0u].xor_ptr, ops1[j1 + 0u].cf,
@@ -2086,31 +2210,13 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
                 ops1[j1 + 3u].dst_slot, ops1[j1 + 3u].xor_ptr, ops1[j1 + 3u].cf,
                 S);
         }
-        for (; j1 + 2u <= n_ops1; j1 += 2u) {
-            stream_v3_fused_lazy_crt_2x1_avx512_gfni(
-                out_rhs,
-                ops1[j1 + 0u].dst_slot, ops1[j1 + 0u].xor_ptr, ops1[j1 + 0u].cf,
-                ops1[j1 + 1u].dst_slot, ops1[j1 + 1u].xor_ptr, ops1[j1 + 1u].cf,
-                S);
-        }
-        if (j1 < n_ops1) {
+        for (; j1 < n_ops1; ++j1) {
+            advance_pf(n_ops1 + 5u);
             stream_v3_fused_lazy_crt_avx512_gfni(out_rhs, ops1[j1].dst_slot, &ops1[j1].xor_ptr, 1u, ops1[j1].cf, S, false);
         }
-        auto pf_op2 = [&](uint32_t idx) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-            const DirtyOp2& op = ops2[idx];
-            __builtin_prefetch(op.dst_slot, 1, 3); __builtin_prefetch(op.dst_slot + 512u, 1, 3); __builtin_prefetch(op.dst_slot + 1024u, 1, 3);
-            __builtin_prefetch(op.xp0, 0, 3);      __builtin_prefetch(op.xp0 + 512u, 0, 3);      __builtin_prefetch(op.xp0 + 1024u, 0, 3);
-            __builtin_prefetch(op.xp1, 0, 3);      __builtin_prefetch(op.xp1 + 512u, 0, 3);      __builtin_prefetch(op.xp1 + 1024u, 0, 3);
-#else
-            (void)idx;
-#endif
-        };
-        for (uint32_t j2 = 0u; j2 < 2u && j2 < n_ops2; ++j2) pf_op2(j2);
         uint32_t j2 = 0u;
         for (; j2 + 2u <= n_ops2; j2 += 2u) {
-            if (j2 + 2u < n_ops2) pf_op2(j2 + 2u);
-            if (j2 + 3u < n_ops2) pf_op2(j2 + 3u);
+            advance_pf(n_ops1 + j2 + 6u);
             stream_v3_fused_lazy_crt_2x2_avx512_gfni(
                 out_rhs,
                 ops2[j2 + 0u].dst_slot, ops2[j2 + 0u].xp0, ops2[j2 + 0u].xp1, ops2[j2 + 0u].cf,
@@ -2118,28 +2224,17 @@ SERVAL_NOINLINE_NOVEC void m2_eval_tier1_all3_lazy_into_rhs(M2Decoder* dec,
                 S);
         }
         if (j2 < n_ops2) {
+            advance_pf(n_ops1 + n_ops2 + 5u);
             const uint8_t* x2[2] = {ops2[j2].xp0, ops2[j2].xp1};
             stream_v3_fused_lazy_crt_avx512_gfni(out_rhs, ops2[j2].dst_slot, x2, 2u, ops2[j2].cf, S, false);
         }
         bool used_nt_ovw = false;
         uint32_t jv = 0u;
         while (jv < n_var) {
-            if (jv + 3u < n_var) pf_var(jv + 3u);
+            advance_pf(n_ops1 + n_ops2 + jv + 6u);
             const DirtyOpVar& op = ops_var[jv];
             if (op.ovw) used_nt_ovw = true;
-            if (op.ovw && op.xor_cnt == 3u && (jv + 1u) < n_var && ops_var[jv + 1u].ovw && ops_var[jv + 1u].xor_cnt == 3u) {
-                if (jv + 4u < n_var) pf_var(jv + 4u);
-                const DirtyOpVar& opb = ops_var[jv + 1u];
-                const uint8_t* const* xa = all_xor_ptrs + op.xor_off;
-                const uint8_t* const* xb = all_xor_ptrs + opb.xor_off;
-                stream_v3_fused_lazy_crt_2x3_ovw_avx512_gfni(
-                    out_rhs,
-                    op.dst_slot, xa[0], xa[1], xa[2], op.cf,
-                    opb.dst_slot, xb[0], xb[1], xb[2], opb.cf,
-                    S);
-                jv += 2u;
-                continue;
-            }
+
             stream_v3_fused_lazy_crt_avx512_gfni(out_rhs, op.dst_slot, all_xor_ptrs + op.xor_off, op.xor_cnt, op.cf, S, op.ovw);
             ++jv;
         }
@@ -2182,10 +2277,9 @@ SERVAL_NOINLINE_NOVEC void eval_v3_cache_with_patch(M2Decoder* dec,
     uint8_t* const mom_base = dec->cache_data;
     uint8_t* const crt_base = mom_base + 4u * S;
     if (plan.lazy_all3_crt) {
-        dispatch_stream_v3_eval_cache(dec->dispatch_isa, out_rhs, wire_data, nullptr, nullptr,
-                                      nullptr, 0u, mom_base, plan.wm16,
-                                      p_ptrs, nullptr, nullptr, nullptr, p_yp, p_cnt, S, false);
-        m2_eval_tier1_all3_lazy_into_rhs(dec, crt_base, dec->cache_lo, dec->cache_hi, out_rhs);
+        m2_eval_tier1_all3_lazy_into_rhs(dec, crt_base, dec->cache_lo, dec->cache_hi, out_rhs,
+                                         false, nullptr, nullptr, nullptr,
+                                         /*run_mom_eval=*/true, wire_data, mom_base, p_ptrs, p_yp, p_cnt);
         return;
     }
     if (p_cnt > 0u) {
@@ -2419,7 +2513,8 @@ SERVAL_NOINLINE void pair_and_prep_diff_batch(M2Decoder* dec,
         const uint8_t* const rp = ring_slot_ptr(dec, ring_slot_fast(dec, s));
 #if defined(__GNUC__) || defined(__clang__)
         __builtin_prefetch(rp, 0, 3);
-        __builtin_prefetch(rp + (S >> 1u), 0, 3);
+        if (S > 512u) __builtin_prefetch(rp + 512u, 0, 3);
+        if (S > 1024u) __builtin_prefetch(rp + 1024u, 0, 3);
 #endif
         const uint32_t k = batch.p_cnt++;
         batch.p_ptrs[k] = rp;
@@ -2614,12 +2709,19 @@ SERVAL_NOINLINE_NOVEC bool patch_and_eval_v3_cache_diff(M2Decoder* dec,
     bool rem_overflow = ((max_seq_hi - base_seq) > 0xFFFFULL);
     bool all_in_ring = true;
     auto scan_rem_range = [&](uint64_t rlo, uint64_t rhi) noexcept {
+        const uint64_t bf = (dec->bit_hi > static_cast<uint64_t>(dec->bit_cap))
+                                ? (dec->bit_hi - static_cast<uint64_t>(dec->bit_cap))
+                                : 0ULL;
         for_each_set_in_range(dec->cache_bits, bmask, rlo, rhi, [&](uint64_t s) noexcept {
             if (!all_in_ring) return;
-            const uint32_t rs = ring_slot_fast(dec, s);
-            if (SERVAL_UNLIKELY(dec->ring_tags[rs].valid == 0u || dec->ring_tags[rs].seq != s)) {
-                all_in_ring = false;
-                return;
+            const bool kb_ok = (s >= bf && s < dec->bit_hi &&
+                                bit_test(dec->known_bits, static_cast<uint32_t>(s) & bmask));
+            if (SERVAL_UNLIKELY(!kb_ok)) {
+                const uint32_t rs = ring_slot_fast(dec, s);
+                if (dec->ring_tags[rs].valid == 0u || dec->ring_tags[rs].seq != s) {
+                    all_in_ring = false;
+                    return;
+                }
             }
             if (!rem_overflow && n_rem_small < kDiffBatchCap) {
                 rem_small[n_rem_small++] = static_cast<uint16_t>(s - base_seq);
@@ -2868,27 +2970,16 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     uint8_t* const mom_base = dec->cache_data;
     uint8_t* const crt_base = mom_base + 4u * S;
     const uint32_t eval_cnt = static_cast<uint32_t>(ct.taps) * 3u;
-    uint8_t stk_w[194];
     const uint8_t* w0 = plan.slot_w0;
     const uint8_t* w1 = plan.slot_w1;
     const uint8_t* w2 = plan.slot_w2;
     if (!has_row_coeffs) {
-        uint8_t* mw0;
-        uint8_t* mw1;
-        uint8_t* mw2;
-        if (ct.crt_slots <= 194u) {
-            std::memset(stk_w, 0, ct.crt_slots);
-            mw0 = stk_w;
-            mw1 = stk_w + ct.off1;
-            mw2 = stk_w + ct.off2;
-        } else {
-            mw0 = dec->row_plan->slot_w0;
-            mw1 = dec->row_plan->slot_w1;
-            mw2 = dec->row_plan->slot_w2;
-            std::memset(mw0, 0, ct.m0);
-            std::memset(mw1, 0, ct.m1);
-            std::memset(mw2, 0, ct.m2);
-        }
+        uint8_t* const mw0 = dec->row_plan->slot_w0;
+        uint8_t* const mw1 = dec->row_plan->slot_w1;
+        uint8_t* const mw2 = dec->row_plan->slot_w2;
+        std::memset(mw0, 0, ct.m0);
+        std::memset(mw1, 0, ct.m1);
+        std::memset(mw2, 0, ct.m2);
         const uint32_t t = ct.taps;
         for (uint32_t i = 0u; i < t; ++i) {
             mw0[plan.eval_slots[i]] = plan.eval_coeffs[i];
@@ -2899,18 +2990,30 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
         w1 = mw1;
         w2 = mw2;
     }
-    (void)tbl;
-    (void)has_row_coeffs;
+    const bool use_l1_pow = (dec->dispatch_isa == StreamIsa::Avx512Gfni);
+    const bool nz0 = (plan.wm16[0] != 0u), nz1 = (plan.wm16[1] != 0u);
+    const bool nz2 = (plan.wm16[2] != 0u), nz3 = (plan.wm16[3] != 0u);
     const uint32_t l_a20 = kV3Gf16FastPow.log_z[0x20u];
     uint32_t lw_0[4], lw_1[4], lw_1a[4], lw_s[4];
     for (uint32_t j = 0u; j < 4u; ++j) {
         const uint8_t w0j = static_cast<uint8_t>(plan.wm16[j] & 0xFFu);
         const uint8_t w1j = static_cast<uint8_t>(plan.wm16[j] >> 8u);
-        const uint8_t w1aj = kV3Gf16FastPow.exp_z[l_a20 + kV3Gf16FastPow.log_z[w1j]];
         lw_0[j] = kV3Gf16FastPow.log_z[w0j];
         lw_1[j] = kV3Gf16FastPow.log_z[w1j];
-        lw_1a[j] = kV3Gf16FastPow.log_z[w1aj];
-        lw_s[j] = kV3Gf16FastPow.log_z[static_cast<uint8_t>(w0j ^ w1j)];
+        if (use_l1_pow) {
+            const uint8_t w1aj = kV3Gf16FastPow.exp_z[l_a20 + lw_1[j]];
+            lw_1a[j] = kV3Gf16FastPow.log_z[w1aj];
+            lw_s[j] = kV3Gf16FastPow.log_z[static_cast<uint8_t>(w0j ^ w1j)];
+        }
+    }
+    uint32_t lw0 = 0u, lw1 = 0u, lw2 = 0u, lw3 = 0u;
+    bool have_lw16 = false;
+    if (!use_l1_pow && has_row_coeffs && ct.tier != 0u) {
+        lw0 = plan.log_wm16[0];
+        lw1 = plan.log_wm16[1];
+        lw2 = plan.log_wm16[2];
+        lw3 = plan.log_wm16[3];
+        have_lw16 = true;
     }
 
     // Pack wire + 4 moments + diff packets into row_plan->diff_batch (64-cap heap scratch, 0 stack bloat!)
@@ -2918,7 +3021,8 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     const uint8_t** const g16_ptrs = batch.p_ptrs;
     uint16_t* const g16_c16 = batch.yp;
     uint32_t g16_cnt = 0u;
-    const bool wire_in_g16 = (dec->dispatch_isa == StreamIsa::Avx512Gfni || dec->dispatch_isa == StreamIsa::Avx2Gfni || dec->dispatch_isa == StreamIsa::Avx2);
+    const bool is_lazy3 = plan.lazy_all3_crt;
+    const bool wire_in_g16 = is_lazy3 || (dec->dispatch_isa == StreamIsa::Avx512Gfni);
     if (wire_data != nullptr && wire_in_g16) {
         g16_ptrs[g16_cnt] = wire_data;
         g16_c16[g16_cnt] = 1u;
@@ -2959,7 +3063,7 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
             have_prev = true;
         }
         prev_s = s;
-        uint16_t c = static_cast<uint16_t>(w0[cur_r0] ^ w1[cur_r1] ^ w2[cur_r2]);
+        uint16_t c = is_lazy3 ? 0u : static_cast<uint16_t>(w0[cur_r0] ^ w1[cur_r1] ^ w2[cur_r2]);
         if (ct.tier == 0u || (cur_y >> 8u) == 0u) {
             uint8_t c_lo = static_cast<uint8_t>(c);
             uint8_t c_hi = 0u;
@@ -2970,7 +3074,7 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
                 c_hi ^= kV3Gf16FastPow.exp_z[lw_1[j] + ly];
             }
             c = static_cast<uint16_t>(c_lo) | static_cast<uint16_t>(static_cast<uint16_t>(c_hi) << 8u);
-        } else {
+        } else if (use_l1_pow) {
             uint16_t yp[4];
             v3_gf16_odd_pows_fast(static_cast<uint16_t>(cur_y), yp);
             uint8_t c_lo = static_cast<uint8_t>(c);
@@ -2985,6 +3089,23 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
                 c_hi ^= static_cast<uint8_t>(p0 ^ p2);
             }
             c = static_cast<uint16_t>(c_lo) | static_cast<uint16_t>(static_cast<uint16_t>(c_hi) << 8u);
+        } else {
+            if (!have_lw16) {
+                lw0 = nz0 ? tbl.log_table[plan.wm16[0]] : 0u;
+                lw1 = nz1 ? tbl.log_table[plan.wm16[1]] : 0u;
+                lw2 = nz2 ? tbl.log_table[plan.wm16[2]] : 0u;
+                lw3 = nz3 ? tbl.log_table[plan.wm16[3]] : 0u;
+                have_lw16 = true;
+            }
+            const uint32_t ly = tbl.log_table[cur_y];
+            uint32_t l2 = ly + ly; l2 -= (l2 >= 65535u) ? 65535u : 0u;
+            uint32_t l3 = l2 + ly; l3 -= (l3 >= 65535u) ? 65535u : 0u;
+            uint32_t l5 = l3 + l2; l5 -= (l5 >= 65535u) ? 65535u : 0u;
+            uint32_t l7 = l5 + l2; l7 -= (l7 >= 65535u) ? 65535u : 0u;
+            if (nz0) c ^= tbl.exp_table[lw0 + ly];
+            if (nz1) c ^= tbl.exp_table[lw1 + l3];
+            if (nz2) c ^= tbl.exp_table[lw2 + l5];
+            if (nz3) c ^= tbl.exp_table[lw3 + l7];
         }
         if (c != 0u) {
             const uint8_t* const rp = ring_slot_ptr(dec, ring_slot_fast(dec, s));
@@ -2999,6 +3120,12 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     };
     for (uint32_t i = 0u; i < n_rem; ++i) push_diff_seq(rem_seqs[i]);
     for (uint32_t i = 0u; i < add_needed; ++i) push_diff_seq(win_start + static_cast<uint64_t>(pre_add_off[i]));
+
+    if (is_lazy3) {
+        m2_eval_tier1_all3_lazy_into_rhs(dec, crt_base, win_start, win_end, out_rhs,
+                                         /*prefer_readonly=*/false, g16_ptrs, g16_c16, &g16_cnt);
+        return true;
+    }
 
     const uint8_t* c_ptrs[52];
     uint8_t c_coeffs[52];
@@ -3046,7 +3173,7 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     return true;
 }
 
-inline void compute_known_window_sum(M2Decoder* dec,
+SERVAL_NOINLINE_NOVEC void compute_known_window_sum(M2Decoder* dec,
                                      const V3RowPlan& plan,
                                      const uint8_t* wire_data,
                                      uint64_t win_start,
@@ -3083,28 +3210,32 @@ inline void compute_known_window_sum(M2Decoder* dec,
                  dec->dispatch_isa == StreamIsa::Avx2Gfni ||
                  dec->dispatch_isa == StreamIsa::Avx512);
             if (use_cadence) {
-                const bool tier_ok = (dec->crt.tier >= 1u);
+                const bool tier_ok = (dec->crt.tier >= 1u) && !plan.lazy_all3_crt;
                 const bool steady = !(win_start == 0u && dec->cache_lo == 0u);
-                if (steady && tier_ok && !plan.lazy_all3_crt && dec->cache_count > 0u && bits_valid && pre_add_off != nullptr) {
-                    static constexpr uint8_t cap = 13u;
-                    const uint8_t ph = (dec->frozen_streak < cap) ? dec->frozen_streak : 0u;
-                    const bool fz_slot = (ph == 0u || ph == 2u || ph == 5u || ph == 8u || ph == 10u);
-                    static constexpr uint32_t fz_cap = 32u;
-                    if (fz_slot && diff_ops <= fz_cap) {
-                        if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
-                                                      add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
-                            const uint8_t nx = static_cast<uint8_t>(ph + 1u);
-                            dec->frozen_streak = (nx >= cap) ? 0u : nx;
-                            return;
-                        }
+                static constexpr uint8_t cap = 19u;
+                const uint8_t ph = (dec->frozen_streak < cap) ? dec->frozen_streak : 0u;
+                const bool fz_slot = ((UINT32_C(0x00029249) & (UINT32_C(1) << ph)) != 0u);
+                if (tier_ok && steady && fz_slot && diff_ops <= 26u) {
+                    allow_freeze = true;
+                }
+                if (allow_freeze && dec->cache_count > 0u && bits_valid && pre_add_off != nullptr) {
+                    if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
+                                                  add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
+                        const uint8_t nx = static_cast<uint8_t>(ph + 1u);
+                        dec->frozen_streak = (nx >= cap) ? 0u : nx;
+                        return;
                     }
-                    const uint8_t nx = static_cast<uint8_t>(ph + 1u);
-                    dec->frozen_streak = (nx >= cap) ? 0u : nx;
-                } else if (!steady) {
+                }
+                if (tier_ok && steady) {
+                    const uint8_t nx = static_cast<uint8_t>(ph + (fz_slot ? 2u : 1u));
+                    dec->frozen_streak = (nx >= cap) ? static_cast<uint8_t>(nx - cap) : nx;
+                } else {
                     dec->frozen_streak = 0u;
                 }
             } else {
                 if (dec->dispatch_isa == StreamIsa::Avx512Gfni && dec->crt.tier == 0u) {
+                    allow_freeze = false;
+                } else if (plan.lazy_all3_crt) {
                     allow_freeze = false;
                 } else if (dec->crt.tier >= 1u) {
                     if (dec->frozen_streak == 0u) {
@@ -3114,9 +3245,18 @@ inline void compute_known_window_sum(M2Decoder* dec,
                         } else {
                             allow_freeze = (diff_ops <= 23u) || (diff_ops <= 25u && (zero_unknowns || ((win_end & 1ULL) == 0ULL)));
                         }
+                    } else if (dec->frozen_streak == 1u &&
+                               dec->dispatch_isa == StreamIsa::Avx512Gfni &&
+                               win_start == 0u && dec->cache_lo == 0u) {
+                        allow_freeze = (diff_ops <= 17u);
+                    } else if (dec->frozen_streak == 2u &&
+                               dec->dispatch_isa == StreamIsa::Avx512Gfni &&
+                               win_start == 0u && dec->cache_lo == 0u &&
+                               m2_tier1_is_multistream()) {
+                        allow_freeze = (diff_ops <= 24u);
                     }
                 }
-                if (!plan.lazy_all3_crt && allow_freeze && dec->cache_count > 0u &&
+                if (allow_freeze && dec->cache_count > 0u &&
                     bits_valid && pre_add_off != nullptr) {
                     if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
                                                   add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
@@ -3124,18 +3264,13 @@ inline void compute_known_window_sum(M2Decoder* dec,
                         return;
                     }
                 }
-                dec->frozen_streak = 0u;
+                if (!plan.lazy_all3_crt) dec->frozen_streak = 0u;
             }
             if (patch_and_eval_v3_cache_diff(dec, plan, wire_data, win_start, win_end, add_needed, bits_valid, pre_add_off, out_rhs)) {
                 return;
             }
         } else {
-            if (!(dec->dispatch_isa == StreamIsa::Avx128 ||
-                  dec->dispatch_isa == StreamIsa::Avx2 ||
-                  dec->dispatch_isa == StreamIsa::Avx2Gfni ||
-                  dec->dispatch_isa == StreamIsa::Avx512)) {
-                dec->frozen_streak = 0u;
-            }
+            if (!plan.lazy_all3_crt) dec->frozen_streak = 0u;
             dec->cache_lo = win_start;
             dec->cache_hi = win_end;
             eval_v3_cache_with_patch(dec, plan, wire_data, out_rhs,
@@ -3148,11 +3283,222 @@ inline void compute_known_window_sum(M2Decoder* dec,
     rebuild_and_eval_v3_cache_full(dec, plan, wire_data, win_start, win_end, bits_valid, out_rhs);
 }
 
+SERVAL_M2_SCALAR_COMPACT void eval_r4_window_sum_fresh(M2Decoder* dec,
+                                                    uint64_t repair_ord,
+                                                    const uint8_t* wire_data,
+                                                    uint64_t win_start,
+                                                    uint64_t win_end,
+                                                    bool zero_unknowns,
+                                                    bool need_row_coeffs,
+                                                    uint8_t* out_rhs) noexcept {
+    V3RowPlan& plan = *dec->row_plan;
+    const uint32_t bmask = dec->bit_mask;
+    const uint32_t ring_cap = dec->ring_cap;
+    const bool bits_valid =
+        (dec->bit_hi <= static_cast<uint64_t>(dec->bit_cap)) ||
+        (win_start >= dec->bit_hi - static_cast<uint64_t>(dec->bit_cap));
+    const bool can_diff = dec->has_r4_profile && dec->cache_valid;
+
+    uint32_t known_in_win = 0u;
+    uint32_t overlap_present = 0u;
+    uint32_t add_needed = 0u;
+    uint16_t* pre_add_buf = nullptr;
+    uint32_t n_pre_add = 0u;
+    bool pre_add_ok = false;
+
+    if (bits_valid) {
+        const uint64_t known_hi = (win_end < dec->bit_hi) ? win_end : dec->bit_hi;
+        if (can_diff && (win_end - win_start) <= 65535ULL) {
+            pre_add_buf = plan.pre_add_off;
+            pre_add_ok = true;
+        }
+        const uint64_t c_lo = dec->cache_lo;
+        const uint64_t c_hi = dec->cache_hi;
+        uint64_t cur = win_start;
+        while (cur < known_hi) {
+            const uint32_t pos = static_cast<uint32_t>(cur) & bmask;
+            const uint32_t wi = pos >> 6u;
+            const uint32_t lo_b = pos & 63u;
+            const uint64_t rem = known_hi - cur;
+            if (lo_b == 0u && rem >= 64ULL) {
+                const uint64_t k_w = dec->known_bits[wi];
+                if (can_diff && cur >= c_lo && cur < c_hi && (c_hi - cur) >= 64ULL) {
+                    const uint64_t c_w = dec->cache_bits[wi];
+                    if (SERVAL_LIKELY((k_w & c_w) == ~0ULL)) {
+                        known_in_win += 64u;
+                        overlap_present += 64u;
+                        cur += 64u;
+                        continue;
+                    }
+                    const uint64_t miss_w = ~k_w;
+                    const uint32_t k_cnt = (miss_w == 0u) ? 64u : (64u - popcount64_baseline(miss_w));
+                    known_in_win += k_cnt;
+                    const uint64_t add_w = k_w & ~c_w;
+                    if (add_w != 0ULL) {
+                        const uint32_t a_cnt = popcount64_baseline(add_w);
+                        add_needed += a_cnt;
+                        overlap_present += (k_cnt - a_cnt);
+                        if (pre_add_ok && n_pre_add + a_cnt <= 64u) {
+                            uint64_t aw = add_w;
+                            const uint32_t base_off = static_cast<uint32_t>(cur - win_start);
+                            while (aw != 0ULL) {
+                                const uint32_t b = ctz64_baseline(aw);
+                                aw &= (aw - 1ULL);
+                                pre_add_buf[n_pre_add++] = static_cast<uint16_t>(base_off + b);
+                            }
+                        } else {
+                            pre_add_ok = false;
+                        }
+                    } else {
+                        overlap_present += k_cnt;
+                    }
+                    cur += 64u;
+                    continue;
+                }
+                if (!can_diff && SERVAL_LIKELY(k_w == ~0ULL)) {
+                    known_in_win += 64u;
+                    cur += 64u;
+                    continue;
+                }
+            }
+            const uint32_t take = (rem < static_cast<uint64_t>(64u - lo_b))
+                                      ? static_cast<uint32_t>(rem)
+                                      : (64u - lo_b);
+            const uint64_t seg_mask = word_range_mask(lo_b, lo_b + take);
+            const uint64_t k_w = dec->known_bits[wi] & seg_mask;
+            const uint64_t miss_raw = (~k_w) & seg_mask;
+            const uint32_t k_cnt = (miss_raw == 0u) ? take : popcount64_baseline(k_w);
+            known_in_win += k_cnt;
+            if (can_diff && k_w != 0u) {
+                const uint64_t seg_hi = cur + take;
+                uint64_t ov_w = 0ULL;
+                if (seg_hi > c_lo && cur < c_hi) {
+                    const uint64_t o_lo = (cur > c_lo) ? cur : c_lo;
+                    const uint64_t o_hi = (seg_hi < c_hi) ? seg_hi : c_hi;
+                    const uint32_t ob0 = lo_b + static_cast<uint32_t>(o_lo - cur);
+                    const uint32_t ob1 = lo_b + static_cast<uint32_t>(o_hi - cur);
+                    ov_w = k_w & dec->cache_bits[wi] & word_range_mask(ob0, ob1);
+                }
+                const uint32_t ov_cnt = (ov_w == k_w) ? k_cnt : ((ov_w == 0ULL) ? 0u : popcount64_baseline(ov_w));
+                const uint32_t a_cnt = k_cnt - ov_cnt;
+                overlap_present += ov_cnt;
+                add_needed += a_cnt;
+                if (a_cnt > 0u) {
+                    if (pre_add_ok && n_pre_add + a_cnt <= 64u) {
+                        uint64_t aw = (k_w & ~ov_w) >> lo_b;
+                        const uint32_t base_off = static_cast<uint32_t>(cur - win_start);
+                        while (aw != 0ULL) {
+                            const uint32_t b = ctz64_baseline(aw);
+                            aw &= (aw - 1ULL);
+                            pre_add_buf[n_pre_add++] = static_cast<uint16_t>(base_off + b);
+                        }
+                    } else {
+                        pre_add_ok = false;
+                    }
+                }
+            }
+            cur += take;
+        }
+    } else {
+        uint32_t rslot = ring_slot_fast(dec, win_start);
+        for (uint64_t s = win_start; s < win_end; ++s) {
+            const RingTag& tag = dec->ring_tags[rslot];
+            if (tag.valid != 0u && tag.seq == s) {
+                ++known_in_win;
+                if (can_diff) {
+                    const bool in_c = (s >= dec->cache_lo && s < dec->cache_hi &&
+                                       bit_test(dec->cache_bits, static_cast<uint32_t>(s) & bmask));
+                    if (in_c) ++overlap_present;
+                    else ++add_needed;
+                }
+            }
+            if (++rslot == ring_cap) rslot = 0u;
+        }
+    }
+
+    if (known_in_win == 0u) {
+        std::memcpy(out_rhs, wire_data, dec->coded_bytes);
+        return;
+    }
+
+    const uint32_t diff_rem =
+        (can_diff && dec->cache_count >= overlap_present) ? (dec->cache_count - overlap_present) : 0u;
+    const uint32_t diff_ops = diff_rem + add_needed;
+    const uint32_t direct_cap = (dec->crt.tier == 0u) ? 22u : 44u;
+    const bool use_direct =
+        ((!can_diff || (dec->cache_count == 0u && plan.lazy_all3_crt)) && known_in_win <= direct_cap) ||
+        (can_diff && dec->cache_count > 0u && known_in_win <= 10u && diff_ops >= known_in_win);
+    bool has_row_coeffs = false;
+    if (!use_direct && !need_row_coeffs) {
+        v3_make_emit_coeffs(dec->crt, dec->opts.code_seed, dec->opts.session_epoch, repair_ord,
+                            plan.eval_slots, plan.eval_coeffs, plan.wm16);
+    } else {
+        v3_make_row_coeffs(dec->crt, dec->opts.code_seed, dec->opts.session_epoch, repair_ord,
+                           *dec->gf16_tbl, plan);
+        has_row_coeffs = true;
+    }
+    const uint16_t* const pre_add_ptr =
+        (pre_add_ok && n_pre_add == add_needed) ? pre_add_buf : nullptr;
+    compute_known_window_sum(dec, plan, wire_data, win_start, win_end,
+                             known_in_win, add_needed, diff_ops, use_direct, can_diff,
+                             bits_valid, zero_unknowns, has_row_coeffs, pre_add_ptr, out_rhs);
+}
+
+SERVAL_M2_SCALAR_COMPACT void flush_lazy_rhs_batch(M2Decoder* dec) noexcept {
+    const uint32_t count = dec->lazy_rhs_count;
+    if (count == 0u) return;
+    dec->lazy_rhs_count = 0u;
+    V3RowPlan& plan = *dec->row_plan;
+
+    const size_t S = dec->coded_bytes;
+    uint8_t* const work_rhs = scratch_slot_ptr(dec, 7u);
+    uint8_t* ptrs[16];
+    uint32_t c32[16];
+
+    for (uint32_t j = 0u; j < count; ++j) {
+        const V3RowPlan::LazyRhsItem item = plan.lazy_rhs_items[j];
+        uint8_t* const slot_rhs = rhs_slot_ptr(dec, item.p_slot);
+        eval_r4_window_sum_fresh(dec, item.repair_ord, slot_rhs, item.win_start, item.win_end,
+                                 /*zero_unknowns=*/false, /*need_row_coeffs=*/false, work_rhs);
+
+        uint32_t d_rem = item.down_cnt;
+        uint32_t d_pos = item.down_off;
+        while (d_rem > 0u) {
+            const uint32_t chunk = (d_rem > 16u) ? 16u : d_rem;
+            for (uint32_t k = 0u; k < chunk; ++k) {
+                const auto& op = plan.lazy_rhs_ops[d_pos + k];
+                ptrs[k] = rhs_slot_ptr(dec, op.piv_slot);
+                c32[k] = op.coeff32;
+            }
+            batch_matmul_gf32_1dst(dec->dispatch_isa, work_rhs, ptrs, chunk, c32, S, /*accumulate=*/true);
+            d_pos += chunk;
+            d_rem -= chunk;
+        }
+
+        fast_scale_gf32(dec->dispatch_isa, slot_rhs, work_rhs, item.inv_piv, S);
+
+        uint32_t u_rem = item.up_cnt;
+        uint32_t u_pos = item.up_off;
+        while (u_rem > 0u) {
+            const uint32_t chunk = (u_rem > 16u) ? 16u : u_rem;
+            for (uint32_t k = 0u; k < chunk; ++k) {
+                const auto& op = plan.lazy_rhs_ops[u_pos + k];
+                ptrs[k] = rhs_slot_ptr(dec, op.piv_slot);
+                c32[k] = op.coeff32;
+            }
+            batch_matmul_gf32_1src(dec->dispatch_isa, ptrs, chunk, slot_rhs, c32, S, /*accumulate=*/true);
+            u_pos += chunk;
+            u_rem -= chunk;
+        }
+    }
+}
+
+
 // ============================================================================
 // Core Bitset-Driven Transactional Equation Insertion into Rectangular Full-RREF
 // ============================================================================
 
-[[nodiscard]] SERVAL_NOINLINE_NOVEC bool prevalidate_insert_varlen_framing(
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT bool prevalidate_insert_varlen_framing(
     M2Decoder* dec,
     uint16_t v_new,
     uint32_t nnz_free,
@@ -3353,7 +3699,7 @@ SERVAL_NOINLINE void undo_preapplied_det_pivots(M2Decoder* dec,
     return true;
 }
 
-SERVAL_NOINLINE void reduce_work_row_with_panel(M2Decoder* dec,
+SERVAL_M2_SCALAR_COMPACT void reduce_work_row_with_panel(M2Decoder* dec,
                                                 uint32_t* work_row,
                                                 uint64_t* work_mask,
                                                 uint8_t* in_rhs,
@@ -3460,6 +3806,9 @@ SERVAL_NOINLINE void reduce_work_row_with_panel(M2Decoder* dec,
                                                          uint8_t* in_rhs,
                                                          bool already_reduced,
                                                          bool already_validated = false) noexcept {
+    if (SERVAL_UNLIKELY(dec->lazy_rhs_count > 0u)) {
+        flush_lazy_rhs_batch(dec);
+    }
     const uint32_t v_max = dec->v_max;
     const uint32_t u_words = dec->u_hi_words;
     const uint32_t v_words = dec->v_hi_words;
@@ -3935,7 +4284,318 @@ SERVAL_NOINLINE void reduce_work_row_with_panel(M2Decoder* dec,
     return SERVAL_STATUS_OK;
 }
 
-SERVAL_NOINLINE void cancel_known_cauchy_window(M2Decoder* dec,
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT bool try_defer_lazy_rhs_insert(M2Decoder* dec,
+                                                                   uint64_t repair_ord,
+                                                                   uint64_t win_start,
+                                                                   uint64_t win_end,
+                                                                   const uint8_t* wire_data,
+                                                                   const uint32_t* in_row,
+                                                                   const uint64_t* in_mask) noexcept {
+    V3RowPlan& plan = *dec->row_plan;
+    if (dec->lazy_rhs_count >= V3RowPlan::kMaxLazyRhs ||
+        dec->panel_count != 0u ||
+        dec->active_pivots + 1u >= dec->u_cap ||
+        dec->active_pivots >= 32u) {
+        return false;
+    }
+
+    const uint32_t v_max = dec->v_max;
+    const uint32_t u_words = dec->u_hi_words;
+    const uint32_t v_words = dec->v_hi_words;
+    const auto& tbl = *dec->gf16_tbl;
+
+    uint32_t* const work_row = dec->scalar_scratch + v_max;
+    uint64_t work_mask_stk[kMaxVWords];
+    uint64_t* const work_mask = acquire_v_scratch(dec, 1u, work_mask_stk, v_words);
+
+    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+        uint64_t w = in_mask[wi];
+        work_mask[wi] = w;
+        const uint32_t base = wi << 6u;
+        while (w != 0u) {
+            const uint32_t v = base + ctz64_baseline(w);
+            w &= (w - 1ULL);
+            work_row[v] = in_row[v];
+        }
+    }
+
+    const uint16_t base_ops = (dec->lazy_rhs_count == 0u) ? 0u : plan.n_lazy_ops;
+    uint8_t down_cnt = 0u;
+    if (dec->active_pivots > 0u) {
+        for (uint32_t ui = 0u; ui < u_words; ++ui) {
+            uint64_t pm = dec->active_piv_mask[ui];
+            const uint32_t p_base = ui << 6u;
+            while (pm != 0u) {
+                const uint32_t p = p_base + ctz64_baseline(pm);
+                pm &= (pm - 1ULL);
+                const uint16_t pv = dec->piv_meta[p].piv_var;
+                if (!bit_test(work_mask, pv)) continue;
+
+                if (SERVAL_UNLIKELY(static_cast<uint32_t>(base_ops) + down_cnt >= V3RowPlan::kMaxLazyOps)) {
+                    return false;
+                }
+                const uint32_t c = work_row[pv];
+                bit_clear(work_mask, pv);
+                work_row[pv] = 0u;
+                plan.lazy_rhs_ops[base_ops + down_cnt] = V3RowPlan::LazyRhsOp{c, static_cast<uint16_t>(p), 0u};
+                ++down_cnt;
+
+                const Gf32MulPrecomp mul_c(c, tbl);
+                const uint32_t* const prow = rref_row_ptr(dec, p);
+                const uint64_t* const rmask =
+                    dec->row_free_mask + static_cast<size_t>(p) * static_cast<size_t>(dec->v_words);
+                for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                    uint64_t rw = rmask[wi];
+                    const uint32_t v_base = wi << 6u;
+                    while (rw != 0u) {
+                        const uint32_t v = v_base + ctz64_baseline(rw);
+                        rw &= (rw - 1ULL);
+                        const uint32_t prod = mul_c.mul(prow[v]);
+                        if (bit_test(work_mask, v)) {
+                            const uint32_t nv = work_row[v] ^ prod;
+                            work_row[v] = nv;
+                            if (nv == 0u) bit_clear(work_mask, v);
+                        } else if (prod != 0u) {
+                            work_row[v] = prod;
+                            bit_set(work_mask, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint32_t nnz_free = 0u;
+    uint16_t v_new = kInvalidIdx;
+    uint16_t best_ref = 0xFFFFu;
+    bool best_aged = false;
+    uint64_t best_seq = 0u;
+    const uint64_t recent_span =
+        (dec->opts.reorder_capacity < 32u) ? static_cast<uint64_t>(dec->opts.reorder_capacity) : 32ULL;
+    const uint64_t aged_cut = (dec->high_end > recent_span) ? (dec->high_end - recent_span) : 0ULL;
+    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+        uint64_t w = work_mask[wi];
+        const uint32_t base = wi << 6u;
+        while (w != 0u) {
+            const uint32_t v = base + ctz64_baseline(w);
+            w &= (w - 1ULL);
+            ++nnz_free;
+            const uint16_t rc = dec->var_meta[v].ref_count;
+            const uint64_t vs = dec->var_meta[v].seq;
+            const bool is_aged = (vs < aged_cut);
+            bool better = (v_new == kInvalidIdx);
+            if (!better) {
+                if (rc != best_ref) better = (rc < best_ref);
+                else if (is_aged != best_aged) better = is_aged;
+                else if (is_aged) better = (vs < best_seq);
+                else better = (vs > best_seq);
+            }
+            if (better) {
+                v_new = static_cast<uint16_t>(v);
+                best_ref = rc;
+                best_aged = is_aged;
+                best_seq = vs;
+            }
+        }
+    }
+
+    if (nnz_free <= 1u) {
+        return false;
+    }
+
+    const uint32_t inv_piv = serval::gf32_inv_log_with_tables(work_row[v_new], tbl);
+    uint64_t other_mask_stk[kMaxVWords];
+    uint64_t* const other_mask = acquire_v_scratch(dec, 2u, other_mask_stk, v_words);
+    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+        other_mask[wi] = work_mask[wi];
+    }
+    bit_clear(other_mask, v_new);
+    work_row[v_new] = 1u;
+    {
+        const Gf32MulPrecomp mul_inv(inv_piv, tbl);
+        for (uint32_t wi = 0u; wi < v_words; ++wi) {
+            uint64_t w = other_mask[wi];
+            const uint32_t base = wi << 6u;
+            while (w != 0u) {
+                const uint32_t v = base + ctz64_baseline(w);
+                w &= (w - 1ULL);
+                work_row[v] = mul_inv.mul(work_row[v]);
+            }
+        }
+    }
+
+    const uint64_t* const vcm_chk = col_mask_ptr(dec, v_new);
+    uint32_t up_need = 0u;
+    for (uint32_t ui = 0u; ui < u_words; ++ui) {
+        uint64_t pm = vcm_chk[ui];
+        const uint32_t p_base = ui << 6u;
+        while (pm != 0u) {
+            const uint32_t p = p_base + ctz64_baseline(pm);
+            pm &= (pm - 1ULL);
+            ++up_need;
+            if (dec->piv_meta[p].free_nnz == nnz_free) {
+                const uint64_t* const prmask = row_mask_ptr(dec, p);
+                bool same_m = true;
+                for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                    if (prmask[wi] != work_mask[wi]) { same_m = false; break; }
+                }
+                if (same_m) {
+                    const uint32_t* const prow = rref_row_ptr(dec, p);
+                    const Gf32MulPrecomp mul_fac(prow[v_new], tbl);
+                    bool all_cancel = true;
+                    for (uint32_t wi = 0u; wi < v_words && all_cancel; ++wi) {
+                        uint64_t ow = other_mask[wi];
+                        const uint32_t v_base = wi << 6u;
+                        while (ow != 0u) {
+                            const uint32_t wv = v_base + ctz64_baseline(ow);
+                            ow &= (ow - 1ULL);
+                            if (prow[wv] != mul_fac.mul(work_row[wv])) {
+                                all_cancel = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (all_cancel) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if (static_cast<uint32_t>(base_ops) + down_cnt + up_need > V3RowPlan::kMaxLazyOps) {
+        return false;
+    }
+
+    const uint16_t p_slot = find_free_pivot_slot(dec);
+    if (SERVAL_UNLIKELY(p_slot == kInvalidIdx)) {
+        return false;
+    }
+
+    (void)alloc_rhs_ring_slot(dec, p_slot, dec->var_meta[v_new].seq);
+    std::memcpy(rhs_slot_ptr(dec, p_slot), wire_data, dec->coded_bytes);
+
+    uint64_t col_copy_stk[kMaxUWords];
+    uint64_t* const col_copy = acquire_u_scratch(dec, 0u, col_copy_stk, u_words);
+    uint64_t* const vnew_cm = col_mask_ptr(dec, v_new);
+    bool any_elim = false;
+    for (uint32_t ui = 0u; ui < u_words; ++ui) {
+        col_copy[ui] = vnew_cm[ui];
+        if (col_copy[ui] != 0u) any_elim = true;
+        vnew_cm[ui] = 0u;
+    }
+    dec->var_meta[v_new].ref_count = 0u;
+
+    uint64_t maybe_gc_mask_stk[kMaxVWords];
+    uint64_t* const maybe_gc_mask = acquire_v_scratch(dec, 3u, maybe_gc_mask_stk, v_words);
+    bool any_maybe_gc = false;
+
+    const uint8_t up_off = static_cast<uint8_t>(base_ops + down_cnt);
+    uint8_t up_cnt = 0u;
+    if (any_elim) {
+        for (uint32_t ui = 0u; ui < u_words; ++ui) {
+            uint64_t pm = col_copy[ui];
+            const uint32_t p_base = ui << 6u;
+            while (pm != 0u) {
+                const uint32_t p = p_base + ctz64_baseline(pm);
+                pm &= (pm - 1ULL);
+                uint32_t* const prow = rref_row_ptr(dec, p);
+                uint64_t* const prmask = row_mask_ptr(dec, p);
+                const uint32_t fac = prow[v_new];
+                prow[v_new] = 0u;
+                bit_clear(prmask, v_new);
+                --dec->piv_meta[p].free_nnz;
+
+                plan.lazy_rhs_ops[up_off + up_cnt] = V3RowPlan::LazyRhsOp{fac, static_cast<uint16_t>(p), 0u};
+                ++up_cnt;
+
+                const Gf32MulPrecomp mul_fac(fac, tbl);
+                for (uint32_t wi = 0u; wi < v_words; ++wi) {
+                    uint64_t ow = other_mask[wi];
+                    const uint32_t v_base = wi << 6u;
+                    while (ow != 0u) {
+                        const uint32_t wv = v_base + ctz64_baseline(ow);
+                        ow &= (ow - 1ULL);
+                        const uint32_t delta = mul_fac.mul(work_row[wv]);
+                        const uint32_t old_v = prow[wv];
+                        const uint32_t new_v = old_v ^ delta;
+                        prow[wv] = new_v;
+                        if (old_v == 0u && new_v != 0u) {
+                            bit_set(prmask, wv);
+                            ++dec->piv_meta[p].free_nnz;
+                            bit_set(col_mask_ptr(dec, wv), p);
+                            ++dec->var_meta[wv].ref_count;
+                        } else if (old_v != 0u && new_v == 0u) {
+                            bit_clear(prmask, wv);
+                            --dec->piv_meta[p].free_nnz;
+                            bit_clear(col_mask_ptr(dec, wv), p);
+                            --dec->var_meta[wv].ref_count;
+                            if (dec->var_meta[wv].ref_count == 0u) {
+                                bit_set(maybe_gc_mask, wv);
+                                any_maybe_gc = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint32_t* const new_row = rref_row_ptr(dec, p_slot);
+    uint64_t* const new_rmask = row_mask_ptr(dec, p_slot);
+    new_row[v_new] = 1u;
+    for (uint32_t wi = 0u; wi < v_words; ++wi) {
+        uint64_t ow = other_mask[wi];
+        new_rmask[wi] = ow;
+        const uint32_t v_base = wi << 6u;
+        while (ow != 0u) {
+            const uint32_t wv = v_base + ctz64_baseline(ow);
+            ow &= (ow - 1ULL);
+            new_row[wv] = work_row[wv];
+            bit_set(col_mask_ptr(dec, wv), p_slot);
+            ++dec->var_meta[wv].ref_count;
+        }
+    }
+    dec->piv_meta[p_slot].valid = 1u;
+    dec->piv_meta[p_slot].pinned_delivery = 0u;
+    dec->piv_meta[p_slot].piv_var = v_new;
+    dec->piv_meta[p_slot].piv_seq = dec->var_meta[v_new].seq;
+    dec->piv_meta[p_slot].free_nnz = static_cast<uint16_t>(nnz_free - 1u);
+    dec->var_meta[v_new].state = static_cast<uint8_t>(VarState::Pivot);
+    dec->var_meta[v_new].piv_row = p_slot;
+    bit_set(dec->active_piv_mask, p_slot);
+    bit_clear(dec->free_piv_mask, p_slot);
+    const uint16_t need_uw = static_cast<uint16_t>((p_slot >> 6u) + 1u);
+    if (need_uw > dec->u_hi_words) {
+        dec->u_hi_words = need_uw;
+    }
+    ++dec->active_pivots;
+
+    if (any_maybe_gc) {
+        for (uint32_t wi = 0u; wi < v_words; ++wi) {
+            uint64_t gw = maybe_gc_mask[wi];
+            const uint32_t base = wi << 6u;
+            while (gw != 0u) {
+                const uint32_t wv = base + ctz64_baseline(gw);
+                gw &= (gw - 1ULL);
+                if (dec->var_meta[wv].state == static_cast<uint8_t>(VarState::Free) &&
+                    dec->var_meta[wv].ref_count == 0u) {
+                    free_var_slot(dec, static_cast<uint16_t>(wv));
+                }
+            }
+        }
+    }
+
+    const uint32_t idx = dec->lazy_rhs_count++;
+    plan.lazy_rhs_items[idx] = V3RowPlan::LazyRhsItem{
+        repair_ord, win_start, win_end, inv_piv, p_slot,
+        static_cast<uint8_t>(base_ops), down_cnt, up_off, up_cnt, 0u};
+    plan.n_lazy_ops = static_cast<uint16_t>(up_off + up_cnt);
+    if (idx == 0u || win_start < plan.lazy_min_win_start) plan.lazy_min_win_start = win_start;
+    if (idx == 0u || win_end > plan.lazy_max_win_end) plan.lazy_max_win_end = win_end;
+    return true;
+}
+
+SERVAL_M2_SCALAR_COMPACT void cancel_known_cauchy_window(M2Decoder* dec,
                                 uint32_t cauchy_k,
                                 uint64_t win_start,
                                 uint64_t win_end,
@@ -4001,9 +4661,9 @@ SERVAL_NOINLINE void cancel_known_cauchy_window(M2Decoder* dec,
     flush_batch();
 }
 
-uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
+SERVAL_M2_SCALAR_COMPACT uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
 
-[[nodiscard]] SERVAL_NOINLINE bool validate_reduced_candidates_framing(
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT bool validate_reduced_candidates_framing(
     M2Decoder* dec,
     const uint32_t* red_row,
     const uint64_t* red_mask,
@@ -4018,6 +4678,9 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
     }
     if (dec->exact_fixed_framing && out_has_live_prop_match == nullptr) {
         return true;
+    }
+    if (dec->lazy_rhs_count > 0u) {
+        flush_lazy_rhs_batch(dec);
     }
     if (dec->panel_count > 0u) {
         flush_m2_panel(dec);
@@ -4128,7 +4791,7 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
     return true;
 }
 
-[[nodiscard]] SERVAL_NOINLINE serval_status_t prevalidate_repair_before_expiry(
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT serval_status_t prevalidate_repair_before_expiry(
     M2Decoder* dec,
     bool is_cauchy,
     uint32_t cauchy_k,
@@ -4209,6 +4872,9 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         return SERVAL_STATUS_OK;
     }
 
+    if (dec->lazy_rhs_count > 0u) {
+        flush_lazy_rhs_batch(dec);
+    }
     if (dec->panel_count > 0u) {
         flush_m2_panel(dec);
     }
@@ -4377,6 +5043,17 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
     const bool is_cauchy = (repair_ord >> 63u) != 0u;
     const uint32_t cauchy_k = static_cast<uint32_t>(repair_ord & 0x7FFFFFFFu);
     const bool can_diff = (!is_cauchy && dec->has_r4_profile) && dec->cache_valid;
+#if defined(__GNUC__) || defined(__clang__)
+    if (!is_cauchy && dec->dispatch_isa == StreamIsa::Avx512Gfni && dec->cache_data != nullptr) {
+        const size_t Spf = dec->coded_bytes;
+        if (wire_data != nullptr) {
+            __builtin_prefetch(wire_data, 0, 3);
+            if (Spf > 512u) __builtin_prefetch(wire_data + 512u, 0, 3);
+            if (Spf > 1024u) __builtin_prefetch(wire_data + 1024u, 0, 3);
+        }
+
+    }
+#endif
     const uint32_t ring_cap = dec->ring_cap;
     const uint32_t v_max = dec->v_max;
     const uint64_t eff_high_end = (!dec->has_any_event || win_end > dec->high_end) ? win_end : dec->high_end;
@@ -4608,23 +5285,150 @@ uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept;
         return SERVAL_STATUS_CAPACITY_EXCEEDED;
     }
 
+    if (!is_cauchy && dec->exact_fixed_framing && expirable_vars == 0u &&
+        total_unknowns >= 2u && dec->delivery_count == 0u &&
+        dec->crt.tier == 1u && m2_tier1_is_cold_sfu()) {
+        if (!dec->row_plan->lazy_all3_crt && m2_tier1_is_multistream() &&
+            (!can_diff || dec->cache_count == 0u)) {
+            dec->row_plan->lazy_all3_crt = true;
+            dec->crt_cache_valid = false;
+        }
+        V3RowPlan& lplan = *dec->row_plan;
+        v3_make_row_coeffs(dec->crt, dec->opts.code_seed, dec->opts.session_epoch,
+                           repair_ord, *dec->gf16_tbl, lplan);
+        uint32_t* const l_in_row = dec->scalar_scratch;
+        uint32_t* const l_added_vars = dec->scalar_scratch + 3u * v_max;
+        uint32_t l_added_count = 0u;
+        uint64_t l_in_mask_stk[kMaxVWords];
+        uint64_t* const l_in_mask = acquire_v_scratch(dec, 0u, l_in_mask_stk);
+        V3WindowCoeffCursor l_cur{};
+        l_cur.init(dec->crt, lplan, *dec->gf16_tbl, win_start);
+        bool var_alloc_fail = false;
+        for (uint32_t k = 0u; k < total_unknowns; ++k) {
+            const uint32_t mp = miss_packed[k];
+            const uint32_t off = mp & 0xFFFFu;
+            const uint64_t s_unk = win_start + static_cast<uint64_t>(off);
+            uint16_t v = static_cast<uint16_t>(mp >> 16u);
+            if (v == kInvalidIdx) {
+                v = alloc_free_var(dec, s_unk);
+                if (v == kInvalidIdx) {
+                    for (uint32_t i = 0u; i < l_added_count; ++i) {
+                        free_var_slot(dec, static_cast<uint16_t>(l_added_vars[i]));
+                    }
+                    var_alloc_fail = true;
+                    break;
+                }
+                l_added_vars[l_added_count++] = v;
+            }
+            const uint32_t coeff = static_cast<uint32_t>(l_cur.eval_offset(off));
+            if (coeff != 0u) {
+                l_in_row[v] = coeff;
+                bit_set(l_in_mask, v);
+            }
+        }
+        if (SERVAL_UNLIKELY(var_alloc_fail)) {
+            return SERVAL_STATUS_CAPACITY_EXCEEDED;
+        }
+        if (try_defer_lazy_rhs_insert(dec, repair_ord, win_start, win_end, wire_data, l_in_row, l_in_mask)) {
+            for (uint32_t i = 0u; i < l_added_count; ++i) {
+                const uint16_t av = static_cast<uint16_t>(l_added_vars[i]);
+                if (dec->var_meta[av].state == static_cast<uint8_t>(VarState::Free) &&
+                    dec->var_meta[av].ref_count == 0u) {
+                    free_var_slot(dec, av);
+                }
+            }
+            if (is_backward && !from_deferred) {
+                ++dec->stats.backward_endpoints;
+            }
+            if (!dec->has_any_event || win_end > dec->high_end) {
+                dec->has_any_event = true;
+                dec->high_end = win_end;
+            }
+            if (dec->delivery_count == 0u) {
+                (void)m2_decoder_project_expired(dec);
+            }
+            return SERVAL_STATUS_OK;
+        }
+        if (dec->lazy_rhs_count > 0u) {
+            flush_lazy_rhs_batch(dec);
+        }
+        uint8_t* const c_rhs = scratch_slot_ptr(dec, 0u);
+        eval_r4_window_sum_fresh(dec, repair_ord, wire_data, win_start, win_end,
+                                 /*zero_unknowns=*/false, /*need_row_coeffs=*/false, c_rhs);
+        const serval_status_t cst =
+            insert_reduced_equation_tx(dec, l_in_row, l_in_mask, c_rhs, /*already_reduced=*/false, false);
+        if (cst != SERVAL_STATUS_OK) {
+            for (uint32_t i = 0u; i < l_added_count; ++i) {
+                free_var_slot(dec, static_cast<uint16_t>(l_added_vars[i]));
+            }
+            if (cst == SERVAL_STATUS_DEPENDENT_REPAIR) {
+                if (is_backward && !from_deferred) ++dec->stats.backward_endpoints;
+                if (!dec->has_any_event || win_end > dec->high_end) {
+                    dec->has_any_event = true;
+                    dec->high_end = win_end;
+                }
+            }
+            return cst;
+        }
+        for (uint32_t i = 0u; i < l_added_count; ++i) {
+            const uint16_t av = static_cast<uint16_t>(l_added_vars[i]);
+            if (dec->var_meta[av].state == static_cast<uint8_t>(VarState::Free) &&
+                dec->var_meta[av].ref_count == 0u) {
+                free_var_slot(dec, av);
+            }
+        }
+        if (is_backward && !from_deferred) ++dec->stats.backward_endpoints;
+        if (!dec->has_any_event || win_end > dec->high_end) {
+            dec->has_any_event = true;
+            dec->high_end = win_end;
+        }
+        if (dec->delivery_count == 0u) {
+            (void)m2_decoder_project_expired(dec);
+        }
+        return SERVAL_STATUS_OK;
+    }
+
     uint8_t* in_rhs = scratch_slot_ptr(dec, 0u);
     uint32_t fast_1unk_coeff = 0u;
     bool have_fast_1unk_coeff = false;
+    bool flushed_non_lazy = false;
+    if (SERVAL_UNLIKELY(dec->lazy_rhs_count > 0u)) {
+        flush_lazy_rhs_batch(dec);
+        flushed_non_lazy = true;
+    }
 
     if (SERVAL_UNLIKELY(is_cauchy)) {
         std::memcpy(in_rhs, wire_data, dec->coded_bytes);
         if (known_in_win > 0u) {
             cancel_known_cauchy_window(dec, cauchy_k, win_start, win_end, bits_valid, in_rhs);
         }
+    } else if (SERVAL_UNLIKELY(flushed_non_lazy)) {
+        eval_r4_window_sum_fresh(dec, repair_ord, wire_data, win_start, win_end,
+                                 total_unknowns == 0u, /*need_row_coeffs=*/(total_unknowns >= 1u), in_rhs);
     } else {
+#if defined(__GNUC__) || defined(__clang__)
+        if (dec->dispatch_isa == StreamIsa::Avx512Gfni && dec->cache_data != nullptr) {
+            const size_t Spf = dec->coded_bytes;
+            const uint8_t* const mb = dec->cache_data;
+            for (uint32_t mj = 0u; mj < 4u; ++mj) {
+                const uint8_t* const mp = mb + static_cast<size_t>(mj) * Spf;
+                __builtin_prefetch(mp, 0, 3);
+                if (Spf > 512u) __builtin_prefetch(mp + 512u, 0, 3);
+                if (Spf > 1024u) __builtin_prefetch(mp + 1024u, 0, 3);
+            }
+        }
+#endif
         V3RowPlan& plan = *dec->row_plan;
         const uint32_t diff_rem =
             (can_diff && dec->cache_count >= overlap_present) ? (dec->cache_count - overlap_present) : 0u;
         const uint32_t diff_ops = diff_rem + add_needed;
+        if (SERVAL_UNLIKELY(dec->crt.tier == 1u && !can_diff && !plan.lazy_all3_crt && m2_tier1_is_multistream())) {
+            dec->row_plan->lazy_all3_crt = true;
+            dec->crt_cache_valid = false;
+        }
         const uint32_t direct_cap = (dec->crt.tier == 0u) ? 22u : 44u;
         const bool use_direct =
-            (!can_diff && known_in_win <= direct_cap) ||
+            ((!can_diff || (dec->cache_count == 0u && plan.lazy_all3_crt)) && known_in_win <= direct_cap) ||
             (can_diff && dec->cache_count > 0u && known_in_win <= 10u && diff_ops >= known_in_win);
         bool has_row_coeffs = false;
         if (!use_direct && total_unknowns == 0u) {
@@ -4912,7 +5716,7 @@ inline void inc_sat_u32(uint32_t& x) noexcept {
     }
 }
 
-[[nodiscard]] SERVAL_NOINLINE serval_status_t replay_deferred_repairs(
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT serval_status_t replay_deferred_repairs(
     M2Decoder* dec,
     uint64_t arrived_src_seq = std::numeric_limits<uint64_t>::max()) noexcept {
     if (dec->deferred_count == 0u || dec->delivery_count > 0u) {
@@ -5188,7 +5992,7 @@ uint64_t m2_decoder_high_end(const M2Decoder* dec) noexcept {
 
 namespace {
 
-[[nodiscard]] SERVAL_NOINLINE_NOVEC bool prevalidate_late_source_varlen(
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT bool prevalidate_late_source_varlen(
     M2Decoder* dec,
     const uint64_t* cm,
     uint32_t uw_late,
@@ -5245,11 +6049,14 @@ namespace {
     return true;
 }
 
-[[nodiscard]] SERVAL_NOINLINE serval_status_t handle_late_source_var(
+[[nodiscard]] SERVAL_M2_SCALAR_COMPACT serval_status_t handle_late_source_var(
     M2Decoder* dec,
     uint64_t seq,
     const uint8_t* data,
     uint16_t v) noexcept {
+    if (SERVAL_UNLIKELY(dec->lazy_rhs_count > 0u)) {
+        flush_lazy_rhs_batch(dec);
+    }
     if (SERVAL_UNLIKELY(dec->panel_count > 0u)) {
         flush_m2_panel(dec);
     }
@@ -5466,6 +6273,13 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
         }
     }
 
+    if (SERVAL_UNLIKELY(dec->lazy_rhs_count > 0u)) {
+        const V3RowPlan& lp = *dec->row_plan;
+        if (seq < lp.lazy_max_win_end ||
+            seq >= lp.lazy_min_win_start + static_cast<uint64_t>(dec->ring_cap - 16u)) {
+            flush_lazy_rhs_batch(dec);
+        }
+    }
     uint32_t rslot = 0u;
     if (ring_has_seq(dec, seq, rslot)) {
         if (std::memcmp(ring_slot_ptr(dec, rslot), data, dec->coded_bytes) == 0) {
@@ -5635,7 +6449,10 @@ serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
 
     if (SERVAL_LIKELY((dec->delivery_count |
                        static_cast<uint16_t>(dec->pending_replay_inconsistent) |
-                       static_cast<uint16_t>(dec->deferred_replay_pending)) == 0u)) {
+                       static_cast<uint16_t>(dec->deferred_replay_pending)) == 0u &&
+                      (dec->lazy_rhs_count == 0u ||
+                       (seq >= dec->row_plan->lazy_max_win_end &&
+                        seq < dec->row_plan->lazy_min_win_start + static_cast<uint64_t>(dec->ring_cap - 16u))))) {
         uint32_t rslot = 0u;
         const uint64_t cur_high = dec->high_end;
         if (SERVAL_LIKELY(!ring_has_seq(dec, seq, rslot) &&
@@ -5993,13 +6810,16 @@ M2DecStats m2_decoder_stats(const M2Decoder* dec) noexcept {
 
 namespace {
 
-uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept {
+SERVAL_M2_SCALAR_COMPACT uint32_t project_expired_below(M2Decoder* dec, uint64_t expire_floor) noexcept {
     if (dec == nullptr || dec->magic != kM2DecMagic ||
         !dec->has_any_event || dec->active_vars == 0u || expire_floor == 0u) {
         return 0u;
     }
     if (dec->min_active_seq_valid && dec->min_active_var_seq >= expire_floor) {
         return 0u;
+    }
+    if (dec->lazy_rhs_count > 0u) {
+        flush_lazy_rhs_batch(dec);
     }
     if (dec->panel_count > 0u) {
         flush_m2_panel(dec);
@@ -6247,7 +7067,7 @@ uint32_t m2_decoder_project_expired(M2Decoder* dec) noexcept {
     return project_expired_below(dec, dec->high_end - floor_span);
 }
 
-SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
+SERVAL_M2_SCALAR_COMPACT bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
                                                  const serval_span_t* repairs,
                                                  size_t count,
                                                  bool has_any_seen,
@@ -6258,7 +7078,7 @@ SERVAL_NOINLINE bool m2_decoder_try_cauchy_batch(M2Decoder* dec,
     if (dec == nullptr || dec->magic != kM2DecMagic || repairs == nullptr ||
         count < 32u || count > dec->u_cap || count > dec->v_max ||
         dec->delivery_count != 0u || dec->active_pivots != 0u || dec->active_vars != 0u ||
-        dec->deferred_count != 0u || dec->pending_replay_inconsistent || dec->panel_count != 0u) {
+        dec->deferred_count != 0u || dec->pending_replay_inconsistent || dec->panel_count != 0u || dec->lazy_rhs_count != 0u) {
         return false;
     }
     const size_t S = dec->coded_bytes;

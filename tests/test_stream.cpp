@@ -2432,14 +2432,14 @@ void test_wave4_r2_engine_regressions() {
         p8.window_packets = 200u;
         serval_decoder_limits_t l8{};
         serval_decoder_limits_default(&l8);
-        l8.pending_repairs = 24u;
-        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_INVALID);
-        l8.pending_repairs = 16u;  // 200 + 32 = 232 <= 240 -> OK!
-        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_8);
+        l8.pending_repairs = 64u;
+        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_8 && pl8.pending_repairs == 0u);
+        l8.pending_repairs = 16u;
+        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_8 && pl8.pending_repairs == 0u);
 
         p8.mode = SERVAL_MODE_PRIORITY;
-        l8.pending_repairs = 24u;
-        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_16);
+        l8.pending_repairs = 64u;
+        CHECK(serval_plan(&p8, &l8, &pl8) == SERVAL_OK && pl8.resolved_mode == SERVAL_MODE_PRIORITY_16 && pl8.pending_repairs == 0u);
 
         // E-04 & E-13: Mixed explicit SERVAL_TAIL + automatic GF(2^8)->GF(2^32) promotion share canonical 0..65535 ordinals
         //              (recovering a full 16-packet window), and the 65,537th promoted repair returns SERVAL_EXHAUSTED!
