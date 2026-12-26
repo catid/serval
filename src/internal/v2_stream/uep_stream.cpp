@@ -3775,10 +3775,13 @@ void repivot_row_to_col(UepDecoder* dec, uint32_t pr, uint32_t nl) noexcept {
 
 #if defined(__clang__)
 #define SERVAL_UEP_NOVEC __attribute__((noinline))
+#define SERVAL_UEP_HOT_ALIGN64 __attribute__((aligned(64)))
 #elif defined(__GNUC__)
 #define SERVAL_UEP_NOVEC __attribute__((noinline, optimize("no-tree-vectorize")))
+#define SERVAL_UEP_HOT_ALIGN64 __attribute__((aligned(64)))
 #else
 #define SERVAL_UEP_NOVEC
+#define SERVAL_UEP_HOT_ALIGN64
 #endif
 
 SERVAL_UEP_NOVEC void project_expired_vars(UepDecoder* dec,
@@ -4307,7 +4310,7 @@ void uep_decoder_destroy(UepDecoder* dec) noexcept {
     }
 }
 
-SERVAL_UEP_NOVEC serval_status_t uep_decoder_add_repair(UepDecoder* dec,
+SERVAL_UEP_NOVEC SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_add_repair(UepDecoder* dec,
                                        uint64_t repair_ord,
                                        uint64_t newest_seq,
                                        const uint8_t* wire_data,
@@ -5528,7 +5531,7 @@ SERVAL_FORCE_INLINE serval_status_t uep_encoder_add_source_impl(UepEncoder* enc,
 
 }  // namespace
 
-serval_status_t uep_encoder_add_source(UepEncoder* enc,
+SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_encoder_add_source(UepEncoder* enc,
                                        uint64_t seq,
                                        serval_uep_tier_t tier,
                                        const uint8_t* data,
@@ -5537,7 +5540,7 @@ serval_status_t uep_encoder_add_source(UepEncoder* enc,
     return uep_encoder_add_source_impl(enc, seq, tier, data, data_bytes, prevalidated);
 }
 
-serval_status_t uep_decoder_add_source(UepDecoder* dec,
+SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_add_source(UepDecoder* dec,
                                        uint64_t seq,
                                        serval_uep_tier_t tier,
                                        const uint8_t* data,
@@ -5666,7 +5669,7 @@ serval_status_t uep_decoder_add_source(UepDecoder* dec,
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
+SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_pop_recovered(UepDecoder* dec,
                                           uint64_t* out_seq,
                                           serval_uep_tier_t* out_tier,
                                           uint8_t* out_data,
@@ -5816,7 +5819,7 @@ serval_status_t uep_decoder_peek_recovered(const UepDecoder* dec,
     return SERVAL_STATUS_NEED_MORE_PACKETS;
 }
 
-serval_status_t uep_decoder_add_repair_wire(UepDecoder* dec,
+SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_add_repair_wire(UepDecoder* dec,
                                             const uint8_t* wire_data,
                                             size_t wire_bytes) noexcept {
     if (dec == nullptr || dec->magic != kUepDecMagicTag || wire_data == nullptr) {

@@ -584,6 +584,12 @@ SERVAL_NOINLINE serval_status_t drain_recovered_to_callback(serval_decoder_t* de
 
 }  // namespace
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SERVAL_C_HOT_ALIGN64 __attribute__((aligned(64)))
+#else
+#define SERVAL_C_HOT_ALIGN64
+#endif
+
 extern "C" {
 
 // ============================================================================
@@ -840,7 +846,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_reset(
     return st;
 }
 
-SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
+SERVAL_C_HOT_ALIGN64 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
     serval_encoder_t* enc,
     const uint8_t* data,
     size_t bytes,
@@ -938,7 +944,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_encoder_add_source(
     return st;
 }
 
-SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
+SERVAL_C_HOT_ALIGN64 SERVAL_API serval_status_t SERVAL_CALL serval_encoder_emit_repair(
     serval_encoder_t* enc,
     const serval_request_t* request,
     uint8_t* dst,
@@ -1532,7 +1538,7 @@ SERVAL_NOINLINE serval_status_t decoder_add_source_slow(
 
 }  // namespace
 
-SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
+SERVAL_C_HOT_ALIGN64 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_source(
     serval_decoder_t* dec,
     uint64_t seq,
     const uint8_t* data,
@@ -1708,7 +1714,7 @@ SERVAL_NOINLINE serval_status_t decoder_add_repair_slow(
 
 }  // namespace
 
-SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
+SERVAL_C_HOT_ALIGN64 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_add_repair(
     serval_decoder_t* dec,
     const uint8_t* wire,
     size_t bytes) {
@@ -1945,7 +1951,7 @@ SERVAL_API serval_status_t SERVAL_CALL serval_decoder_peek_recovered(
     return uep_decoder_peek_recovered(dec->uep, out_packet);
 }
 
-SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
+SERVAL_C_HOT_ALIGN64 SERVAL_API serval_status_t SERVAL_CALL serval_decoder_pop_recovered(
     serval_decoder_t* dec,
     uint8_t* dst,
     size_t capacity,

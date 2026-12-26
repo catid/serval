@@ -502,6 +502,12 @@ static SERVAL_NOINLINE void avx512_gfni_scale_gf32_general(uint8_t* dst,
 
 namespace serval::v2::stream {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SERVAL_TINY512_ALIGN64 __attribute__((aligned(64)))
+#else
+#define SERVAL_TINY512_ALIGN64
+#endif
+
 // ============================================================================
 // 1. T32 (64B GF(2^32)) & T64 (64B GF(2^64)) Leaves (0 ZMM Spills!)
 // ============================================================================
@@ -749,7 +755,7 @@ static SERVAL_NOINLINE void stream_dot_gf16_1dst_avx512_gfni_tile(uint8_t* dst,
     }
 }
 
-void tiny_scale_gf32_64b_avx512_gfni(uint8_t* dst,
+SERVAL_TINY512_ALIGN64 void tiny_scale_gf32_64b_avx512_gfni(uint8_t* dst,
                                      const uint8_t* src,
                                      uint32_t c32,
                                      bool accumulate) noexcept {
@@ -789,7 +795,7 @@ void tiny_scale_gf32_64b_avx512_gfni(uint8_t* dst,
 }
 
 
-void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
+SERVAL_TINY512_ALIGN64 void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
                                    const uint8_t* const* srcs,
                                    const uint32_t* coeffs,
                                    uint32_t cnt,
@@ -838,7 +844,7 @@ void tiny_dot_gf32_64b_avx512_gfni(uint8_t* dst,
     avx512_gfni_finish_gf32_64b(dst, p0, p1, q0, q1, r0, r1, accumulate);
 }
 
-void tiny_dot_gf32_64b_indexed_avx512_gfni(uint8_t* dst,
+SERVAL_TINY512_ALIGN64 void tiny_dot_gf32_64b_indexed_avx512_gfni(uint8_t* dst,
                                            const uint8_t* const* srcs,
                                            const uint8_t* z_idx,
                                            uint32_t cnt,

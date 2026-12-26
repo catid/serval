@@ -14,6 +14,12 @@
 
 namespace serval::v2::stream {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SERVAL_T32_HOT_ALIGN64 __attribute__((aligned(64)))
+#else
+#define SERVAL_T32_HOT_ALIGN64
+#endif
+
 namespace {
 
 template <typename T>
@@ -1055,7 +1061,7 @@ void harvest_and_publish_joint(T32Decoder* dec, bool defensive_check = false) no
 }
 
 // Forward declaration for deferred replay.
-serval_status_t ingest_t32_repair_core(T32Decoder* dec,
+SERVAL_T32_HOT_ALIGN64 serval_status_t ingest_t32_repair_core(T32Decoder* dec,
                                        uint64_t repair_ord,
                                        uint64_t newest_seq,
                                        const uint8_t body[64],
@@ -1402,7 +1408,7 @@ inline void record_t32_endpoint_label(T32Decoder* dec,
     ++dec->stats.labels_used;
 }
 
-serval_status_t ingest_t32_repair_core(T32Decoder* dec,
+SERVAL_T32_HOT_ALIGN64 serval_status_t ingest_t32_repair_core(T32Decoder* dec,
                                        uint64_t repair_ord,
                                        uint64_t newest_seq,
                                        const uint8_t body[64],
@@ -2565,7 +2571,7 @@ void t32_encoder_destroy(T32Encoder* enc) noexcept {
     enc->workspace_bytes = 0u;
 }
 
-serval_status_t t32_encoder_add_source(T32Encoder* enc,
+SERVAL_T32_HOT_ALIGN64 serval_status_t t32_encoder_add_source(T32Encoder* enc,
                                        uint64_t seq,
                                        const uint8_t* data,
                                        size_t data_bytes,
@@ -2622,7 +2628,7 @@ serval_status_t t32_encoder_add_source(T32Encoder* enc,
 
 namespace {
 
-serval_status_t t32_encoder_emit_repair_core(T32Encoder* enc,
+SERVAL_T32_HOT_ALIGN64 serval_status_t t32_encoder_emit_repair_core(T32Encoder* enc,
                                              uint64_t repair_ord,
                                              uint8_t* out_wire,
                                              size_t out_cap,
@@ -2897,7 +2903,7 @@ void t32_decoder_destroy(T32Decoder* dec) noexcept {
     dec->workspace_bytes = 0u;
 }
 
-serval_status_t t32_decoder_add_source(T32Decoder* dec,
+SERVAL_T32_HOT_ALIGN64 serval_status_t t32_decoder_add_source(T32Decoder* dec,
                                        uint64_t seq,
                                        const uint8_t* data,
                                        size_t data_bytes) noexcept {
@@ -3338,7 +3344,7 @@ SERVAL_FORCE_INLINE serval_status_t t32_decoder_add_repair_wire_impl(T32Decoder*
 
 }  // namespace
 
-serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
+SERVAL_T32_HOT_ALIGN64 serval_status_t t32_decoder_add_repair_wire(T32Decoder* dec,
                                             uint64_t newest_seq,
                                             const uint8_t* wire_data,
                                             size_t wire_bytes,
@@ -3358,7 +3364,7 @@ serval_status_t t32_decoder_flush(T32Decoder* dec) noexcept {
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
+SERVAL_T32_HOT_ALIGN64 serval_status_t t32_decoder_pop_recovered(T32Decoder* dec,
                                           uint64_t* out_seq,
                                           serval_uep_tier_t* out_tier,
                                           uint8_t* out_data,

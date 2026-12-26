@@ -410,7 +410,7 @@ struct alignas(64) M2Decoder {
     bool has_any_event = false;
     StreamIsa dispatch_isa = StreamIsa::Scalar;
     uint8_t frozen_streak = 0u;
-    uint8_t pad_cl01_[1]{};
+    uint8_t lazy_rhs_count = 0u;
     bool pending_replay_inconsistent = false;
     bool deferred_replay_pending = false;
     bool transient_pinned = false;
@@ -468,7 +468,6 @@ struct alignas(64) M2Decoder {
     bool crt_cache_dirty = false;
     bool exact_fixed_framing = false;
     uint8_t panel_count = 0u;
-    uint8_t lazy_rhs_count = 0u;
     uint16_t u_hi_words = 1u;
     uint16_t v_hi_words = 1u;
 
@@ -511,6 +510,8 @@ struct alignas(64) M2Decoder {
     uint64_t magic = 0u;
     uint16_t panel_pivs[8]{};
 };
+static_assert(offsetof(M2Decoder, lazy_rhs_count) < 128u,
+              "M2Decoder lazy_rhs_count must reside in hot cache lines 0..1");
 static_assert(offsetof(M2Decoder, min_active_seq_valid) < 128u,
               "M2Decoder add_source & pop_packet hot fields must reside in cache lines 0..1");
 static_assert(offsetof(M2Decoder, cache_lo) < 128u,
@@ -1193,12 +1194,14 @@ inline void m2_tier1_dec_live() noexcept {
     while (cur > 0u && !g_live_tier1_decoders.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed)) {}
 }
 inline bool m2_tier1_is_multistream() noexcept { return g_live_tier1_decoders.load(std::memory_order_relaxed) > 36u; }
-inline bool m2_tier1_is_cold_sfu() noexcept { return g_live_tier1_decoders.load(std::memory_order_relaxed) > 16u; }
+inline bool m2_tier1_is_cold_sfu(uint32_t w) noexcept {
+    return (w >= 512u) && (g_live_tier1_decoders.load(std::memory_order_relaxed) > 16u);
+}
 #else
 inline void m2_tier1_inc_live() noexcept {}
 inline void m2_tier1_dec_live() noexcept {}
 inline bool m2_tier1_is_multistream() noexcept { return false; }
-inline bool m2_tier1_is_cold_sfu() noexcept { return false; }
+inline bool m2_tier1_is_cold_sfu(uint32_t) noexcept { return false; }
 #endif
 
 inline void reset_m2_state(M2Decoder* dec, uint64_t new_session_epoch, bool initial_init = true) noexcept {
@@ -1484,10 +1487,13 @@ SERVAL_NOINLINE void unlink_pivot_row(M2Decoder* dec,
 
 #if defined(__GNUC__) && !defined(__clang__)
 #define SERVAL_M2_SCALAR_COMPACT __attribute__((noinline, optimize("Os")))
+#define SERVAL_M2_HOT_ALIGN64 __attribute__((aligned(64)))
 #elif defined(__clang__)
 #define SERVAL_M2_SCALAR_COMPACT __attribute__((noinline, minsize))
+#define SERVAL_M2_HOT_ALIGN64 __attribute__((aligned(64)))
 #else
 #define SERVAL_M2_SCALAR_COMPACT SERVAL_NOINLINE_NOVEC
+#define SERVAL_M2_HOT_ALIGN64
 #endif
 SERVAL_M2_SCALAR_COMPACT void flush_lazy_rhs_batch(M2Decoder* dec) noexcept;
 
@@ -3022,7 +3028,10 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     uint16_t* const g16_c16 = batch.yp;
     uint32_t g16_cnt = 0u;
     const bool is_lazy3 = plan.lazy_all3_crt;
-    const bool wire_in_g16 = is_lazy3 || (dec->dispatch_isa == StreamIsa::Avx512Gfni);
+    const bool wire_in_g16 = is_lazy3 ||
+                             (dec->dispatch_isa == StreamIsa::Avx512Gfni) ||
+                             (dec->dispatch_isa == StreamIsa::Avx2Gfni) ||
+                             (dec->r4.w < 512u && dec->dispatch_isa == StreamIsa::Avx2);
     if (wire_data != nullptr && wire_in_g16) {
         g16_ptrs[g16_cnt] = wire_data;
         g16_c16[g16_cnt] = 1u;
@@ -3160,6 +3169,24 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
         }
     }
 
+    if (ct.tier == 0u && ((plan.wm16[0] | plan.wm16[1] | plan.wm16[2] | plan.wm16[3]) >> 8u) == 0u &&
+        (g16_cnt + n_eval) <= kDiffBatchCap) {
+        for (uint32_t i = 0u; i < n_eval; ++i) {
+            g16_ptrs[g16_cnt] = c_ptrs[i];
+            g16_c16[g16_cnt] = static_cast<uint16_t>(c_coeffs[i]);
+            ++g16_cnt;
+        }
+        uint8_t* const c8_in_place = reinterpret_cast<uint8_t*>(g16_c16);
+        for (uint32_t i = 0u; i < g16_cnt; ++i) {
+            c8_in_place[i] = static_cast<uint8_t>(g16_c16[i]);
+        }
+        if (g16_cnt > 0u) {
+            dispatch_stream_dot_gf8_1dst(dec->dispatch_isa, out_rhs, g16_ptrs, c8_in_place, g16_cnt, S, /*accumulate=*/false);
+        } else {
+            std::memset(out_rhs, 0, S);
+        }
+        return true;
+    }
     if (SERVAL_LIKELY(g16_cnt > 0u)) {
         dispatch_stream_dot_gf16_1dst(dec->dispatch_isa, out_rhs, g16_ptrs, g16_c16, g16_cnt, S, /*accumulate=*/false);
         if (n_eval > 0u) {
@@ -3173,7 +3200,7 @@ SERVAL_NOINLINE_NOVEC bool eval_v3_cache_frozen_diff(M2Decoder* dec,
     return true;
 }
 
-SERVAL_NOINLINE_NOVEC void compute_known_window_sum(M2Decoder* dec,
+inline void compute_known_window_sum(M2Decoder* dec,
                                      const V3RowPlan& plan,
                                      const uint8_t* wire_data,
                                      uint64_t win_start,
@@ -3210,8 +3237,20 @@ SERVAL_NOINLINE_NOVEC void compute_known_window_sum(M2Decoder* dec,
                  dec->dispatch_isa == StreamIsa::Avx2Gfni ||
                  dec->dispatch_isa == StreamIsa::Avx512);
             if (use_cadence) {
-                const bool tier_ok = (dec->crt.tier >= 1u) && !plan.lazy_all3_crt;
                 const bool steady = !(win_start == 0u && dec->cache_lo == 0u);
+                if (dec->crt.tier == 0u && dec->crt.m0 == 7u && !plan.lazy_all3_crt) {
+                    if (dec->dispatch_isa == StreamIsa::Avx2Gfni &&
+                        steady && dec->frozen_streak == 0u && diff_ops <= 22u &&
+                        dec->cache_count > 0u && bits_valid && pre_add_off != nullptr) {
+                        if (eval_v3_cache_frozen_diff(dec, plan, wire_data, win_start, win_end,
+                                                      add_needed, diff_ops, has_row_coeffs, pre_add_off, out_rhs)) {
+                            dec->frozen_streak = 1u;
+                            return;
+                        }
+                    }
+                    dec->frozen_streak = 0u;
+                } else {
+                const bool tier_ok = (dec->r4.w >= 512u) && (dec->crt.tier >= 1u) && !plan.lazy_all3_crt;
                 static constexpr uint8_t cap = 19u;
                 const uint8_t ph = (dec->frozen_streak < cap) ? dec->frozen_streak : 0u;
                 const bool fz_slot = ((UINT32_C(0x00029249) & (UINT32_C(1) << ph)) != 0u);
@@ -3231,6 +3270,7 @@ SERVAL_NOINLINE_NOVEC void compute_known_window_sum(M2Decoder* dec,
                     dec->frozen_streak = (nx >= cap) ? static_cast<uint8_t>(nx - cap) : nx;
                 } else {
                     dec->frozen_streak = 0u;
+                }
                 }
             } else {
                 if (dec->dispatch_isa == StreamIsa::Avx512Gfni && dec->crt.tier == 0u) {
@@ -5287,7 +5327,7 @@ SERVAL_M2_SCALAR_COMPACT uint32_t project_expired_below(M2Decoder* dec, uint64_t
 
     if (!is_cauchy && dec->exact_fixed_framing && expirable_vars == 0u &&
         total_unknowns >= 2u && dec->delivery_count == 0u &&
-        dec->crt.tier == 1u && m2_tier1_is_cold_sfu()) {
+        dec->r4.w >= 512u && dec->crt.tier == 1u && m2_tier1_is_cold_sfu(dec->r4.w)) {
         if (!dec->row_plan->lazy_all3_crt && m2_tier1_is_multistream() &&
             (!can_diff || dec->cache_count == 0u)) {
             dec->row_plan->lazy_all3_crt = true;
@@ -6234,7 +6274,7 @@ serval_status_t m2_pop_packet_slow(
 
 }  // namespace
 
-serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
+SERVAL_M2_HOT_ALIGN64 serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
                                            uint64_t seq,
                                            const uint8_t* data,
                                            bool& out_fast_empty) noexcept {
@@ -6244,6 +6284,7 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
     }
 
     if (SERVAL_UNLIKELY((dec->delivery_count |
+                         static_cast<uint16_t>(dec->lazy_rhs_count) |
                          static_cast<uint16_t>(dec->pending_replay_inconsistent) |
                          static_cast<uint16_t>(dec->deferred_replay_pending)) != 0u)) {
         if (dec->delivery_count > 0u) {
@@ -6271,13 +6312,12 @@ serval_status_t m2_decoder_add_source_fast(M2Decoder* dec,
                 return SERVAL_STATUS_NEED_DRAIN;
             }
         }
-    }
-
-    if (SERVAL_UNLIKELY(dec->lazy_rhs_count > 0u)) {
-        const V3RowPlan& lp = *dec->row_plan;
-        if (seq < lp.lazy_max_win_end ||
-            seq >= lp.lazy_min_win_start + static_cast<uint64_t>(dec->ring_cap - 16u)) {
-            flush_lazy_rhs_batch(dec);
+        if (dec->lazy_rhs_count > 0u) {
+            const V3RowPlan& lp = *dec->row_plan;
+            if (seq < lp.lazy_max_win_end ||
+                seq >= lp.lazy_min_win_start + static_cast<uint64_t>(dec->ring_cap - 16u)) {
+                flush_lazy_rhs_batch(dec);
+            }
         }
     }
     uint32_t rslot = 0u;
@@ -6379,7 +6419,7 @@ serval_status_t m2_decoder_add_repair(M2Decoder* dec,
     return m2_decoder_add_repair_fast_fixed(dec, repair_ord, newest_seq, wire_data, ignored_empty);
 }
 
-serval_status_t m2_decoder_add_repair_fast_fixed(M2Decoder* dec,
+SERVAL_M2_HOT_ALIGN64 serval_status_t m2_decoder_add_repair_fast_fixed(M2Decoder* dec,
                                                  uint64_t repair_ord,
                                                  uint64_t newest_seq,
                                                  const uint8_t* wire_data,
@@ -6424,7 +6464,7 @@ serval_status_t m2_decoder_add_repair_fast_fixed(M2Decoder* dec,
 }
 
 
-serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
+SERVAL_M2_HOT_ALIGN64 serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
                                              uint64_t seq,
                                              const uint8_t* raw_data,
                                              size_t raw_bytes,
@@ -6448,11 +6488,9 @@ serval_status_t m2_decoder_add_source_framed(M2Decoder* dec,
     }
 
     if (SERVAL_LIKELY((dec->delivery_count |
+                       static_cast<uint16_t>(dec->lazy_rhs_count) |
                        static_cast<uint16_t>(dec->pending_replay_inconsistent) |
-                       static_cast<uint16_t>(dec->deferred_replay_pending)) == 0u &&
-                      (dec->lazy_rhs_count == 0u ||
-                       (seq >= dec->row_plan->lazy_max_win_end &&
-                        seq < dec->row_plan->lazy_min_win_start + static_cast<uint64_t>(dec->ring_cap - 16u))))) {
+                       static_cast<uint16_t>(dec->deferred_replay_pending)) == 0u)) {
         uint32_t rslot = 0u;
         const uint64_t cur_high = dec->high_end;
         if (SERVAL_LIKELY(!ring_has_seq(dec, seq, rslot) &&
@@ -6634,7 +6672,7 @@ serval_status_t m2_decoder_take_pending_error(M2Decoder* dec,
     return SERVAL_STATUS_OK;
 }
 
-serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
+SERVAL_M2_HOT_ALIGN64 serval_status_t m2_decoder_pop_recovered(M2Decoder* dec,
                                          uint64_t* out_seq,
                                          serval_uep_tier_t* out_tier,
                                          uint8_t* out_data,
