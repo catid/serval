@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620" width="1000" height="620"
+     role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">How T32 distinguishes two bytes from 64</title>
+  <desc id="desc">The two source bodies are identical. The short packet has data 41 00, a 01 marker, 61 padding zeros and flag zero. The full packet has the same 64 bytes as data and flag one. The repair header is 80 02. The first coded body byte is 5c and the final byte is 54.</desc>
+  <rect x="0" y="0" width="1000" height="620" fill="#FFFFFF"/>
+  <rect x="2" y="2" width="996" height="616" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <text x="30" y="43" font-size="23" font-weight="bold" fill="#0F172A">Same body bytes, different lengths</text>
+  <text x="968" y="42" text-anchor="end" font-size="17" font-weight="bold" fill="#115E59">Tiny   /   T32</text>
+
+  <!-- Source framing before multiplication -->
+  <g>
+    <rect x="24" y="66" width="952" height="181" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="44" y="98" font-size="17" font-weight="bold" fill="#0F172A">Body offsets</text>
+    <text x="280" y="98" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">0</text>
+    <text x="370" y="98" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">1</text>
+    <text x="485" y="98" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">2</text>
+    <text x="684" y="98" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">3–63</text>
+    <text x="897" y="98" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">Full flag</text>
+    <path d="M836 82V230" fill="none" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="44" y="146" font-size="18" font-weight="bold" fill="#0F172A">Short (2 bytes)</text>
+    <rect x="240" y="117" width="80" height="46" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="280" y="146" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">41</text>
+    <rect x="330" y="117" width="80" height="46" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="370" y="146" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">00</text>
+    <rect x="420" y="117" width="130" height="46" rx="6" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+    <text x="485" y="146" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#92400E">01</text>
+    <rect x="560" y="117" width="248" height="46" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="684" y="146" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#475569">61 zeros</text>
+    <rect x="855" y="117" width="84" height="46" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="897" y="146" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">0</text>
+    <text x="44" y="208" font-size="18" font-weight="bold" fill="#0F172A">Full (64 bytes)</text>
+    <rect x="240" y="179" width="80" height="46" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="280" y="208" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">41</text>
+    <rect x="330" y="179" width="80" height="46" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="370" y="208" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">00</text>
+    <rect x="420" y="179" width="130" height="46" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="485" y="208" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">01</text>
+    <rect x="560" y="179" width="248" height="46" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="684" y="208" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">61 zeros</text>
+    <rect x="855" y="179" width="84" height="46" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="897" y="208" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">1</text>
+    <rect x="245" y="261" width="17" height="17" rx="4" fill="#99F6E4" stroke="#115E59" stroke-width="1"/>
+    <text x="271" y="276" font-size="16" fill="#115E59">Payload</text>
+    <rect x="439" y="261" width="17" height="17" rx="4" fill="#FDE68A" stroke="#92400E" stroke-width="1"/>
+    <text x="465" y="276" font-size="16" fill="#92400E">End marker</text>
+    <rect x="649" y="261" width="17" height="17" rx="4" fill="#CBD5E1" stroke="#475569" stroke-width="1"/>
+    <text x="675" y="276" font-size="16" fill="#475569">Padding</text>
+  </g>
+
+  <!-- The wire contains three fields, numbered from zero -->
+  <g>
+    <text x="30" y="324" font-size="20" font-weight="bold" fill="#0F172A">First repair at endpoint 2</text>
+    <text x="968" y="323" text-anchor="end" font-size="18" font-weight="bold" fill="#115E59">2 + 64 + 1 = 67 bytes</text>
+    <rect x="24" y="343" width="215" height="112" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+    <text x="131.5" y="373" text-anchor="middle" font-size="17" font-weight="bold" fill="#1E40AF">Header</text>
+    <text x="131.5" y="406" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="21" font-weight="bold" fill="#1E40AF">80 02</text>
+    <text x="131.5" y="436" text-anchor="middle" font-size="16" fill="#1E40AF">Offsets 0–1</text>
+    <rect x="249" y="343" width="472" height="112" rx="8" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="485" y="373" text-anchor="middle" font-size="17" font-weight="bold" fill="#115E59">Weighted body</text>
+    <text x="485" y="406" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="21" font-weight="bold" fill="#115E59">5c 00 64 00 …</text>
+    <text x="485" y="436" text-anchor="middle" font-size="16" fill="#115E59">Offsets 2–65</text>
+    <rect x="731" y="343" width="245" height="112" rx="8" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="853.5" y="373" text-anchor="middle" font-size="17" font-weight="bold" fill="#5B21B6">Weighted flags</text>
+    <text x="853.5" y="406" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="21" font-weight="bold" fill="#5B21B6">54</text>
+    <text x="853.5" y="436" text-anchor="middle" font-size="16" fill="#5B21B6">Offset 66</text>
+  </g>
+
+  <!-- Each source is weighted before XOR -->
+  <g>
+    <text x="30" y="494" font-size="17" font-weight="bold" fill="#0F172A">Weight and XOR</text>
+    <text x="485" y="494" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">14 ⊕ 48 = 5c</text>
+    <text x="853" y="494" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">00 ⊕ 54 = 54</text>
+    <text x="30" y="532" font-size="17" font-weight="bold" fill="#0F172A">Cancel full packet</text>
+    <text x="485" y="532" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">5c ⊕ 48 = 14</text>
+    <text x="853" y="532" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">54 ⊕ 54 = 00</text>
+    <rect x="24" y="552" width="952" height="49" rx="7" fill="#1E293B"/>
+    <text x="500" y="583" text-anchor="middle" font-size="17" fill="#FFFFFF">Undo the short packet’s weight. Flag 0 means stop at the marker and keep both bytes, 41 00.</text>
+  </g>
+</svg>

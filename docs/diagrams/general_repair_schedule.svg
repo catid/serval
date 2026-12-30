@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 432" width="1000" height="432"
+     role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">When General switches from rolling to Cauchy repairs</title>
+  <desc id="desc">On a fresh General stream with a window of 64, requests at endpoint 2 produce R0, R1 and C0. At endpoint 4 the four rolling rows R2 through R5 are followed by C1. At endpoint 5 a tail request after R6 gives C2 and the next normal request gives C3. A new source enables R7.</desc>
+  <rect x="0" y="0" width="1000" height="432" fill="#FFFFFF"/>
+  <rect x="2" y="2" width="996" height="428" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <!-- Each colored box is one emitted repair -->
+  <g>
+    <text x="30" y="43" font-size="23" font-weight="bold" fill="#0F172A">When General switches to Cauchy</text>
+    <text x="968" y="42" text-anchor="end" font-size="17" font-weight="bold" fill="#5B21B6">One stream with W = 64</text>
+    <text x="32" y="77" font-size="17" fill="#475569">Read across, then down. All requests are normal except the one marked TAIL.</text>
+    <rect x="24" y="97" width="952" height="263" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="46" y="129" font-size="17" font-weight="bold" fill="#0F172A">Sources</text>
+    <text x="186" y="129" text-anchor="middle" font-size="17" font-weight="bold" fill="#0F172A">E</text>
+    <text x="251" y="129" font-size="17" font-weight="bold" fill="#5B21B6">R = rolling</text>
+    <text x="412" y="129" font-size="17" font-weight="bold" fill="#115E59">C = direct Cauchy</text>
+    <text x="674" y="129" font-size="17" font-weight="bold" fill="#0F172A">What changed?</text>
+    <path d="M42 144H958" fill="none" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+
+  <!-- Endpoint 2 -->
+  <g>
+    <text x="46" y="180" font-size="17" fill="#0F172A">Add 0, 1</text>
+    <text x="186" y="180" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#475569">2</text>
+    <rect x="250" y="156" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="275" y="180" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R0</text>
+    <path d="M307 174H321 M314 167L323 174L314 181" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="330" y="156" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="355" y="180" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R1</text>
+    <path d="M387 174H401 M394 167L403 174L394 181" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="410" y="156" width="50" height="36" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="435" y="180" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">C0</text>
+    <text x="674" y="180" font-size="16" fill="#334155">Only two sources are present.</text>
+  </g>
+
+  <!-- Endpoint 4 -->
+  <g>
+    <text x="46" y="232" font-size="17" fill="#0F172A">Add 2, 3</text>
+    <text x="186" y="232" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#475569">4</text>
+    <rect x="250" y="208" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="275" y="232" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R2</text>
+    <path d="M307 226H321 M314 219L323 226L314 233" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="330" y="208" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="355" y="232" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R3</text>
+    <path d="M387 226H401 M394 219L403 226L394 233" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="410" y="208" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="435" y="232" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R4</text>
+    <path d="M467 226H481 M474 219L483 226L474 233" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="490" y="208" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="515" y="232" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R5</text>
+    <path d="M547 226H561 M554 219L563 226L554 233" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="570" y="208" width="50" height="36" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="595" y="232" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">C1</text>
+    <text x="674" y="232" font-size="16" fill="#334155">Four rolling rows reach the cap.</text>
+  </g>
+
+  <!-- Endpoint 5 -->
+  <g>
+    <text x="46" y="284" font-size="17" fill="#0F172A">Add 4</text>
+    <text x="186" y="284" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#475569">5</text>
+    <rect x="250" y="260" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="275" y="284" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R6</text>
+    <path d="M307 278H321 M314 271L323 278L314 285" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="330" y="260" width="116" height="36" rx="6" fill="#115E59" stroke="#115E59" stroke-width="1.5"/>
+    <text x="388" y="284" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#FFFFFF">TAIL C2</text>
+    <path d="M453 278H467 M460 271L469 278L460 285" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="476" y="260" width="50" height="36" rx="6" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="501" y="284" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">C3</text>
+    <text x="674" y="284" font-size="16" fill="#334155">TAIL keeps the next row Cauchy.</text>
+  </g>
+
+  <!-- Endpoint 6 -->
+  <g>
+    <text x="46" y="336" font-size="17" fill="#0F172A">Add 5</text>
+    <text x="186" y="336" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#475569">6</text>
+    <rect x="250" y="312" width="50" height="36" rx="6" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="275" y="336" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">R7</text>
+    <text x="674" y="336" font-size="16" fill="#334155">Rolling resumes at R7.</text>
+  </g>
+
+  <!-- When no rolling path exists -->
+  <g>
+    <text x="44" y="402" font-size="18" font-weight="bold" fill="#115E59">W &lt; 64</text>
+    <text x="152" y="402" font-size="17" fill="#334155">General uses direct Cauchy rows from the very first repair.</text>
+  </g>
+</svg>

@@ -1,0 +1,51 @@
+# Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+# BSD-3-Clause License — see License.md.
+#
+# Reproducible CMake targets for Unified Serval Multi-Stream Pinned SFU Benchmark
+# and End-to-End Video Trace Evaluation Runner.
+
+set(_uep_sha_hdr "${CMAKE_CURRENT_BINARY_DIR}/serval_uep_git_sha.hpp")
+add_custom_target(serval_uep_gen_git_sha ALL
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSRC_DIR=${CMAKE_SOURCE_DIR}"
+        "-DOUT_HDR=${_uep_sha_hdr}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/gen_git_sha.cmake"
+    BYPRODUCTS "${_uep_sha_hdr}"
+    COMMENT "Refreshing build-time SERVAL_GIT_SHA provenance header"
+    VERBATIM
+)
+
+set(_uep_shared_lib serval::serval)
+if(TARGET serval_shared)
+    set(_uep_shared_lib serval::serval_shared)
+endif()
+
+foreach(_uep_tgt_pair IN ITEMS
+    "serval_uep_sfu_bench:serval_uep_sfu_bench.cpp"
+    "serval_uep_eval_runner:serval_uep_eval_runner.cpp"
+)
+    string(REPLACE ":" ";" _pair_list "${_uep_tgt_pair}")
+    list(GET _pair_list 0 _tgt)
+    list(GET _pair_list 1 _src)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+        add_executable("${_tgt}" "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+        add_dependencies("${_tgt}" serval_uep_gen_git_sha)
+        set_target_properties("${_tgt}" PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        )
+        target_include_directories("${_tgt}" PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}"
+            "${CMAKE_SOURCE_DIR}/include"
+        )
+        if(MSVC)
+            target_compile_options("${_tgt}" PRIVATE /W4 /WX "/FI${_uep_sha_hdr}")
+        else()
+            target_compile_options("${_tgt}" PRIVATE -Wall -Wextra -Werror -fno-lto -include "${_uep_sha_hdr}")
+            target_link_options("${_tgt}" PRIVATE -fno-lto)
+        endif()
+        target_link_libraries("${_tgt}" PRIVATE ${_uep_shared_lib} Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+endforeach()

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 552" width="1000" height="552"
+     role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">R4 updates the two edges of a 1,024-packet window</title>
+  <desc id="desc">Packet 0 leaves and packet 1,024 enters. XOR each into one bucket in each group and, with its own weights, all four moments. The middle group updates the same bucket twice. Each rolling repair reads 18 buckets and four moments.</desc>
+  <rect x="0" y="0" width="1000" height="552" fill="#FFFFFF"/>
+  <rect x="2" y="2" width="996" height="548" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+
+  <!-- The two edges share a bucket in the group of 64 -->
+  <g>
+    <text x="30" y="43" font-size="23" font-weight="bold" fill="#0F172A">Slide the window by one packet</text>
+    <text x="966" y="42" text-anchor="end" font-size="17" font-weight="bold" fill="#5B21B6">R4 at W = 1,024</text>
+    <rect x="26" y="66" width="260" height="61" rx="8" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.5"/>
+    <rect x="298" y="66" width="404" height="61" rx="8" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.5"/>
+    <rect x="714" y="66" width="260" height="61" rx="8" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <text x="156" y="103" text-anchor="middle" font-size="20" font-weight="bold" fill="#9F1239">X leaves</text>
+    <text x="500" y="102" text-anchor="middle" font-size="18" font-weight="bold" fill="#334155">Packets 1–1,023 stay in place</text>
+    <text x="844" y="103" text-anchor="middle" font-size="20" font-weight="bold" fill="#115E59">Y enters</text>
+    <path d="M156 130V153 M149 146L156 155L163 146" fill="none" stroke="#BE123C" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M844 130V153 M837 146L844 155L851 146" fill="none" stroke="#0F766E" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="26" y="162" width="948" height="230" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="200" y="192" text-anchor="middle" font-size="18" font-weight="bold" fill="#9F1239">Remove X (packet 0)</text>
+    <text x="500" y="192" text-anchor="middle" font-size="18" font-weight="bold" fill="#0F172A">Updated summaries</text>
+    <text x="800" y="192" text-anchor="middle" font-size="18" font-weight="bold" fill="#115E59">Add Y (packet 1,024)</text>
+    <path d="M48 206H952" fill="none" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="46" y="251" width="908" height="40" rx="6" fill="#EFF6FF"/>
+    <text x="200" y="237" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#9F1239">bucket 0 ⊕= X</text>
+    <text x="500" y="237" text-anchor="middle" font-size="18" fill="#1E40AF">63 buckets</text>
+    <text x="800" y="237" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#115E59">bucket 16 ⊕= Y</text>
+    <text x="200" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#9F1239">bucket 0 ⊕= X</text>
+    <text x="500" y="277" text-anchor="middle" font-size="18" font-weight="bold" fill="#1E40AF">64 buckets</text>
+    <text x="800" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#115E59">bucket 0 ⊕= Y</text>
+    <text x="200" y="317" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#9F1239">bucket 0 ⊕= X</text>
+    <text x="500" y="317" text-anchor="middle" font-size="18" fill="#1E40AF">65 buckets</text>
+    <text x="800" y="317" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#115E59">bucket 49 ⊕= Y</text>
+    <path d="M48 335H952" fill="none" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="200" y="369" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#9F1239">moment[p] ⊕= 1ᵖ·X</text>
+    <text x="500" y="368" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#5B21B6">p = 1, 3, 5, 7</text>
+    <text x="800" y="369" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#115E59">moment[p] ⊕= 1025ᵖ·Y</text>
+    <text x="500" y="419" text-anchor="middle" font-size="17" fill="#334155">In the group of 64, bucket 0 loses X and gains Y. The old X cancels because X ⊕ X = 0.</text>
+  </g>
+
+  <!-- A rolling row combines only the selected summaries -->
+  <g>
+    <rect x="26" y="444" width="155" height="84" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+    <text x="103.5" y="478" text-anchor="middle" font-size="19" font-weight="bold" fill="#1E40AF">6 of 63</text>
+    <text x="103.5" y="506" text-anchor="middle" font-size="16" fill="#1E40AF">buckets</text>
+    <text x="198.5" y="493" text-anchor="middle" font-size="23" font-weight="bold" fill="#475569">+</text>
+    <rect x="216" y="444" width="155" height="84" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+    <text x="293.5" y="478" text-anchor="middle" font-size="19" font-weight="bold" fill="#1E40AF">6 of 64</text>
+    <text x="293.5" y="506" text-anchor="middle" font-size="16" fill="#1E40AF">buckets</text>
+    <text x="388.5" y="493" text-anchor="middle" font-size="23" font-weight="bold" fill="#475569">+</text>
+    <rect x="406" y="444" width="155" height="84" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+    <text x="483.5" y="478" text-anchor="middle" font-size="19" font-weight="bold" fill="#1E40AF">6 of 65</text>
+    <text x="483.5" y="506" text-anchor="middle" font-size="16" fill="#1E40AF">buckets</text>
+    <text x="578.5" y="493" text-anchor="middle" font-size="23" font-weight="bold" fill="#475569">+</text>
+    <rect x="596" y="444" width="155" height="84" rx="8" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="673.5" y="478" text-anchor="middle" font-size="19" font-weight="bold" fill="#5B21B6">All 4</text>
+    <text x="673.5" y="506" text-anchor="middle" font-size="16" fill="#5B21B6">moments</text>
+    <path d="M764 486H795 M788 479L797 486L788 493" fill="none" stroke="#475569" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="811" y="444" width="163" height="84" rx="8" fill="#1E293B" stroke="#1E293B" stroke-width="1.5"/>
+    <text x="892.5" y="478" text-anchor="middle" font-size="19" font-weight="bold" fill="#F8FAFC">22 inputs</text>
+    <text x="892.5" y="506" text-anchor="middle" font-size="16" fill="#F8FAFC">1 rolling row</text>
+  </g>
+</svg>

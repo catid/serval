@@ -1,0 +1,30 @@
+/* Pre-release clean-slate 21-symbol SERVAL_1.0 C99 ABI (no pre-1.0 binary compatibility shims). */
+SERVAL_1.0 {
+    global:
+        serval_version;
+        serval_status_string;
+        serval_active_isa;
+        serval_isa_supported;
+
+        serval_plan;
+
+        serval_encoder_create;
+        serval_encoder_destroy;
+        serval_encoder_reset;
+        serval_encoder_add_source;
+        serval_encoder_emit_repair;
+        serval_encoder_emit_repair_batch;
+
+        serval_decoder_create;
+        serval_decoder_destroy;
+        serval_decoder_reset;
+        serval_decoder_add_source;
+        serval_decoder_add_repair;
+        serval_decoder_add_repair_batch;
+        serval_decoder_peek_recovered;
+        serval_decoder_pop_recovered;
+        serval_decoder_flush;
+        serval_decoder_stats;
+
+    local: *;
+};

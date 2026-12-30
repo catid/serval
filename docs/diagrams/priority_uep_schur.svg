@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 530" width="1000" height="530"
+     role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">Three equations can determine two HIGH packets and leave two LOW packets open</title>
+  <desc id="desc">Illustrative Schur elimination on two HIGH and two LOW columns. The mixed rows differ only in H3, so their XOR isolates H3 as e2. The first row gives H2 as 9c. Both 41 and 7f, or 00 and 3e, fit the LOW pair.</desc>
+  <rect x="0" y="0" width="1000" height="530" fill="#FFFFFF"/>
+  <rect x="2" y="2" width="996" height="526" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <text x="30" y="43" font-size="23" font-weight="bold" fill="#0F172A">Three equations, four missing packets</text>
+  <text x="968" y="42" text-anchor="end" font-size="17" font-weight="bold" fill="#1E40AF">Priority   /   Schur complement</text>
+
+  <!-- The mixed equations agree except in the H3 column -->
+  <g>
+    <rect x="24" y="65" width="952" height="307" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <rect x="198" y="80" width="168" height="216" rx="8" fill="#EFF6FF"/>
+    <rect x="384" y="80" width="168" height="216" rx="8" fill="#F1F5F9"/>
+    <text x="282" y="108" text-anchor="middle" font-size="17" font-weight="bold" fill="#1E40AF">HIGH</text>
+    <text x="468" y="108" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">LOW</text>
+    <text x="46" y="141" font-size="17" font-weight="bold" fill="#475569">Equation</text>
+    <text x="240" y="141" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#1E40AF">H2</text>
+    <text x="324" y="141" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#1E40AF">H3</text>
+    <text x="426" y="141" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#475569">L0</text>
+    <text x="510" y="141" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#475569">L1</text>
+    <text x="622" y="141" text-anchor="middle" font-size="17" font-weight="bold" fill="#475569">Byte</text>
+    <text x="696" y="141" font-size="17" font-weight="bold" fill="#475569">What matters</text>
+    <path d="M44 153H956 M573 119V353" fill="none" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <rect x="298" y="206" width="52" height="83" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="2"/>
+    <rect x="36" y="308" width="928" height="49" rx="7" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1"/>
+    <text x="46" y="187" font-size="17" font-weight="bold" fill="#1E40AF">1  HIGH only</text>
+    <text x="240" y="187" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#1E40AF">76</text>
+    <text x="324" y="187" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#1E40AF">78</text>
+    <text x="426" y="187" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#475569">0</text>
+    <text x="510" y="187" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#475569">0</text>
+    <text x="622" y="187" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#1E40AF">12</text>
+    <text x="696" y="187" font-size="16" fill="#1E40AF">Keep this for H2.</text>
+    <text x="46" y="231" font-size="17" font-weight="bold" fill="#0F172A">2  Mixed</text>
+    <text x="240" y="231" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#1E40AF">1</text>
+    <text x="324" y="231" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#475569">0</text>
+    <text x="426" y="231" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#0F172A">1</text>
+    <text x="510" y="231" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#0F172A">1</text>
+    <text x="622" y="231" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#0F172A">a2</text>
+    <text x="696" y="231" font-size="16" fill="#0F172A">No H3 term here.</text>
+    <text x="46" y="277" font-size="17" font-weight="bold" fill="#0F172A">3  Mixed</text>
+    <text x="240" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#1E40AF">1</text>
+    <text x="324" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#1E40AF">1</text>
+    <text x="426" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#0F172A">1</text>
+    <text x="510" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#0F172A">1</text>
+    <text x="622" y="277" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#0F172A">40</text>
+    <text x="696" y="277" font-size="16" fill="#0F172A">Only H3 changes.</text>
+    <text x="46" y="339" font-size="17" font-weight="bold" fill="#115E59">Rows 2 ⊕ 3</text>
+    <text x="240" y="339" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#475569">0</text>
+    <text x="324" y="339" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#115E59">1</text>
+    <text x="426" y="339" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#475569">0</text>
+    <text x="510" y="339" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#475569">0</text>
+    <text x="622" y="339" text-anchor="middle" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="19" font-weight="bold" fill="#115E59">e2</text>
+    <text x="696" y="339" font-size="16" fill="#115E59">a2 ⊕ 40 isolates H3.</text>
+  </g>
+
+  <!-- The remaining degrees of freedom are entirely in the LOW block -->
+  <g>
+    <rect x="24" y="390" width="500" height="118" rx="10" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.5"/>
+    <rect x="540" y="390" width="436" height="118" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+    <text x="46" y="421" font-size="18" font-weight="bold" fill="#115E59">Both HIGH packets are ready</text>
+    <text x="46" y="455" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">H3 = e2</text>
+    <text x="46" y="485" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#115E59">H2 = (12 ⊕ 78·e2) / 76 = 9c</text>
+    <text x="562" y="421" font-size="18" font-weight="bold" fill="#92400E">One constraint for two LOW packets</text>
+    <text x="562" y="455" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" font-weight="bold" fill="#92400E">L0 ⊕ L1 = 3e</text>
+    <text x="562" y="485" font-family="DejaVu Sans Mono, Consolas, monospace" font-size="18" fill="#92400E">41 ⊕ 7f = 00 ⊕ 3e = 3e</text>
+  </g>
+</svg>

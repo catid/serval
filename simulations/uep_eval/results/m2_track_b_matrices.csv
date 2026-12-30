@@ -1,0 +1,7 @@
+candidate,field,status,total_minors_4x24,singular_minors_4x24,row0_xor,rodata_bytes,max_cohort_n,enc_24p4_gbps
+M0a_Round3_Matrix_A,GF(2^8)_0x11D,RETIRED_SINGULAR,20474,77,1,96,24,0.0
+M0b_Round3_Matrix_B,GF(2^8)_0x11D,RETIRED_WT1_COL0,20474,399,1,96,24,0.0
+M1_GF8_NormCauchy_XORRow0,GF(2^8)_0x11D,VALID_FULL_MDS,20474,0,1,96,240,18.3269
+M2_GF8_PreTab_4x24_RoData,GF(2^8)_0x11D,VALID_LOCKED_N24,20474,0,1,244224,24,18.3269
+M3_GF16_Tower_NormCauchy,GF(2^16)_Tower,VALID_FULL_MDS,20474,0,1,0,32768,1.4133
+M4_GF32_ServalV2_ShiftedCauchy,GF(2^32)_LeanProved,VALID_FULL_MDS,20474,0,0,0,2147483647,1.346
