@@ -7,6 +7,9 @@
 // confirms FEAT_SHA3 support at runtime.
 // ZERO CRYPTO/AES/PMULL64, ZERO SVE/SME, ZERO LSE, ZERO COMDAT, ZERO weak FUNC, ZERO .init_array.
 
+#if defined(SERVAL_SVE2)
+#include "../../serval_sve2.hpp"
+#endif
 #include "internal/serval_compiler.hpp"
 #include "internal/v2_stream/v2_stream_tiny_kernels.hpp"
 
@@ -84,9 +87,26 @@ void stream_xor3_buf_neon_sha3(uint8_t* dst, const uint8_t* src_a, const uint8_t
     impl_stream_xor3_buf<Arm64NibbleOps>(dst, src_a, src_b, coded_bytes);
 }
 void stream_scale_gf8_1src_neon_sha3(uint8_t* dst, const uint8_t* src, uint8_t c8, size_t coded_bytes, bool accumulate) noexcept {
+#if defined(SERVAL_SVE2)
+    if (c8 > 1u && coded_bytes >= 256u && serval_sve2::available())
+        return serval_sve2::multiply(dst, src, coded_bytes, kNibble.entry[c8].lo, kNibble.entry[c8].hi, accumulate);
+#endif
     impl_stream_scale_gf8_1src<Arm64NibbleOps>(dst, src, c8, coded_bytes, accumulate);
 }
 void stream_mul_add_gf8_1src_neon_sha3(uint8_t* const* dsts, uint32_t cnt, const uint8_t* src, const uint8_t* coeffs, size_t coded_bytes, bool accumulate) noexcept {
+#if defined(SERVAL_SVE2)
+    if (accumulate && cnt == 5u && coded_bytes >= 256u && coeffs[0] == 1u &&
+        dsts[1] == dsts[0] + coded_bytes && dsts[2] == dsts[0] + 2u * coded_bytes &&
+        dsts[3] == dsts[0] + 3u * coded_bytes && dsts[4] == dsts[0] + 4u * coded_bytes &&
+        serval_sve2::available_wide()) {
+        const uint8_t* lut[8];
+        for (unsigned j = 0u; j < 4u; ++j) {
+            lut[2u * j] = kNibble.entry[coeffs[j + 1u]].lo;
+            lut[2u * j + 1u] = kNibble.entry[coeffs[j + 1u]].hi;
+        }
+        return serval_sve2::r4(dsts[0], src, coded_bytes, lut);
+    }
+#endif
     impl_stream_mul_add_gf8_1src<Arm64NibbleOps>(dsts, cnt, src, coeffs, coded_bytes, accumulate);
 }
 void stream_scale_gf16_1src_neon_sha3(uint8_t* dst, const uint8_t* src, uint16_t c16, size_t coded_bytes, bool accumulate) noexcept {

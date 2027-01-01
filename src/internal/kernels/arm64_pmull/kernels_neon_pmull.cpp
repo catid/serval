@@ -9,6 +9,9 @@
 
 #define SERVAL_NEON_NO_SHA3 1
 #if defined(SERVAL_HAS_NEON_PMULL_KERNELS) || defined(SERVAL_SWIFTPM_BUILD)
+#if defined(SERVAL_SVE2)
+# include "../../../serval_sve2.hpp"
+#endif
 # if defined(__clang__)
 #  pragma clang attribute push(__attribute__((target("aes,pmull"))), apply_to=function)
 # elif defined(__GNUC__)

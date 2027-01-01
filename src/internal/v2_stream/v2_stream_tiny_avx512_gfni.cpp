@@ -104,11 +104,19 @@ static SERVAL_FORCE_INLINE __m128i bcast_mat128(uint8_t c) noexcept {
 }
 
 [[maybe_unused]] static SERVAL_FORCE_INLINE __m256i bcast_mat256(uint8_t c) noexcept {
-    return _mm256_set1_epi64x(static_cast<long long>(kGf8Gfni.mul_mat[c]));
+    long long v = static_cast<long long>(kGf8Gfni.mul_mat[c]);
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm256_set1_epi64x(v);
 }
 
 static SERVAL_FORCE_INLINE __m512i bcast_mat512(uint8_t c) noexcept {
-    return _mm512_set1_epi64(static_cast<long long>(kGf8Gfni.mul_mat[c]));
+    long long v = static_cast<long long>(kGf8Gfni.mul_mat[c]);
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm512_set1_epi64(v);
 }
 
 static SERVAL_FORCE_INLINE __m128i gfmul128(__m128i a, __m128i m) noexcept {

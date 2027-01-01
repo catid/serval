@@ -447,6 +447,10 @@ void neon_xor_buf(uint8_t* dst, const uint8_t* src, size_t nbytes) noexcept {
 }
 
 void neon_scale_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) noexcept {
+#if defined(SERVAL_SVE2)
+    if (c > 1u && nbytes >= 256u && serval_sve2::available())
+        return serval_sve2::multiply(dst, src, nbytes, kNibbleTbl.entry[c].lo, kNibbleTbl.entry[c].hi, false);
+#endif
     if (nbytes == 0u) return;
     if (c == 0u) {
         std::memset(dst, 0, nbytes);
@@ -480,6 +484,10 @@ void neon_scale_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) 
 }
 
 void neon_mul_add_gf8(uint8_t* dst, const uint8_t* src, uint8_t c, size_t nbytes) noexcept {
+#if defined(SERVAL_SVE2)
+    if (c > 1u && nbytes >= 256u && serval_sve2::available())
+        return serval_sve2::multiply(dst, src, nbytes, kNibbleTbl.entry[c].lo, kNibbleTbl.entry[c].hi, true);
+#endif
     if (nbytes == 0u || c == 0u) return;
     if (c == 1u) {
         neon_xor_buf(dst, src, nbytes);

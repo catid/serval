@@ -151,6 +151,8 @@ void stream_deinterleave4_wasm_simd128(uint8_t* d0, uint8_t* d1, uint8_t* d2, ui
                                        const uint8_t* src, size_t n_quads) noexcept;
 void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
                                      const uint8_t* p1, size_t n_blocks16) noexcept;
+void stream_interleave4_wasm_simd128(uint8_t* dst, const uint8_t* d0, const uint8_t* d1,
+                                     const uint8_t* d2, const uint8_t* d3, size_t n_blocks16) noexcept;
 #endif
 
 // Baseline scalar SWAR + Gray-LUT leaf is always compiled on every architecture.

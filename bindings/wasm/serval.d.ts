@@ -213,3 +213,8 @@ export declare class ServalDecoder {
   reset(epoch?: bigint | number): void;
   destroy(): void;
 }
+
+/** Return null from readBytes for a tier that is not installed. */
+export function loadServalWasmAuto(
+  readBytes: (filename: string) => ArrayBuffer | Uint8Array | null | PromiseLike<ArrayBuffer | Uint8Array | null>
+): Promise<{ tier: "relaxed_simd128" | "simd128" | "scalar"; codec: ServalWasmModule }>;

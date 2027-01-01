@@ -196,7 +196,7 @@ WASM_FLOAT_MNEM_RE = re.compile(
     r"i32\.reinterpret_f32|i64\.reinterpret_f64|f32\.reinterpret_i32|f64\.reinterpret_i64)"
 )
 WASM_DISASM_INSN_RE = re.compile(
-    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([A-Za-z0-9_.]+)"
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+(<unknown>|[A-Za-z0-9_.]+)"
 )
 
 
@@ -305,15 +305,31 @@ def parse_wasm_linking_init_funcs(data: bytes) -> int:
     return init_count
 
 
+def _try_wasm_fd_subop(raw_hex: str) -> Optional[int]:
+    bs = [int(x, 16) for x in raw_hex.split()]
+    if not bs or bs[0] != 0xFD or len(bs) < 2:
+        return None
+    val = 0
+    shift = 0
+    for b in bs[1:]:
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val
+        shift += 7
+    return None
+
+
+def _is_wasm_swizzle(raw_hex: str, mnem: str) -> bool:
+    if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+        return True
+    return _try_wasm_fd_subop(raw_hex) in (0x0E, 0x100)
+
+
 def _is_wasm_relaxed_simd(raw_hex: str, mnem: str) -> bool:
     if "relaxed" in mnem:
         return True
-    bs = [int(x, 16) for x in raw_hex.split()]
-    if bs and bs[0] == 0xFD and len(bs) > 1:
-        subop, _ = _read_uleb128(bytes(bs[1:]), 0)
-        if 0x100 <= subop <= 0x11F:
-            return True
-    return False
+    subop = _try_wasm_fd_subop(raw_hex)
+    return subop is not None and (0x100 <= subop <= 0x11F)
 
 
 def audit_wasm_object(obj_path: Path, tier: str, errors: List[str], verbose: bool, allow_relaxed: bool = False) -> int:
@@ -359,7 +375,7 @@ def audit_wasm_object(obj_path: Path, tier: str, errors: List[str], verbose: boo
         is_simd = (first_byte == 0xFD) or bool(WASM_SIMD_MNEM_RE.match(mnem))
         if is_simd:
             simd_count += 1
-            if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+            if _is_wasm_swizzle(raw_hex, mnem):
                 swizzle_count += 1
             if (not allow_relaxed) and _is_wasm_relaxed_simd(raw_hex, mnem):
                 errors.append(f"Unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in default WASM {tier} object {obj_path.name} ({cur_fn})")
@@ -384,6 +400,7 @@ def audit_wasm_linked_module(
     expect_simd: bool,
     errors: List[str],
     verbose: bool,
+    allow_relaxed: bool = False,
 ) -> int:
     if not wasm_path.is_file():
         errors.append(f"WASM module does not exist: {wasm_path}")
@@ -412,6 +429,7 @@ def audit_wasm_linked_module(
     insn_count = 0
     simd_count = 0
     swizzle_count = 0
+    relaxed_count = 0
     float_count = 0
     for ln in dis_out.splitlines():
         m_in = WASM_DISASM_INSN_RE.match(ln)
@@ -426,18 +444,22 @@ def audit_wasm_linked_module(
                 errors.append(f"{wasm_path.name}: unexpected float instruction {mnem!r}")
         if (first_byte == 0xFD) or WASM_SIMD_MNEM_RE.match(mnem):
             simd_count += 1
-            if mnem in ("i8x16.swizzle", "i8x16.relaxed_swizzle"):
+            if _is_wasm_swizzle(raw_hex, mnem):
                 swizzle_count += 1
             if _is_wasm_relaxed_simd(raw_hex, mnem):
-                errors.append(f"{wasm_path.name}: unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in baseline SIMD128 module")
+                relaxed_count += 1
+                if not allow_relaxed:
+                    errors.append(f"{wasm_path.name}: unexpected Relaxed-SIMD opcode {mnem!r} ({raw_hex}) in baseline SIMD128 module")
     if insn_count == 0:
         errors.append(f"{wasm_path.name}: decoded 0 instructions")
     if expect_simd and (simd_count == 0 or swizzle_count == 0):
         errors.append(f"{wasm_path.name}: expected SIMD128+swizzle instructions, got simd={simd_count}, swizzle={swizzle_count}")
+    if allow_relaxed and relaxed_count == 0:
+        errors.append(f"{wasm_path.name}: expected Relaxed-SIMD instructions in relaxed module, got 0")
     if (not expect_simd) and simd_count != 0:
         errors.append(f"{wasm_path.name}: scalar WASM module leaked {simd_count} SIMD128 instructions!")
     if verbose:
-        print(f"  [WASM-MODULE ] {wasm_path.name:36s} size={wasm_path.stat().st_size}B imports={len(imports)} c_exports={len(serval_fn_exports)} insns={insn_count} simd={simd_count} swizzle={swizzle_count}")
+        print(f"  [WASM-MODULE ] {wasm_path.name:36s} size={wasm_path.stat().st_size}B imports={len(imports)} c_exports={len(serval_fn_exports)} insns={insn_count} simd={simd_count} swizzle={swizzle_count} relaxed={relaxed_count}")
     return insn_count
 ARM64_SHA3_MNEMONICS = frozenset({"eor3", "bcax", "rax1", "xar"})
 
@@ -2554,14 +2576,25 @@ def audit_linked_elf(
     return insn_count
 
 
+SVE2_LEAF_ALLOWED_MNEMONICS = frozenset((
+    "add adds and b b.eq b.ne b.lo b.cc b.hs b.cs b.hi b.le b.lt b.ge b.gt b.ls "
+    "cbz cbnz cmp cmplt cset eor eor3 eorv fmov incb inch incd index ld1b ld1h "
+    "ld1d ld1rqb ldp ldr ldrb ldrh lsl lsr mov movprfx neg nop orr orv ptest ptrue "
+    "ret smin sqsub st1b st1d st2b stp str sub subs sxtb sxtw tbl tbnz tbz trn1 trn2 "
+    "whilelo cntb cnth cntd addvl rdvl ubfx uxtb uxth"
+).split())
+
+
 def audit_arm64_linked_elf(
     elf_path: Path,
     simd_objs_by_tier: Dict[str, List[Path]],
     errors: List[str],
     verbose: bool,
+    sve2_leaf_obj: Optional[Path] = None,
 ) -> int:
-    """Verify zero non-ARMv8.0-A instructions leaked outside NEON_SHA3 leaf functions in a linked AArch64 ELF."""
+    """Verify zero non-ARMv8.0-A instructions leaked outside NEON_SHA3/SVE2 leaf functions in a linked AArch64 ELF."""
     allowed_sha3_syms: Set[str] = set()
+    allowed_sve2_syms: Set[str] = set()
     for tier, tier_objs in simd_objs_by_tier.items():
         for obj in tier_objs:
             nm_out = run_cmd(["nm", "--defined-only", str(obj)])
@@ -2571,6 +2604,12 @@ def audit_arm64_linked_elf(
                     sym_name = parts[2].split("@")[0]
                     if tier == "NEON_SHA3":
                         allowed_sha3_syms.add(sym_name)
+    if sve2_leaf_obj is not None and sve2_leaf_obj.is_file():
+        nm_out = run_cmd(["nm", "--defined-only", str(sve2_leaf_obj)])
+        for line in nm_out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                allowed_sve2_syms.add(parts[2].split("@")[0])
 
     od = find_arm64_objdump()
     if od is None:
@@ -2615,6 +2654,17 @@ def audit_arm64_linked_elf(
             continue
         insn_count += 1
         base_sym = re.sub(r"\.(?:cold|part|isra|constprop).*$", "", cur_sym)
+        allow_sve2_here = (cur_sym in allowed_sve2_syms) or (base_sym in allowed_sve2_syms)
+        if allow_sve2_here:
+            rest = im.group(2).lower()
+            operands = ARM64_COMMENT_STRIP_RE.sub("", rest)
+            if mnem not in SVE2_LEAF_ALLOWED_MNEMONICS or re.search(r"\b(?:w?sp|fp|x29|za|zt0)\b", operands):
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(
+                        f"{elf_path.name}: forbidden SVE2 leaf instruction or stack access in <{cur_sym}>: '{mnem}{rest.rstrip()}'"
+                    )
+            continue
         allow_sha3_here = (cur_sym in allowed_sha3_syms) or (base_sym in allowed_sha3_syms)
         allow_pmull64_here = ("neon_pmull" in cur_sym) and not allow_sha3_here
         rest = im.group(2).lower()
@@ -2665,6 +2715,7 @@ def run_audit(args: argparse.Namespace) -> int:
         k for k, v in active_manifest.items() if v not in ("BASELINE", "NEON", "NEON_PMULL", "NEON_SHA3", "WASM_SIMD128")
     )
     wasm_simd_enabled = detect_cmake_bool_from_cache(build_dir, "SERVAL_ENABLE_WASM_SIMD128") is not False
+    wasm_relaxed_enabled = detect_cmake_bool_from_cache(build_dir, "SERVAL_WASM_RELAXED_SIMD") is True
     expected_wasm_simd = (
         sorted(k for k, v in active_manifest.items() if v == "WASM_SIMD128")
         if wasm_simd_enabled
@@ -2723,6 +2774,16 @@ def run_audit(args: argparse.Namespace) -> int:
     is_arm64_build = (not is_wasm_build) and ("AArch64" in run_cmd(["readelf", "-h", str(objs[0])]))
 
     errors: List[str] = []
+    archive = build_dir / "libserval.a"
+    has_leaf = is_arm64_build and archive.is_file() and "serval_sve2.cpp.o" in run_cmd(["ar", "t", str(archive)]).splitlines()
+    if is_arm64_build and detect_cmake_bool_from_cache(build_dir, "SERVAL_SVE2") and not has_leaf:
+        errors.append("Missing SVE2 object in libserval.a")
+    if has_leaf:
+        leaf = build_dir / "CMakeFiles/serval_sve2.dir/src/serval_sve2.cpp.o"
+        if not leaf.is_file() or subprocess.check_output(["ar", "p", str(archive), leaf.name]) != leaf.read_bytes():
+            errors.append(f"SVE2 archive member does not match {leaf}")
+        else:
+            errors.extend(audit_sve2_leaf(leaf))
     seen_baseline_sources: Set[str] = set()
     seen_simd_sources: Set[str] = set()
     seen_sources_by_target: Dict[str, Set[str]] = {}
@@ -2785,7 +2846,9 @@ def run_audit(args: argparse.Namespace) -> int:
             if tier == "WASM_SIMD128" and not wasm_simd_enabled:
                 errors.append(f"Unexpected WASM_SIMD128 object when SERVAL_ENABLE_WASM_SIMD128=OFF: {obj}")
                 continue
-            insns = audit_wasm_object(obj, tier, errors, args.verbose)
+            insns = audit_wasm_object(
+                obj, tier, errors, args.verbose, allow_relaxed=(tier == "WASM_SIMD128" and wasm_relaxed_enabled)
+            )
         elif is_arm64_build:
             if tier not in ("BASELINE", "NEON", "NEON_PMULL", "NEON_SHA3"):
                 errors.append(f"Unexpected x86-64 SIMD object ({tier}) in AArch64 build: {obj}")
@@ -2957,6 +3020,7 @@ def run_audit(args: argparse.Namespace) -> int:
                 simd_objs_by_tier,
                 errors,
                 args.verbose,
+                sve2_leaf_obj=(build_dir / "CMakeFiles/serval_sve2.dir/src/serval_sve2.cpp.o") if has_leaf else None,
             )
             linked_elfs_checked += 1
             continue
@@ -2975,12 +3039,13 @@ def run_audit(args: argparse.Namespace) -> int:
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if check_hooks_off else "hooks_off=skipped(tests_enabled)"
     abi_msg = f"libserval.so={shared_export_count}/{len(expected_so_exports)} exports" if so_path is not None else "libserval.so=not_built"
     linked_msg = f", linked_elfs={linked_elfs_checked}" if linked_elfs_checked > 0 else ""
-    for wasm_mod, exp_simd in [
-        *((m, True) for m in getattr(args, "wasm_simd_module", [])),
-        *((m, False) for m in getattr(args, "wasm_scalar_module", [])),
+    for wasm_mod, exp_simd, allow_rel in [
+        *((m, True, False) for m in getattr(args, "wasm_simd_module", [])),
+        *((m, True, True) for m in getattr(args, "wasm_relaxed_module", [])),
+        *((m, False, False) for m in getattr(args, "wasm_scalar_module", [])),
     ]:
         total_insns += audit_wasm_linked_module(
-            Path(wasm_mod).resolve(), expected_so_exports, exp_simd, errors, args.verbose
+            Path(wasm_mod).resolve(), expected_so_exports, exp_simd, errors, args.verbose, allow_relaxed=allow_rel
         )
         if errors:
             print(f"FAIL: Serval WASM module audit found {len(errors)} violation(s):", file=sys.stderr)
@@ -3006,6 +3071,25 @@ def run_audit(args: argparse.Namespace) -> int:
         f"0 project .init_array (CRT-only), {hooks_msg}, {abi_msg}{linked_msg}, {total_insns:,} insns scanned."
     )
     return 0
+
+
+def audit_sve2_leaf(obj: Path) -> List[str]:
+    """Small Linux leaf only. Reject calls, stack traffic, unknown opcodes and SME."""
+    allowed = SVE2_LEAF_ALLOWED_MNEMONICS
+    text = subprocess.check_output(["objdump", "-d", str(obj)], text=True)
+    if "file format elf64-littleaarch64" not in text:
+        return [f"{obj}: expected Linux AArch64 object"]
+    seen = set()
+    for row in text.splitlines():
+        match = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+(\S+)(.*)", row)
+        if not match:
+            continue
+        op, args = match[2], match[3].split("<", 1)[0]
+        if op not in allowed or re.search(r"\b(?:w?sp|fp|x29|za|zt0)\b", args):
+            return [f"{obj}: forbidden SVE2 leaf instruction or stack access: {row.strip()}"]
+        seen.add(op)
+    required = set("eor3 ret tbl".split())
+    return [] if required <= seen else [f"{obj}: missing SVE2 operations {sorted(required - seen)}"]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -3072,7 +3156,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="append",
         type=Path,
         default=[],
-        help="Optional linked Serval SIMD128 .wasm reactor module to audit (0 imports, 21 exports, SIMD128+swizzle, 0 floats).",
+        help="Optional linked Serval SIMD128 .wasm reactor module to audit (0 imports, 21 exports, SIMD128+swizzle, 0 relaxed ops, 0 floats).",
+    )
+    parser.add_argument(
+        "--wasm-relaxed-module",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional linked Serval Relaxed-SIMD128 .wasm reactor module to audit (0 imports, 21 exports, Relaxed SIMD128, 0 floats).",
     )
     parser.add_argument(
         "--wasm-scalar-module",

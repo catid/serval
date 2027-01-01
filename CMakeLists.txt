@@ -477,7 +477,7 @@ if(SERVAL_ARCH_X86_64)
 
         if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "19.0")
             foreach(_sv_isa SSSE3 AVX128 AVX2 AVX2_GFNI AVX512 AVX512_GFNI)
-                list(APPEND SERVAL_${_sv_isa}_FLAGS -mllvm -unroll-runtime=false)
+                list(APPEND SERVAL_${_sv_isa}_FLAGS -mllvm -unroll-runtime=false -fno-vectorize -fno-slp-vectorize)
             endforeach()
         endif()
 
@@ -758,6 +758,7 @@ function(serval_add_sources)
         set(_isa_flags -msimd128 -fno-vectorize -fno-slp-vectorize)
         if(SERVAL_WASM_RELAXED_SIMD)
             list(APPEND _isa_flags -mrelaxed-simd)
+            list(APPEND _isa_defs SERVAL_WASM_RELAXED_SIMD=1)
         else()
             list(APPEND _isa_flags -mno-relaxed-simd)
         endif()
@@ -1198,4 +1199,24 @@ Libs.private: ${_serval_pc_private}
 Cflags: -I\${includedir}
 ")
     install(FILES "${_serval_pc}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+endif()
+
+# The extension flags belong only to the leaf. Keep the capability probe in the caller.
+option(SERVAL_SVE2 "Build optional Linux AArch64 SVE2 kernels" OFF)
+if(SERVAL_SVE2 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    add_library(serval_sve2 OBJECT src/serval_sve2.cpp)
+    set_target_properties(serval_sve2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(serval_sve2 PRIVATE -march=armv8-a+sve2+sha3+sve2-aes+sve2-bitperm
+        -msve-vector-bits=scalable -fstack-usage -fvisibility=hidden -fno-exceptions -fno-rtti -fno-lto)
+    set_property(SOURCE
+        src/internal/kernels/kernels_neon.cpp
+        src/internal/kernels/arm64_pmull/kernels_neon_pmull.cpp
+        src/internal/kernels/kernels_neon_sha3.cpp
+        src/internal/v2_stream/v2_stream_neon.cpp
+        src/internal/v2_stream/v2_stream_neon_sha3.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS SERVAL_SVE2=1)
+    target_sources(serval PRIVATE $<TARGET_OBJECTS:serval_sve2>)
+    if(TARGET serval_shared)
+        target_sources(serval_shared PRIVATE $<TARGET_OBJECTS:serval_sve2>)
+    endif()
 endif()

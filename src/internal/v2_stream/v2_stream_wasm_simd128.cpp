@@ -206,6 +206,24 @@ void stream_interleave2_wasm_simd128(uint8_t* dst, const uint8_t* p0,
     }
 }
 
+void stream_interleave4_wasm_simd128(uint8_t* dst, const uint8_t* d0, const uint8_t* d1,
+                                     const uint8_t* d2, const uint8_t* d3, size_t n_blocks16) noexcept {
+    for (size_t b = 0u; b < n_blocks16; ++b) {
+        const v128_t v0 = wasm_v128_load(d0 + (b << 4u));
+        const v128_t v1 = wasm_v128_load(d1 + (b << 4u));
+        const v128_t v2 = wasm_v128_load(d2 + (b << 4u));
+        const v128_t v3 = wasm_v128_load(d3 + (b << 4u));
+        const v128_t a_lo = wasm_i8x16_shuffle(v0, v1, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        const v128_t a_hi = wasm_i8x16_shuffle(v0, v1, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        const v128_t b_lo = wasm_i8x16_shuffle(v2, v3, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        const v128_t b_hi = wasm_i8x16_shuffle(v2, v3, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        wasm_v128_store(dst + (b << 6u) +  0u, wasm_i8x16_shuffle(a_lo, b_lo, 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23));
+        wasm_v128_store(dst + (b << 6u) + 16u, wasm_i8x16_shuffle(a_lo, b_lo, 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31));
+        wasm_v128_store(dst + (b << 6u) + 32u, wasm_i8x16_shuffle(a_hi, b_hi, 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23));
+        wasm_v128_store(dst + (b << 6u) + 48u, wasm_i8x16_shuffle(a_hi, b_hi, 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31));
+    }
+}
+
 
 void stream_uep_xor_1dst_wasm_simd128(uint8_t* dst, const uint8_t* const* srcs,
                                uint32_t cnt, size_t nbytes, bool accumulate) noexcept {

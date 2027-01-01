@@ -2,6 +2,7 @@
 # Build freestanding 0-import WebAssembly SIMD128 & Scalar reactor modules for Serval:
 #   - serval_simd128.wasm (-msimd128 per-TU SIMD128 leaves + -mno-simd128 baseline)
 #   - serval_scalar.wasm  (pure -mno-simd128 scalar baseline, 0 v128 instructions)
+# Set WASM_RELAXED_SIMD=ON for an additional *_relaxed_simd128.wasm.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -104,12 +105,14 @@ STUBS_OBJ="${BUILD_ROOT}/wasi_freestanding_stubs.o"
 build_variant() {
     local name="$1"
     local simd_opt="$2"
+    local relaxed_opt="${3:-OFF}"
     local bdir="${BUILD_ROOT}/${name}"
     local out_wasm="${OUT_DIR}/serval_${name}.wasm"
 
     rm -rf "${bdir}"
     cmake -S "${REPO_ROOT}" -B "${bdir}" \
         -DCMAKE_TOOLCHAIN_FILE="${REPO_ROOT}/cmake/wasm32.toolchain.cmake" \
+        -DSERVAL_WASM_RELAXED_SIMD="${relaxed_opt}" \
         -DCMAKE_C_COMPILER="${CC_BIN}" \
         -DCMAKE_CXX_COMPILER="${CXX_BIN}" \
         -DWASI_SYSROOT="${WASI_SYSROOT}" \
@@ -135,6 +138,9 @@ build_variant() {
 
 build_variant "simd128" "ON"
 build_variant "scalar"  "OFF"
+if [[ "${WASM_RELAXED_SIMD:-${SERVAL_WASM_RELAXED_SIMD:-OFF}}" == ON ]]; then
+    build_variant relaxed_simd128 ON ON
+fi
 
 python3 -B "${REPO_ROOT}/tests/audit_isa.py" \
     --build-dir "${BUILD_ROOT}/simd128" \
@@ -146,4 +152,12 @@ python3 -B "${REPO_ROOT}/tests/audit_isa.py" \
     --build-dir "${BUILD_ROOT}/scalar" \
     --hooks-off
 
-ls -lh "${OUT_DIR}/serval_simd128.wasm" "${OUT_DIR}/serval_scalar.wasm"
+if [[ "${WASM_RELAXED_SIMD:-${SERVAL_WASM_RELAXED_SIMD:-OFF}}" == ON ]]; then
+    python3 -B "${REPO_ROOT}/tests/audit_isa.py" \
+        --build-dir "${BUILD_ROOT}/relaxed_simd128" \
+        --hooks-off \
+        --wasm-relaxed-module "${OUT_DIR}/serval_relaxed_simd128.wasm"
+    ls -lh "${OUT_DIR}/serval_relaxed_simd128.wasm" "${OUT_DIR}/serval_simd128.wasm" "${OUT_DIR}/serval_scalar.wasm"
+else
+    ls -lh "${OUT_DIR}/serval_simd128.wasm" "${OUT_DIR}/serval_scalar.wasm"
+fi

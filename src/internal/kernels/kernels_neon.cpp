@@ -28,6 +28,9 @@
 #define SERVAL_NEON_INTERNAL_NS neon_v80
 #define SERVAL_NEON_GF8_SLAB 1024u
 #define SERVAL_NEON_GF16_SLAB 512u
+#if defined(SERVAL_SVE2)
+#include "../../serval_sve2.hpp"
+#endif
 #include "internal/kernels/kernels_neon_impl.hpp"
 #undef SERVAL_NEON_GF16_SLAB
 #undef SERVAL_NEON_GF8_SLAB

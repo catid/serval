@@ -27,6 +27,9 @@
 # error "src/internal/kernels/kernels_neon_sha3.cpp: portable NEON_SHA3 TU must target strictly -march=armv8-a+sha3 (no +crypto/+aes/+lse/+dotprod/+fp16/SVE/SME)"
 #endif
 
+#if defined(SERVAL_SVE2)
+#include "../../serval_sve2.hpp"
+#endif
 #include "internal/kernels/kernels.hpp"
 #include "internal/serval_compiler.hpp"
 #include "internal/core/tower.hpp"

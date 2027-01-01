@@ -70,8 +70,17 @@ static_assert(gf8_mul_ce(0x20u, 0x20u) == 0x74u);
 
 static constexpr AlphaTables kAlpha = make_alpha_tables_ce();
 
+/* Prevent LLVM <= 18 from folding non-zero displacements into EVEX disp8 VGF2P8AFFINEQB {1to8}
+ * (LLVM <= 18 MC encodes VGF2P8AFFINE* broadcast disp8 with CD8_Scale=1 instead of 8). */
+static SERVAL_FORCE_INLINE __m512i bcast_i64_512(long long v) noexcept {
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm512_set1_epi64(v);
+}
+
 static SERVAL_FORCE_INLINE __m512i bcast_mat512(uint8_t c) noexcept {
-    return _mm512_set1_epi64(static_cast<long long>(kAlpha.mul_mat[c]));
+    return bcast_i64_512(static_cast<long long>(kAlpha.mul_mat[c]));
 }
 
 static SERVAL_FORCE_INLINE __m512i gfmul512(__m512i a, __m512i m) noexcept {
@@ -429,9 +438,9 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                     if (chunk_c[i] == 0u || qs_i <= s_off) continue;
                     const uint8_t* const sp = srcs[base + i] + s_off;
                     const size_t rem_s = qs_i - s_off;
-                    const __m512i m0 = _mm512_set1_epi64(tw_buf[i].m[0]);
-                    const __m512i m1 = _mm512_set1_epi64(tw_buf[i].m[1]);
-                    const __m512i m2 = _mm512_set1_epi64(tw_buf[i].m[2]);
+                    const __m512i m0 = bcast_i64_512(tw_buf[i].m[0]);
+                    const __m512i m1 = bcast_i64_512(tw_buf[i].m[1]);
+                    const __m512i m2 = bcast_i64_512(tw_buf[i].m[2]);
 
                     {
                         __m512i z0, z1;
@@ -575,9 +584,9 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                     const __m512i v3b = _mm512_shuffle_i64x2(t13, u13, 0xEE);
 
                     {
-                        const __m512i m0 = _mm512_set1_epi64(tw.m[0]);
-                        const __m512i m1 = _mm512_set1_epi64(tw.m[1]);
-                        const __m512i m2 = _mm512_set1_epi64(tw.m[2]);
+                        const __m512i m0 = bcast_i64_512(tw.m[0]);
+                        const __m512i m1 = bcast_i64_512(tw.m[1]);
+                        const __m512i m2 = bcast_i64_512(tw.m[2]);
                         const __m512i ma = gfmul512(v0a, m0);
                         const __m512i mb = gfmul512(v0b, m0);
                         p0a = avx512_gfni_zmm_xor3(p0a, ma, gfmul512(v1a, m1));
@@ -586,9 +595,9 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                         p1b = avx512_gfni_zmm_xor3(p1b, mb, gfmul512(_mm512_xor_si512(v0b, v1b), m2));
                     }
                     {
-                        const __m512i m3 = _mm512_set1_epi64(tw.m[3]);
-                        const __m512i m4 = _mm512_set1_epi64(tw.m[4]);
-                        const __m512i m5 = _mm512_set1_epi64(tw.m[5]);
+                        const __m512i m3 = bcast_i64_512(tw.m[3]);
+                        const __m512i m4 = bcast_i64_512(tw.m[4]);
+                        const __m512i m5 = bcast_i64_512(tw.m[5]);
                         const __m512i ma = gfmul512(v2a, m3);
                         const __m512i mb = gfmul512(v2b, m3);
                         q0a = avx512_gfni_zmm_xor3(q0a, ma, gfmul512(v3a, m4));
@@ -601,9 +610,9 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                         const __m512i u1a = _mm512_xor_si512(v1a, v3a);
                         const __m512i u0b = _mm512_xor_si512(v0b, v2b);
                         const __m512i u1b = _mm512_xor_si512(v1b, v3b);
-                        const __m512i m6 = _mm512_set1_epi64(tw.m[6]);
-                        const __m512i m7 = _mm512_set1_epi64(tw.m[7]);
-                        const __m512i m8 = _mm512_set1_epi64(tw.m[8]);
+                        const __m512i m6 = bcast_i64_512(tw.m[6]);
+                        const __m512i m7 = bcast_i64_512(tw.m[7]);
+                        const __m512i m8 = bcast_i64_512(tw.m[8]);
                         const __m512i ma = gfmul512(u0a, m6);
                         const __m512i mb = gfmul512(u0b, m6);
                         r0a = avx512_gfni_zmm_xor3(r0a, ma, gfmul512(u1a, m7));
@@ -613,21 +622,21 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                     }
                 } else {
                     {
-                        const __m512i ma = gfmul512(v0a, _mm512_set1_epi64(tw.m[0]));
-                        p0a = avx512_gfni_zmm_xor3(p0a, ma, gfmul512(v1a, _mm512_set1_epi64(tw.m[1])));
-                        p1a = avx512_gfni_zmm_xor3(p1a, ma, gfmul512(_mm512_xor_si512(v0a, v1a), _mm512_set1_epi64(tw.m[2])));
+                        const __m512i ma = gfmul512(v0a, bcast_i64_512(tw.m[0]));
+                        p0a = avx512_gfni_zmm_xor3(p0a, ma, gfmul512(v1a, bcast_i64_512(tw.m[1])));
+                        p1a = avx512_gfni_zmm_xor3(p1a, ma, gfmul512(_mm512_xor_si512(v0a, v1a), bcast_i64_512(tw.m[2])));
                     }
                     {
-                        const __m512i ma = gfmul512(v2a, _mm512_set1_epi64(tw.m[3]));
-                        q0a = avx512_gfni_zmm_xor3(q0a, ma, gfmul512(v3a, _mm512_set1_epi64(tw.m[4])));
-                        q1a = avx512_gfni_zmm_xor3(q1a, ma, gfmul512(_mm512_xor_si512(v2a, v3a), _mm512_set1_epi64(tw.m[5])));
+                        const __m512i ma = gfmul512(v2a, bcast_i64_512(tw.m[3]));
+                        q0a = avx512_gfni_zmm_xor3(q0a, ma, gfmul512(v3a, bcast_i64_512(tw.m[4])));
+                        q1a = avx512_gfni_zmm_xor3(q1a, ma, gfmul512(_mm512_xor_si512(v2a, v3a), bcast_i64_512(tw.m[5])));
                     }
                     {
                         const __m512i u0a = _mm512_xor_si512(v0a, v2a);
                         const __m512i u1a = _mm512_xor_si512(v1a, v3a);
-                        const __m512i ma = gfmul512(u0a, _mm512_set1_epi64(tw.m[6]));
-                        r0a = avx512_gfni_zmm_xor3(r0a, ma, gfmul512(u1a, _mm512_set1_epi64(tw.m[7])));
-                        r1a = avx512_gfni_zmm_xor3(r1a, ma, gfmul512(_mm512_xor_si512(u0a, u1a), _mm512_set1_epi64(tw.m[8])));
+                        const __m512i ma = gfmul512(u0a, bcast_i64_512(tw.m[6]));
+                        r0a = avx512_gfni_zmm_xor3(r0a, ma, gfmul512(u1a, bcast_i64_512(tw.m[7])));
+                        r1a = avx512_gfni_zmm_xor3(r1a, ma, gfmul512(_mm512_xor_si512(u0a, u1a), bcast_i64_512(tw.m[8])));
                     }
                     if (rem_s > 256u) {
                         const size_t rem_b = rem_s - 256u;
@@ -657,21 +666,21 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                         const __m512i v1b = _mm512_shuffle_i64x2(t13, u13, 0x44);
                         const __m512i v3b = _mm512_shuffle_i64x2(t13, u13, 0xEE);
                         {
-                            const __m512i mb = gfmul512(v0b, _mm512_set1_epi64(tw.m[0]));
-                            p0b = avx512_gfni_zmm_xor3(p0b, mb, gfmul512(v1b, _mm512_set1_epi64(tw.m[1])));
-                            p1b = avx512_gfni_zmm_xor3(p1b, mb, gfmul512(_mm512_xor_si512(v0b, v1b), _mm512_set1_epi64(tw.m[2])));
+                            const __m512i mb = gfmul512(v0b, bcast_i64_512(tw.m[0]));
+                            p0b = avx512_gfni_zmm_xor3(p0b, mb, gfmul512(v1b, bcast_i64_512(tw.m[1])));
+                            p1b = avx512_gfni_zmm_xor3(p1b, mb, gfmul512(_mm512_xor_si512(v0b, v1b), bcast_i64_512(tw.m[2])));
                         }
                         {
-                            const __m512i mb = gfmul512(v2b, _mm512_set1_epi64(tw.m[3]));
-                            q0b = avx512_gfni_zmm_xor3(q0b, mb, gfmul512(v3b, _mm512_set1_epi64(tw.m[4])));
-                            q1b = avx512_gfni_zmm_xor3(q1b, mb, gfmul512(_mm512_xor_si512(v2b, v3b), _mm512_set1_epi64(tw.m[5])));
+                            const __m512i mb = gfmul512(v2b, bcast_i64_512(tw.m[3]));
+                            q0b = avx512_gfni_zmm_xor3(q0b, mb, gfmul512(v3b, bcast_i64_512(tw.m[4])));
+                            q1b = avx512_gfni_zmm_xor3(q1b, mb, gfmul512(_mm512_xor_si512(v2b, v3b), bcast_i64_512(tw.m[5])));
                         }
                         {
                             const __m512i u0b = _mm512_xor_si512(v0b, v2b);
                             const __m512i u1b = _mm512_xor_si512(v1b, v3b);
-                            const __m512i mb = gfmul512(u0b, _mm512_set1_epi64(tw.m[6]));
-                            r0b = avx512_gfni_zmm_xor3(r0b, mb, gfmul512(u1b, _mm512_set1_epi64(tw.m[7])));
-                            r1b = avx512_gfni_zmm_xor3(r1b, mb, gfmul512(_mm512_xor_si512(u0b, u1b), _mm512_set1_epi64(tw.m[8])));
+                            const __m512i mb = gfmul512(u0b, bcast_i64_512(tw.m[6]));
+                            r0b = avx512_gfni_zmm_xor3(r0b, mb, gfmul512(u1b, bcast_i64_512(tw.m[7])));
+                            r1b = avx512_gfni_zmm_xor3(r1b, mb, gfmul512(_mm512_xor_si512(u0b, u1b), bcast_i64_512(tw.m[8])));
                         }
                     }
                 }
@@ -744,21 +753,21 @@ void stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
 
                 const Tw32MatEntry& tw = tw_buf[i];
                 {
-                    const __m512i m = gfmul512(v0, _mm512_set1_epi64(tw.m[0]));
-                    p0 = avx512_gfni_zmm_xor3(p0, m, gfmul512(v1, _mm512_set1_epi64(tw.m[1])));
-                    p1 = avx512_gfni_zmm_xor3(p1, m, gfmul512(_mm512_xor_si512(v0, v1), _mm512_set1_epi64(tw.m[2])));
+                    const __m512i m = gfmul512(v0, bcast_i64_512(tw.m[0]));
+                    p0 = avx512_gfni_zmm_xor3(p0, m, gfmul512(v1, bcast_i64_512(tw.m[1])));
+                    p1 = avx512_gfni_zmm_xor3(p1, m, gfmul512(_mm512_xor_si512(v0, v1), bcast_i64_512(tw.m[2])));
                 }
                 {
-                    const __m512i m = gfmul512(v2, _mm512_set1_epi64(tw.m[3]));
-                    q0 = avx512_gfni_zmm_xor3(q0, m, gfmul512(v3, _mm512_set1_epi64(tw.m[4])));
-                    q1 = avx512_gfni_zmm_xor3(q1, m, gfmul512(_mm512_xor_si512(v2, v3), _mm512_set1_epi64(tw.m[5])));
+                    const __m512i m = gfmul512(v2, bcast_i64_512(tw.m[3]));
+                    q0 = avx512_gfni_zmm_xor3(q0, m, gfmul512(v3, bcast_i64_512(tw.m[4])));
+                    q1 = avx512_gfni_zmm_xor3(q1, m, gfmul512(_mm512_xor_si512(v2, v3), bcast_i64_512(tw.m[5])));
                 }
                 {
                     const __m512i u0 = _mm512_xor_si512(v0, v2);
                     const __m512i u1 = _mm512_xor_si512(v1, v3);
-                    const __m512i m = gfmul512(u0, _mm512_set1_epi64(tw.m[6]));
-                    r0 = avx512_gfni_zmm_xor3(r0, m, gfmul512(u1, _mm512_set1_epi64(tw.m[7])));
-                    r1 = avx512_gfni_zmm_xor3(r1, m, gfmul512(_mm512_xor_si512(u0, u1), _mm512_set1_epi64(tw.m[8])));
+                    const __m512i m = gfmul512(u0, bcast_i64_512(tw.m[6]));
+                    r0 = avx512_gfni_zmm_xor3(r0, m, gfmul512(u1, bcast_i64_512(tw.m[7])));
+                    r1 = avx512_gfni_zmm_xor3(r1, m, gfmul512(_mm512_xor_si512(u0, u1), bcast_i64_512(tw.m[8])));
                 }
             }
 
@@ -874,7 +883,7 @@ void stream_uep_gf8_varlen_dot_1dst_avx512_gfni(
                 const size_t qs_i = qs_act[i];
                 if (qs_i <= off) continue;
                 const uint8_t* const sp = sp_act[i] + off;
-                const __m512i m = _mm512_set1_epi64(mats[i]);
+                const __m512i m = bcast_i64_512(mats[i]);
                 if (SERVAL_LIKELY(qs_i >= off + 128u)) {
                     a0 = _mm512_xor_si512(a0, gfmul512(_mm512_loadu_si512(sp), m));
                     a1 = _mm512_xor_si512(a1, gfmul512(_mm512_loadu_si512(sp + 64u), m));
@@ -900,7 +909,7 @@ void stream_uep_gf8_varlen_dot_1dst_avx512_gfni(
                 if (qs_i <= off) continue;
                 const size_t rem = (qs_i - off < tile) ? (qs_i - off) : tile;
                 const __mmask64 smk = avx512_gfni_tail_mask(rem);
-                const __m512i m = _mm512_set1_epi64(mats[i]);
+                const __m512i m = bcast_i64_512(mats[i]);
                 a0 = _mm512_xor_si512(a0, gfmul512(_mm512_maskz_loadu_epi8(smk, sp_act[i] + off), m));
             }
             _mm512_mask_storeu_epi8(dst + off, mk, a0);

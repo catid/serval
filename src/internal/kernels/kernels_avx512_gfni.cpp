@@ -294,7 +294,11 @@ SERVAL_FORCE_INLINE __mmask64 tail_mask64(size_t rem) noexcept {
 }
 
 SERVAL_FORCE_INLINE __m512i zmm_bcast8(uint8_t c) noexcept {
-    return _mm512_set1_epi64(static_cast<long long>(kLocalGf8MulMat.m[c]));
+    long long v = static_cast<long long>(kLocalGf8MulMat.m[c]);
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm512_set1_epi64(v);
 }
 
 SERVAL_FORCE_INLINE __m512i zmm_gfmul(__m512i a, __m512i mat) noexcept {
@@ -1559,7 +1563,11 @@ SERVAL_NOINLINE void gfni512_matmul_gf16_row1_32(uint8_t* dp0,
         return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
     };
     const auto bc = [](uint8_t c) noexcept {
-        return _mm256_set1_epi64x(static_cast<long long>(kLocalGf8MulMat.m[c]));
+        long long v = static_cast<long long>(kLocalGf8MulMat.m[c]);
+#if defined(__clang__) && (__clang_major__ < 19)
+        __asm__("" : "+r"(v));
+#endif
+        return _mm256_set1_epi64x(v);
     };
     const auto gm = [](__m256i a, __m256i m) noexcept {
         return _mm256_gf2p8affine_epi64_epi8(a, m, 0);

@@ -1,5 +1,6 @@
 // Live Node.js V8 Zero-Import ABI, Bit-Exact Parity & SIMD128 vs Scalar Benchmark Suite for Serval.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -7,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   loadServalWasm,
+  loadServalWasmAuto,
   SERVAL_ALIGNMENT_BYTES,
   SERVAL_FRAMING,
   SERVAL_ISA,
@@ -451,6 +453,10 @@ function verifyStreamingParity(simdMod, scalarMod, cfg) {
   const lostSet = new Set();
   const recSimd = new Map();
   const recScal = new Map();
+  const hWireSimd = crypto.createHash("sha256");
+  const hWireScal = crypto.createHash("sha256");
+  const hRecSimd = crypto.createHash("sha256");
+  const hRecScal = crypto.createHash("sha256");
 
   try {
     for (let seq = 0; seq < cfg.totalPackets; seq++) {
@@ -499,6 +505,8 @@ function verifyStreamingParity(simdMod, scalarMod, cfg) {
           const repB = encScal.emitRepairCopy(req);
           assert.equal(repA.end, repB.end, `${cfg.label}: wire end mismatch`);
           assertBytesEqual(repA.wire, repB.wire, `${cfg.label} seq=${seq} r=${r} wire`);
+          hWireSimd.update(repA.wire);
+          hWireScal.update(repB.wire);
           if (cfg.mode === SERVAL_MODE.TINY && cfg.S <= 64) {
             assert.equal(repA.bytes, 67, "Tiny mode wire frame must be exact 67 bytes");
           }
@@ -529,6 +537,8 @@ function verifyStreamingParity(simdMod, scalarMod, cfg) {
     assert.equal(tailBatchA.length, tailBatchB.length);
     for (let i = 0; i < tailBatchA.length; i++) {
       assertBytesEqual(tailBatchA[i], tailBatchB[i], `${cfg.label} tailBatch[${i}]`);
+      hWireSimd.update(tailBatchA[i]);
+      hWireScal.update(tailBatchB[i]);
     }
     for (const w of tailBatchA) {
       let st = decSimd.addRepair(w);
@@ -563,7 +573,14 @@ function verifyStreamingParity(simdMod, scalarMod, cfg) {
       assert.equal(pB.priority, priorities[seq]);
       assertBytesEqual(pA.payload, sources[seq], `${cfg.label} SIMD128 payload seq=${seq}`);
       assertBytesEqual(pB.payload, sources[seq], `${cfg.label} Scalar payload seq=${seq}`);
+      hRecSimd.update(pA.payload);
+      hRecScal.update(pB.payload);
     }
+    const wireDigest = hWireSimd.digest("hex");
+    const recDigest = hRecSimd.digest("hex");
+    assert.equal(wireDigest, hWireScal.digest("hex"), `${cfg.label}: wire SHA-256 mismatch`);
+    assert.equal(recDigest, hRecScal.digest("hex"), `${cfg.label}: recovered SHA-256 mismatch`);
+    return { wireDigest, recDigest };
   } finally {
     encSimd.destroy();
     encScal.destroy();
@@ -673,11 +690,14 @@ async function main() {
   const wasmDir = resolveWasmDir();
   const simdPath = path.join(wasmDir, "serval_simd128.wasm");
   const scalarPath = path.join(wasmDir, "serval_scalar.wasm");
+  const relaxedPath = path.join(wasmDir, "serval_relaxed_simd128.wasm");
+  const hasRelaxed = fs.existsSync(relaxedPath);
   const simdSize = fs.statSync(simdPath).size;
   const scalarSize = fs.statSync(scalarPath).size;
 
   const simdMod = await loadServalWasm(simdPath);
   const scalarMod = await loadServalWasm(scalarPath);
+  const relaxedMod = hasRelaxed ? await loadServalWasm(relaxedPath) : null;
 
   // 1. Zero-import & C99 ABI introspection verification
   assert.equal(WebAssembly.Module.imports(simdMod.module).length, 0, "serval_simd128.wasm must have 0 host imports");
@@ -688,9 +708,42 @@ async function main() {
   assert.equal(scalarMod.activeIsa(), SERVAL_ISA.SCALAR);
   assert.equal(simdMod.isaSupported(SERVAL_ISA.WASM_SIMD128), true);
   assert.equal(scalarMod.isaSupported(SERVAL_ISA.WASM_SIMD128), false);
+  if (relaxedMod) {
+    assert.equal(
+      WebAssembly.Module.imports(relaxedMod.module).length,
+      0,
+      "serval_relaxed_simd128.wasm must have 0 host imports"
+    );
+    assert.equal(relaxedMod.version(), "3.0.0");
+    assert.equal(relaxedMod.activeIsa(), SERVAL_ISA.WASM_SIMD128);
+    assert.equal(relaxedMod.isaSupported(SERVAL_ISA.WASM_SIMD128), true);
+  }
+
+  // Verify loadServalWasmAuto fallback order & rejection of missing/invalid modules
+  {
+    const simdBytes = fs.readFileSync(simdPath);
+    const scalarBytes = fs.readFileSync(scalarPath);
+    const relaxedBytes = hasRelaxed ? fs.readFileSync(relaxedPath) : null;
+    if (relaxedBytes && WebAssembly.validate(relaxedBytes)) {
+      const autoRel = await loadServalWasmAuto((fn) =>
+        fn === "serval_relaxed_simd128.wasm" ? relaxedBytes : fn === "serval_simd128.wasm" ? simdBytes : scalarBytes
+      );
+      assert.equal(autoRel.tier, "relaxed_simd128");
+      assert.equal(autoRel.codec.activeIsa(), SERVAL_ISA.WASM_SIMD128);
+    }
+    const autoSimd = await loadServalWasmAuto((fn) =>
+      fn === "serval_relaxed_simd128.wasm" ? new Uint8Array([0, 1, 2]) : fn === "serval_simd128.wasm" ? simdBytes : scalarBytes
+    );
+    assert.equal(autoSimd.tier, "simd128");
+    const autoScal = await loadServalWasmAuto((fn) => (fn === "serval_scalar.wasm" ? scalarBytes : null));
+    assert.equal(autoScal.tier, "scalar");
+    await assert.rejects(() => loadServalWasmAuto(() => null), WebAssembly.CompileError);
+  }
 
   console.log(
-    `[Serval WASM] Loaded 0-import reactors: serval_simd128.wasm (${simdSize} B, active_isa=WASM_SIMD128) & serval_scalar.wasm (${scalarSize} B, active_isa=SCALAR)`
+    `[Serval WASM] Loaded 0-import reactors: serval_simd128.wasm (${simdSize} B, active_isa=WASM_SIMD128)` +
+      (relaxedMod ? `, serval_relaxed_simd128.wasm (${fs.statSync(relaxedPath).size} B)` : "") +
+      ` & serval_scalar.wasm (${scalarSize} B, active_isa=SCALAR)`
   );
 
   runHostileContractSuite(simdMod, scalarMod);
@@ -794,8 +847,15 @@ async function main() {
   }
 
   for (const suite of paritySuites) {
-    verifyStreamingParity(simdMod, scalarMod, suite);
-    console.log(`  [PASS] Bit-exact wire & recovery parity: ${suite.label}`);
+    const digStrict = verifyStreamingParity(simdMod, scalarMod, suite);
+    if (relaxedMod) {
+      const digRelaxed = verifyStreamingParity(relaxedMod, scalarMod, suite);
+      assert.equal(digRelaxed.wireDigest, digStrict.wireDigest, `${suite.label}: relaxed vs strict wire SHA-256 mismatch`);
+      assert.equal(digRelaxed.recDigest, digStrict.recDigest, `${suite.label}: relaxed vs strict recovery SHA-256 mismatch`);
+    }
+    console.log(
+      `  [PASS] Bit-exact wire & recovery parity: ${suite.label} (wire_sha256=${digStrict.wireDigest.slice(0, 16)}, rec_sha256=${digStrict.recDigest.slice(0, 16)})`
+    );
   }
 
   // Round-6 [SV-R6-06]: Intra-arena WASM metadata view overlap in addRepairBatch + byteOffset === 0 check!

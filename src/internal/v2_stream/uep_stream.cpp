@@ -535,8 +535,7 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
                                             bool check_prefix_tier,
                                             uint8_t* out_data,
                                             size_t out_cap,
-                                            size_t& out_actual_len,
-                                            serval::IsaLevel isa = serval::IsaLevel::Scalar) noexcept {
+                                            size_t& out_actual_len) noexcept {
     if (fk == UepFieldKind::Gf32) {
         const uint8_t* p0 = slot_base;
         const uint8_t* p2 = slot_base + plane_stride;
@@ -607,36 +606,6 @@ inline void convert_gf8_bytes_to_gf32_planes(const uint8_t* gf8_src,
         if (out_cap < actual_len) return false;
         size_t i = 0u;
         size_t k = 1u;
-#if defined(__x86_64__) || defined(_M_X64)
-        if (isa != serval::IsaLevel::Scalar) {
-            for (; i + 32u <= actual_len; i += 32u, k += 16u) {
-                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + k));
-                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + k));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_data + i), _mm_unpacklo_epi8(a, b));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_data + i + 16u), _mm_unpackhi_epi8(a, b));
-            }
-        }
-#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
-        if (isa != serval::IsaLevel::Scalar) {
-            for (; i + 32u <= actual_len; i += 32u, k += 16u) {
-                uint8x16x2_t pair;
-                pair.val[0] = vld1q_u8(p0 + k);
-                pair.val[1] = vld1q_u8(p1 + k);
-                vst2q_u8(out_data + i, pair);
-            }
-        }
-#elif defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
-        if (isa == serval::IsaLevel::WasmSimd128) {
-            const size_t n_blocks16 = actual_len >> 5u;
-            if (n_blocks16 > 0u) {
-                stream_interleave2_wasm_simd128(out_data, p0 + 1u, p1 + 1u, n_blocks16);
-                i = n_blocks16 << 5u;
-                k = 1u + (n_blocks16 << 4u);
-            }
-        }
-#else
-        (void)isa;
-#endif
         for (; i + 2u <= actual_len; i += 2u, ++k) {
             out_data[i] = p0[k];
             out_data[i + 1u] = p1[k];
@@ -817,6 +786,7 @@ SERVAL_NOINLINE void pack_tiered_logical_to_slot(UepFieldKind fk,
                                                    size_t out_cap,
                                                    bool copy_payload,
                                                    size_t& out_payload_len,
+                                                   [[maybe_unused]] serval::IsaLevel isa,
                                                    bool skip_validate = false) noexcept {
     size_t payload_len = out_payload_len;
     if (!skip_validate) {
@@ -846,6 +816,48 @@ SERVAL_NOINLINE void pack_tiered_logical_to_slot(UepFieldKind fk,
         if (payload_len >= 1u) out_payload[0] = p3[0];
         size_t i = 1u;
         size_t k = 1u;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (isa != serval::IsaLevel::Scalar) {
+            for (; i + 64u <= payload_len; i += 64u, k += 16u) {
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + k));
+                const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + k));
+                const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + k));
+                const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + k));
+                const __m128i a_lo = _mm_unpacklo_epi8(v0, v1);
+                const __m128i a_hi = _mm_unpackhi_epi8(v0, v1);
+                const __m128i b_lo = _mm_unpacklo_epi8(v2, v3);
+                const __m128i b_hi = _mm_unpackhi_epi8(v2, v3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_payload + i +  0u), _mm_unpacklo_epi16(a_lo, b_lo));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_payload + i + 16u), _mm_unpackhi_epi16(a_lo, b_lo));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_payload + i + 32u), _mm_unpacklo_epi16(a_hi, b_hi));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_payload + i + 48u), _mm_unpackhi_epi16(a_hi, b_hi));
+            }
+        }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
+        if (isa != serval::IsaLevel::Scalar) {
+            for (; i + 64u <= payload_len; i += 64u, k += 16u) {
+                const uint8x16_t v0 = vld1q_u8(p0 + k);
+                const uint8x16_t v1 = vld1q_u8(p2 + k);
+                const uint8x16_t v2 = vld1q_u8(p1 + k);
+                const uint8x16_t v3 = vld1q_u8(p3 + k);
+                const uint16x8_t a_lo = vreinterpretq_u16_u8(vzip1q_u8(v0, v1));
+                const uint16x8_t a_hi = vreinterpretq_u16_u8(vzip2q_u8(v0, v1));
+                const uint16x8_t b_lo = vreinterpretq_u16_u8(vzip1q_u8(v2, v3));
+                const uint16x8_t b_hi = vreinterpretq_u16_u8(vzip2q_u8(v2, v3));
+                vst1q_u8(out_payload + i +  0u, vreinterpretq_u8_u16(vzip1q_u16(a_lo, b_lo)));
+                vst1q_u8(out_payload + i + 16u, vreinterpretq_u8_u16(vzip2q_u16(a_lo, b_lo)));
+                vst1q_u8(out_payload + i + 32u, vreinterpretq_u8_u16(vzip1q_u16(a_hi, b_hi)));
+                vst1q_u8(out_payload + i + 48u, vreinterpretq_u8_u16(vzip2q_u16(a_hi, b_hi)));
+            }
+        }
+#elif defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+        if (isa == serval::IsaLevel::WasmSimd128 && payload_len >= 65u) {
+            const size_t blocks = (payload_len - 1u) >> 6u;
+            stream_interleave4_wasm_simd128(out_payload + i, p0 + k, p2 + k, p1 + k, p3 + k, blocks);
+            i += blocks << 6u;
+            k += blocks << 4u;
+        }
+#endif
         for (; i + 4u <= payload_len; i += 4u, ++k) {
             out_payload[i + 0u] = p0[k];
             out_payload[i + 1u] = p2[k];
@@ -866,6 +878,32 @@ SERVAL_NOINLINE void pack_tiered_logical_to_slot(UepFieldKind fk,
         if (payload_len >= 1u) out_payload[0] = p1[1];
         size_t i = 1u;
         size_t k = 2u;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (isa != serval::IsaLevel::Scalar) {
+            for (; i + 32u <= payload_len; i += 32u, k += 16u) {
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + k));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + k));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_payload + i), _mm_unpacklo_epi8(a, b));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_payload + i + 16u), _mm_unpackhi_epi8(a, b));
+            }
+        }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(SERVAL_HAS_NEON) || defined(SERVAL_SWIFTPM_BUILD))
+        if (isa != serval::IsaLevel::Scalar) {
+            for (; i + 32u <= payload_len; i += 32u, k += 16u) {
+                const uint8x16_t a = vld1q_u8(p0 + k);
+                const uint8x16_t b = vld1q_u8(p1 + k);
+                vst1q_u8(out_payload + i, vzip1q_u8(a, b));
+                vst1q_u8(out_payload + i + 16u, vzip2q_u8(a, b));
+            }
+        }
+#elif defined(SERVAL_HAS_WASM_SIMD128_KERNELS)
+        if (isa == serval::IsaLevel::WasmSimd128 && payload_len >= 33u) {
+            const size_t blocks = (payload_len - 1u) >> 5u;
+            stream_interleave2_wasm_simd128(out_payload + i, p0 + k, p1 + k, blocks);
+            i += blocks << 5u;
+            k += blocks << 4u;
+        }
+#endif
         for (; i + 2u <= payload_len; i += 2u, ++k) {
             out_payload[i] = p0[k];
             out_payload[i + 1u] = p1[k];
@@ -5730,7 +5768,7 @@ SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_pop_recovered(UepDecoder* dec
         size_t payload_len = 0u;
         if (!validate_and_unpack_tiered_slot(
                 dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, dec->ring_qsimd[rsl],
-                max_slot, &peek_tier, nullptr, 0u, false, payload_len)) {
+                max_slot, &peek_tier, nullptr, 0u, false, payload_len, dec->kt->isa)) {
             unpin_ring_slot(dec, rsl);
             dec->deliv_head = (dec->deliv_head + 1u) % cap;
             dec->deliv_count -= 1u;
@@ -5759,7 +5797,7 @@ SERVAL_UEP_HOT_ALIGN64 serval_status_t uep_decoder_pop_recovered(UepDecoder* dec
         if (payload_len > 0u) {
             if (!validate_and_unpack_tiered_slot(
                     dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, dec->ring_qsimd[rsl],
-                    max_slot, &tier_val, out_data, out_cap, true, payload_len, /*skip_validate=*/true)) {
+                    max_slot, &tier_val, out_data, out_cap, true, payload_len, dec->kt->isa, /*skip_validate=*/true)) {
                 unpin_ring_slot(dec, rsl);
                 dec->deliv_head = (dec->deliv_head + 1u) % cap;
                 dec->deliv_count -= 1u;
@@ -5807,7 +5845,7 @@ serval_status_t uep_decoder_peek_recovered(const UepDecoder* dec,
         size_t payload_len = 0u;
         if (!validate_and_unpack_tiered_slot(
                 dec->layout.base_fk, slot_pl, dec->layout.base_plane_stride, dec->ring_qsimd[rsl],
-                max_slot, &peek_tier, nullptr, 0u, false, payload_len) ||
+                max_slot, &peek_tier, nullptr, 0u, false, payload_len, dec->kt->isa) ||
             (dec->opts.fixed_size != 0u && payload_len != static_cast<size_t>(dec->opts.packet_bytes))) {
             continue;
         }

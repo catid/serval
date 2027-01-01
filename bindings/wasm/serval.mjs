@@ -962,3 +962,14 @@ export class ServalDecoder {
     this._repSlotStride = 0;
   }
 }
+
+/** readBytes(filename) returns a BufferSource, or null if the variant is absent. */
+export async function loadServalWasmAuto(readBytes) {
+  for (const tier of ["relaxed_simd128", "simd128", "scalar"]) {
+    const bytes = await readBytes("serval_" + tier + ".wasm");
+    if (bytes != null && WebAssembly.validate(bytes)) {
+      return { tier, codec: await loadServalWasm(bytes) };
+    }
+  }
+  throw new WebAssembly.CompileError("No compatible Serval module");
+}

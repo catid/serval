@@ -353,7 +353,7 @@ The receiver knows packet 1’s tier from the application. It recovers packet 0�
 | Python | [Install and reuse packet buffers](../bindings/python/README.md) |
 | Apple | [SwiftPM](../Package.swift) exposes `CServal`. On macOS with Xcode, `./scripts/build_ios_xcframework.sh` builds iOS device and simulator slices. |
 | Android | Set `ANDROID_NDK_HOME` and run [build_android.sh](../scripts/build_android.sh) for `arm64-v8a`, `armeabi-v7a` and `x86_64`. The script enables 16 KiB ELF alignment. |
-| Linux ARM64 | Use the native CMake build. [Runtime dispatch](../simd_details.md) selects a supported NEON implementation. |
+| Linux ARM64 | Use the native CMake build. [Runtime dispatch](../simd_details.md) selects a supported NEON implementation; pass `-DSERVAL_SVE2=ON` on ARMv9 hosts to build optional runtime-dispatched SVE2 kernels. |
 | WebAssembly | [JavaScript module](../bindings/wasm/serval.mjs) and [TypeScript declarations](../bindings/wasm/serval.d.ts) |
 
 <details>
@@ -366,7 +366,7 @@ From the repository root, set `WASI_SDK_PATH` to your WASI SDK or provide a comp
 node bindings/wasm/test_node.mjs
 ```
 
-The default outputs are `build-wasm/dist/serval_simd128.wasm` and `build-wasm/dist/serval_scalar.wasm`. Pass the selected module’s bytes or URL to `loadServalWasm`. The wrapper exposes `plan`, `createEncoder` and `createDecoder`. Use `bigint` for sequence numbers.
+The default outputs are `build-wasm/dist/serval_simd128.wasm` and `build-wasm/dist/serval_scalar.wasm` (set `WASM_RELAXED_SIMD=ON` to also build `serval_relaxed_simd128.wasm`). Pass the selected module’s bytes or URL to `loadServalWasm`, or use `loadServalWasmAuto` to select the fastest supported tier automatically. The wrapper exposes `plan`, `createEncoder` and `createDecoder`. Use `bigint` for sequence numbers.
 
 The `View` methods borrow linear memory. Reusing scratch, growing memory or destroying a handle can invalidate a view. Use `emitRepairCopy` or copy a view before keeping it for asynchronous I/O. Release each handle with `destroy()`.
 
