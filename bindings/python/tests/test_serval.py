@@ -13,7 +13,7 @@ from serval.stream import _USE_FAST_CPYTHON_PYBUF, _PinnedBuffer
 
 
 def test_introspection() -> None:
-    assert serval.version() == "3.0.0"
+    assert serval.version() == "3.1.0"
     assert serval.isa_supported(serval.ISA.AUTO)
     assert serval.isa_supported(serval.ISA.SCALAR)
     assert serval.isa_supported(serval.active_isa())

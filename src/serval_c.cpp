@@ -599,7 +599,7 @@ extern "C" {
 // ============================================================================
 
 SERVAL_API const char* SERVAL_CALL serval_version(void) {
-    return "3.0.0";
+    return "3.1.0";
 }
 
 SERVAL_API const char* SERVAL_CALL serval_status_string(serval_status_t status) {

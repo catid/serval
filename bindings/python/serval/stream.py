@@ -279,7 +279,7 @@ class Outcome(IntEnum):
 
 def version() -> str:
     raw = _LIB.serval_version()
-    return raw.decode("ascii") if raw else "3.0.0"
+    return raw.decode("ascii") if raw else "3.1.0"
 
 
 def status_string(code: int) -> str:

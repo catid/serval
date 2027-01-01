@@ -702,8 +702,8 @@ async function main() {
   // 1. Zero-import & C99 ABI introspection verification
   assert.equal(WebAssembly.Module.imports(simdMod.module).length, 0, "serval_simd128.wasm must have 0 host imports");
   assert.equal(WebAssembly.Module.imports(scalarMod.module).length, 0, "serval_scalar.wasm must have 0 host imports");
-  assert.equal(simdMod.version(), "3.0.0");
-  assert.equal(scalarMod.version(), "3.0.0");
+  assert.equal(simdMod.version(), "3.1.0");
+  assert.equal(scalarMod.version(), "3.1.0");
   assert.equal(simdMod.activeIsa(), SERVAL_ISA.WASM_SIMD128);
   assert.equal(scalarMod.activeIsa(), SERVAL_ISA.SCALAR);
   assert.equal(simdMod.isaSupported(SERVAL_ISA.WASM_SIMD128), true);
@@ -714,7 +714,7 @@ async function main() {
       0,
       "serval_relaxed_simd128.wasm must have 0 host imports"
     );
-    assert.equal(relaxedMod.version(), "3.0.0");
+    assert.equal(relaxedMod.version(), "3.1.0");
     assert.equal(relaxedMod.activeIsa(), SERVAL_ISA.WASM_SIMD128);
     assert.equal(relaxedMod.isaSupported(SERVAL_ISA.WASM_SIMD128), true);
   }

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(serval
-    VERSION 3.0.0
+    VERSION 3.1.0
     DESCRIPTION "Serval: Zero-Delay Causal Sliding-Window Streaming Erasure Coding"
     LANGUAGES C CXX
 )

@@ -301,7 +301,7 @@ static inline SERVAL_MAYBE_UNUSED void serval_decoder_limits_default(serval_deco
 
 /* Introspection (4) */
 
-/* Return semantic library version string ("3.0.0"). */
+/* Return semantic library version string ("3.1.0"). */
 SERVAL_API const char *SERVAL_CALL serval_version(void);
 
 /* Return human-readable constant name for any serval_status_t value. */
