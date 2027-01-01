@@ -1185,6 +1185,10 @@ if(SERVAL_INSTALL)
     if(WIN32 AND NOT SERVAL_BUILD_SHARED)
         set(_serval_pc_libname "serval_static")
     endif()
+    if(NOT TARGET serval_shared AND _serval_pc_private)
+        string(APPEND _serval_pc_libname " ${_serval_pc_private}")
+        set(_serval_pc_private "")
+    endif()
     file(WRITE "${_serval_pc}"
 "prefix=${_serval_pc_prefix}
 exec_prefix=\${prefix}
