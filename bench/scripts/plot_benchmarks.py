@@ -73,7 +73,7 @@ ISA_DISPLAY = {
 
 APPROVED_PLACEMENTS = {"compact", "ccd_spread"}
 APPROVED_COPY_MODES = {"copy_staged", "ptr_only", "encode_only"}
-WAVE_C4_M2_COLS = (
+STREAMING_M2_COLS = (
     "per_worker_source_pkts", "per_worker_repair_pkts", "per_worker_recovered_pkts",
     "placement", "output_copy_mode",
 )
@@ -103,11 +103,11 @@ def resolve_codec_label(ck, isa_map, ctx=""):
 
 
 # ============================================================================
-# Strict Typed CSV Loading & Validation Helpers (B10 / P0-4 / P0-2 / P1-7)
+# Strict Typed CSV Loading & Validation Helpers
 # ============================================================================
 def load_csv(path, required_cols=None, require_m2_c4_group=False):
     """Strict CSV loader rejecting strict-CSV syntax errors, embedded newlines, duplicate/blank headers,
-    mismatched row widths, missing required columns, and partial Wave C-4 streaming column groups."""
+    mismatched row widths, missing required columns, and partial streaming column groups."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Required benchmark CSV not found: {path}")
     bname = os.path.basename(path)
@@ -137,11 +137,11 @@ def load_csv(path, required_cols=None, require_m2_c4_group=False):
                 if missing:
                     raise ValueError(f"{bname}: missing required column(s): {missing}")
             if require_m2_c4_group:
-                c4_present = [c for c in WAVE_C4_M2_COLS if c in seen]
-                if 0 < len(c4_present) < len(WAVE_C4_M2_COLS):
+                streaming_cols = [c for c in STREAMING_M2_COLS if c in seen]
+                if 0 < len(streaming_cols) < len(STREAMING_M2_COLS):
                     raise ValueError(
-                        f"{bname}: partial Wave C-4 streaming columns present ({c4_present}); "
-                        f"expected all 5 of {list(WAVE_C4_M2_COLS)} or none"
+                        f"{bname}: partial streaming columns present ({streaming_cols}); "
+                        f"expected all 5 of {list(STREAMING_M2_COLS)} or none"
                     )
             rows = []
             for line_num, raw_row in enumerate(reader, start=2):
@@ -218,7 +218,7 @@ def is_compact_placement(row, ctx=""):
 
 
 def is_compact_staged(row, ctx=""):
-    """Select canonical compact + copy_staged rows while validating Wave C-4 enum columns."""
+    """Select canonical compact + copy_staged rows while validating enum columns."""
     if not is_compact_placement(row, ctx):
         return False
     if "output_copy_mode" in row:
@@ -386,7 +386,7 @@ def plot_mode2_isa_and_competitors():
             continue
         suite = as_str(r, "suite", ctx)
         if suite not in ("m2", "r4", "t32"):
-            raise ValueError(f"{ctx}: unexpected retired/unknown suite={suite!r}")
+            raise ValueError(f"{ctx}: unknown suite={suite!r}")
         if not _is_1t_warm(r, ctx):
             continue
         isa = as_str(r, "isa", ctx).lower()
@@ -437,7 +437,7 @@ def plot_mode2_isa_and_competitors():
     comp_enc["serval_256"] = list(r4_enc_win["avx2"])
     comp_dec["serval_512"] = list(m2_dec_15["avx512_gfni"])
 
-    swif_16k_probe = None
+    swif_16k_skipped = False
     for i, r in enumerate(c_rows, 2):
         ctx = f"mode2_streaming.csv:{i}"
         if as_int(r, "threads", ctx) != 1 or as_int(r, "S", ctx) != 1408:
@@ -462,7 +462,7 @@ def plot_mode2_isa_and_competitors():
                     raise ValueError(
                         f"{ctx}: SWiF 16K skipped_slow probe has output_copy_mode={r['output_copy_mode']!r} != 'encode_only'"
                     )
-                swif_16k_probe = (nsrc_p, egbps_p)
+                swif_16k_skipped = True
             continue
         if not is_compact_staged(r, ctx):
             continue
@@ -476,7 +476,7 @@ def plot_mode2_isa_and_competitors():
     fig, axes = plt.subplots(2, 2, figsize=(14.0, 9.4))
     xticks = [128, 256, 1024, 4096, 8192, 16384]
 
-    # Top-left: R4 Encode Goodput across all 7 CPU ISAs (W=1024, 25% repair rate)
+    # Top-left: R4 Encode Goodput across x86-64 tiers and scalar (W=1024, 25% repair rate)
     ax_e_isa = axes[0, 0]
     x_isa = np.arange(len(ISA_ORDER), dtype=float)
     e_vals = [r4_enc_by_isa[isa] for isa in ISA_ORDER]
@@ -491,11 +491,11 @@ def plot_mode2_isa_and_competitors():
     style_log_axes(ax_e_isa, xticks=None, yticks=[0.05, 0.1, 0.2, 0.5, 1, 2, 5], xlog=False, ylog=True)
     ax_e_isa.set_xticks(x_isa)
     ax_e_isa.set_xticklabels([V2_ISA_TICK[i] for i in ISA_ORDER], fontsize=8.4)
-    ax_e_isa.set_title("Serval R4 Encode — All 7 CPU Backends (W = 1,024, 25% Repair)", pad=8)
+    ax_e_isa.set_title("Serval R4 Encode — x86-64 and Scalar (W = 1,024, 25% Repair)", pad=8)
     ax_e_isa.set_ylabel("Offered Media Throughput (GB/s)")
     ax_e_isa.set_ylim(min(0.04, min(e_vals) * 0.60), max(8.0, max(e_vals) * 1.75))
 
-    # Bottom-left: M2-DEC Decode Goodput across all 7 CPU ISAs (W = 128..4096, 5% loss)
+    # Bottom-left: M2-DEC Decode Goodput across x86-64 tiers and scalar (W = 128..4096, 5% loss)
     ax_d_isa = axes[1, 0]
     d_handles, d_labels = [], []
     d_all_y = []
@@ -512,7 +512,7 @@ def plot_mode2_isa_and_competitors():
         d_handles.append(line)
         d_labels.append(st["label"])
     style_log_axes(ax_d_isa, xticks=[128, 1024, 4096, 8192], yticks=[0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10])
-    ax_d_isa.set_title("Serval M2-DEC Decode — All 7 CPU Backends (5% Loss, In-Order)", pad=8)
+    ax_d_isa.set_title("Serval M2-DEC Decode — x86-64 and Scalar (5% Loss, In-Order)", pad=8)
     ax_d_isa.set_xlabel("Sliding Window Width W (log scale)")
     ax_d_isa.set_ylabel("Decode Goodput (GB/s)")
     ax_d_isa.set_xlim(96, 11000)
@@ -575,14 +575,11 @@ def plot_mode2_isa_and_competitors():
         "Serval Causal Sliding-Window Streaming (S = 1,408 B, 1 Core): Multi-ISA Portability & External Competitors",
         fontsize=13.5, fontweight="bold", y=0.99,
     )
-    if swif_16k_probe is not None:
-        swif_note = f"SWiF W=16K = {swif_16k_probe[0]}-src enc-only probe ({swif_16k_probe[1]:.4f} GB/s, decode skipped, ver=0)."
-    else:
-        swif_note = "SWiF W=16K: decode skipped (not plotted)."
+    swif_note = "SWiF at W=16K omitted because decode was skipped." if swif_16k_skipped else ""
     fig.text(
         0.5, 0.006,
         f"Notes: Serval R4 encode goodput = S / combined_ns at 25% repair cadence (c = 4). {swif_note}\n"
-        f"Only verified (verified=1) rows are plotted across results/serval_v2_benchmarks.csv and results/competitors/mode2_streaming.csv.",
+        f"Only verified (verified=1) rows are plotted from the streaming and competitor CSVs.",
         ha="center", fontsize=7.8, color="#555555", style="italic",
     )
     fig.tight_layout(rect=[0, 0.040, 1, 0.96])
@@ -679,7 +676,7 @@ def plot_v2_streaming_m2_r4_tiny():
             continue
         suite = as_str(r, "suite", ctx)
         if suite not in ("m2", "r4", "t32"):
-            raise ValueError(f"{ctx}: unexpected retired/unknown suite={suite!r}")
+            raise ValueError(f"{ctx}: unknown suite={suite!r}")
         isa = as_str(r, "isa", ctx).lower()
         W = as_int(r, "W", ctx)
         S = as_int(r, "S", ctx)
@@ -838,7 +835,7 @@ def plot_v2_streaming_m2_r4_tiny():
     ax_m2_loss.legend(loc="upper right", fontsize=8.3, frameon=True)
     ax_m2_loss.text(
         0.025, 0.05,
-        f"Fixed Decoder Workspace: {ws128_mib:.2f} MiB (W=128) | {ws1024_mib:.2f} MiB (W=1,024)",
+        f"In-order decoder workspace: {ws128_mib:.2f} MiB (W=128) | {ws1024_mib:.2f} MiB (W=1,024)",
         transform=ax_m2_loss.transAxes, ha="left", va="bottom", fontsize=7.9, color="#222222",
         bbox=dict(boxstyle="round,pad=0.28", facecolor="#F7F9FC", edgecolor="#B8C2D1", alpha=0.95),
     )
@@ -885,7 +882,7 @@ def plot_v2_streaming_m2_r4_tiny():
     ax_m2_isa.set_ylim(min(0.045, m2_isa_min * 0.58), max(18.0, m2_isa_max * 2.6))
     ax_m2_isa.legend(loc="upper right", fontsize=8.3, frameon=True)
 
-    # ---- Panel C: R4 Repair Emit Latency (p50 & p99 band) vs Fresh Siamese (W=128..16,384) ----
+    # ---- Panel C: R4 Repair Emit Latency (p50 & p99 band) vs Siamese (W=128..16,384) ----
     r4_ws = [128, 1024, 4096, 8192, 16384]
     siam_ws = [128, 256, 1024, 4096]
     r4_win_specs = [
@@ -948,7 +945,7 @@ def plot_v2_streaming_m2_r4_tiny():
         yticks=[0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0],
         xfmt=fmt_count, yfmt=_fmt_us, xlog=True, ylog=True,
     )
-    ax_r4_win.set_title("C. R4 Repair Emit Latency (p50 & p99 Band) vs Fresh Siamese (1,408 B, 1T)", pad=8, fontsize=10.5)
+    ax_r4_win.set_title("C. R4 Repair Emit Latency (p50 & p99 Band) vs Siamese (1,408 B, 1T)", pad=8, fontsize=10.5)
     ax_r4_win.set_xlabel("Sliding Window W (packets)")
     ax_r4_win.set_ylabel("Per-Repair Emit Latency (us, log)")
     ax_r4_win.set_xlim(100, 21000)
@@ -1107,7 +1104,7 @@ def plot_v2_streaming_m2_r4_tiny():
     ax_t64.legend(loc="upper left", fontsize=8.0, frameon=True)
 
     fig.suptitle(
-        "Serval Low-Latency Causal Streaming: M2-DEC, R4 vs Fresh Siamese, and Tiny 67-Byte Framing",
+        "Serval Low-Latency Causal Streaming: M2-DEC, R4 vs Siamese, and Tiny 67-Byte Framing",
         fontsize=13.5, fontweight="bold", y=0.993,
     )
     fig.tight_layout(rect=[0, 0.0, 1, 0.978])

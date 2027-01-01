@@ -135,7 +135,7 @@ The left panels show what changes when one CPU runs different SIMD kernels. The 
 - **Build an application** with the [C99 API](include/serval/serval.h), [C++20 wrapper](include/serval/serval.hpp), [Rust](bindings/rust/README.md), [Go](bindings/go/README.md) or [Python](bindings/python/README.md). [Usage](docs/USAGE.md) also covers [SwiftPM](Package.swift) and [WebAssembly](bindings/wasm/serval.mjs) with [TypeScript declarations](bindings/wasm/serval.d.ts).
 - **Understand the codec** with [worked packet examples](codec_details.md), the [wire and memory reference](code_math.md) and the [SIMD guide](simd_details.md). Serval has a portable scalar path and eight vector backends across x86, Arm and WebAssembly.
 - **Check the guarantees** in the [short math guide](math.md), [five detailed chapters](math_details.md) and [29 Lean theorems](proofs/serval_v2_bounds/README.md).
-- **Run an experiment** with the [UDP tools](simulations/README.md) or [video and relay simulations](simulations/uep_eval/README.md). Read the [paper](docs/papers/02_streaming_uep_fec.pdf) on [TDCommons](https://www.tdcommons.org/dpubs_series/14146/) or [Zenodo](https://doi.org/10.5281/zenodo.25472227), plus the [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389).
+- **Run an experiment** with the [UDP tools](simulations/README.md) or [video and relay simulations](simulations/uep_eval/README.md). Read the [paper](docs/papers/02_streaming_uep_fec.pdf) on [TDCommons](https://www.tdcommons.org/dpubs_series/14146/) or [Zenodo](https://doi.org/10.5281/zenodo.25472227), plus the [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576)).
 
 ## Credits and license
 

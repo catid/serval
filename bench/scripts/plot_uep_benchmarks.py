@@ -155,16 +155,18 @@ def plot_video_protection(uep_dir, out_dir):
     ]
     closed_suites = all_suites[1:]
 
+    # The video simulation charges a different repair size for Priority.
+    # Plot only schedules with matching wire accounting.
     arms = [
         ("B3_Serval_v2_R4", "Serval R4 (Equal Prot.)", "#CC3311"),
         ("B4_EW_RS_Tuned", "Expanding-Window RS", "#E67E00"),
         ("B4_EW_RS_Paced_Tau", "Time-Paced EW-RS", "#8E44AD"),
-        ("E11_R4_Unified_Champion", "Serval UEP (GF(2^32) Cauchy)", "#009988"),
-        ("E11_R4_GF8_M1_Schur_Champion", "Serval UEP (GF(2^8) Schur)", "#004488"),
     ]
-    plotted_arm_keys = {a[0] for a in arms}
+    required_arm_keys = {a[0] for a in arms} | {
+        "E11_R4_Unified_Champion", "E11_R4_GF8_M1_Schur_Champion",
+    }
 
-    # Validate EVERY row in the video summary CSV BEFORE filtering to TL3_0B (PUB-P2-17)
+    # Validate EVERY row in the video summary CSV BEFORE filtering to TL3_0B
     seen_all = set()
     lookup = {}
     suite_cells = {}
@@ -198,8 +200,8 @@ def plot_video_protection(uep_dir, out_dir):
         cap_ex = parse_int(r, "capacity_exceeded", ctx)
         if cap_ex < 0:
             raise ValueError(f"{ctx}: negative capacity_exceeded={cap_ex}")
-        if (r["gop_mode"] == "TL3_0B" or r["arm"] in plotted_arm_keys) and cap_ex != 0:
-            raise ValueError(f"{ctx}: nonzero capacity_exceeded={cap_ex} on TL3_0B/plotted arm")
+        if (r["gop_mode"] == "TL3_0B" or r["arm"] in required_arm_keys) and cap_ex != 0:
+            raise ValueError(f"{ctx}: nonzero capacity_exceeded={cap_ex} on TL3_0B/required arm")
 
         l0 = parse_finite_float(r, "playable_l0_pct", ctx)
         _all = parse_finite_float(r, "playable_all_pct", ctx)
@@ -216,7 +218,7 @@ def plot_video_protection(uep_dir, out_dir):
             lookup[key] = (l0, frz / 1000.0)
 
     for s_key, _ in all_suites:
-        for a_key, _, _ in arms:
+        for a_key in sorted(required_arm_keys):
             if (s_key, a_key) not in lookup:
                 raise ValueError(f"Missing required video protection cell {(s_key, a_key)}")
 
@@ -228,13 +230,13 @@ def plot_video_protection(uep_dir, out_dir):
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 6.1), dpi=200)
     fig.suptitle(
-        "Serval Priority UEP — 1080p60 3-Layer Live Video Protection Under Strict 1.25x Chronological Wire Cap",
+        "Serval R4 and expanding-window Reed–Solomon • 1080p60 video with a 25% wire budget",
         fontsize=13.0, fontweight="bold", y=0.97, color="#111111",
     )
 
     # Panel (a): Playable Base-Layer (L0) Frames (%) across all 6 suites
     x1 = np.arange(len(all_suites), dtype=float)
-    width1 = 0.155
+    width1 = 0.245
     offsets1 = (np.arange(len(arms)) - (len(arms) - 1) / 2.0) * width1
 
     for idx, (a_key, label, color) in enumerate(arms):
@@ -243,7 +245,7 @@ def plot_video_protection(uep_dir, out_dir):
             x1 + offsets1[idx], vals, width=width1 * 0.93,
             label=label, color=color, edgecolor="#1F2937", linewidth=0.55, zorder=3,
         )
-        if a_key == "E11_R4_GF8_M1_Schur_Champion":
+        if a_key == "B4_EW_RS_Paced_Tau":
             for xi, v in zip(x1 + offsets1[idx], vals):
                 ax1.text(
                     xi, v + 0.9, f"{v:.1f}%", ha="center", va="bottom",
@@ -254,7 +256,7 @@ def plot_video_protection(uep_dir, out_dir):
     ax1.set_ylabel("Playable Key/Base-Layer Frames (%)")
     ax1.set_xticks(x1)
     ax1.set_xticklabels([lbl for _, lbl in all_suites])
-    ax1.set_ylim(20.0, 101.5)
+    ax1.set_ylim(0.0, 101.5)
     ax1.yaxis.set_major_locator(ticker.MultipleLocator(10))
     ax1.grid(axis="y", zorder=0)
     ax1.spines["top"].set_visible(False)
@@ -262,7 +264,7 @@ def plot_video_protection(uep_dir, out_dir):
 
     # Panel (b): Video Freeze Duration (s/min) across the 5 Closed-Loop interactive suites
     x2 = np.arange(len(closed_suites), dtype=float)
-    width2 = 0.155
+    width2 = 0.245
     offsets2 = (np.arange(len(arms)) - (len(arms) - 1) / 2.0) * width2
 
     for idx, (a_key, label, color) in enumerate(arms):
@@ -271,7 +273,7 @@ def plot_video_protection(uep_dir, out_dir):
             x2 + offsets2[idx], vals, width=width2 * 0.93,
             label=label, color=color, edgecolor="#1F2937", linewidth=0.55, zorder=3,
         )
-        if a_key in ("B3_Serval_v2_R4", "E11_R4_GF8_M1_Schur_Champion"):
+        if a_key in ("B3_Serval_v2_R4", "B4_EW_RS_Paced_Tau"):
             txt_color = "#8B1A0E" if a_key == "B3_Serval_v2_R4" else "#003366"
             for xi, v in zip(x2 + offsets2[idx], vals):
                 ax2.text(
@@ -279,7 +281,7 @@ def plot_video_protection(uep_dir, out_dir):
                     fontsize=7.5, fontweight="bold", color=txt_color, zorder=5,
                 )
 
-    ax2.set_title("(b) Closed-Loop Interactive Freeze Duration (s/min, Lower Is Better)", pad=10)
+    ax2.set_title("(b) Closed-Loop Reference-Chain Freeze (s/min, Lower Is Better)", pad=10)
     ax2.set_ylabel("Video Freeze Time (seconds / minute)")
     ax2.set_xticks(x2)
     ax2.set_xticklabels([lbl for _, lbl in closed_suites])
@@ -292,12 +294,12 @@ def plot_video_protection(uep_dir, out_dir):
     handles, labels = ax1.get_legend_handles_labels()
     fig.legend(
         handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.915),
-        ncol=5, frameon=True, facecolor="white", edgecolor="#CBD5E1",
+        ncol=3, frameon=True, facecolor="white", edgecolor="#CBD5E1",
         columnspacing=1.2, handletextpad=0.5,
     )
     fig.text(
         0.5, 0.015,
-        f"Source: simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv "
+        f"Video simulation "
         f"(TL3_0B 3-layer hierarchy: Open-Loop {open_cells} cells x 8 seeds = {open_cells * 8:,} runs/bar; "
         f"Closed-Loop {closed_cells} cells x 8 seeds = {closed_cells * 8:,} runs/bar; "
         f"wire ratio <= 1.250000 incl. paid RTCP NACK/PLI).",
@@ -313,7 +315,7 @@ def plot_video_protection(uep_dir, out_dir):
 
 
 def _validate_throughput_rows(rows, label, expected_isa=None):
-    """Validate EVERY row in a throughput CSV prior to series filtering (PUB-P2-17)."""
+    """Validate EVERY row in a throughput CSV before series filtering."""
     validate_uniform_provenance(rows, label)
     seen = set()
     for idx, r in enumerate(rows, start=1):
@@ -352,7 +354,7 @@ def plot_uep_throughput(uep_dir, out_dir):
     isa_rows = load_strict_csv(isa_csv, req_cols)
     sfu_rows = load_strict_csv(sfu_csv, req_cols)
 
-    # Validate ALL rows in BOTH throughput CSVs before filtering to plotted series (PUB-P2-17)
+    # Validate ALL rows in BOTH throughput CSVs before filtering to plotted series
     _validate_throughput_rows(isa_rows, "r4_stage3_multi_isa_sr_ab.csv")
     _validate_throughput_rows(sfu_rows, "r4_stage1_sfu_multistream.csv", expected_isa="Avx512Gfni")
 
@@ -367,8 +369,8 @@ def plot_uep_throughput(uep_dir, out_dir):
         ("Scalar", "Scalar"),
     ]
     isa_engines = [
-        ("V2_UEP_GF8_M1_Schur", "Priority UEP GF(2^8) Norm-Cauchy (H-First)", "#004488"),
-        ("V2_UEP_GF8_M1_Schur_FullScope", "Priority UEP GF(2^8) Norm-Cauchy (Full-Scope)", "#009988"),
+        ("V2_UEP_GF8_M1_Schur", "Priority UEP GF(2^8) (H-First)", "#004488"),
+        ("V2_UEP_GF8_M1_Schur_FullScope", "Priority UEP GF(2^8) (Full-Scope)", "#009988"),
         ("V2_UEP_GF16_M3", "Priority UEP GF(2^16) Cauchy", "#8E44AD"),
         ("V2_STREAM_R4_FullSlot1204", "General R4 Streaming (1,204 B Slot)", "#E67E00"),
     ]
@@ -392,7 +394,7 @@ def plot_uep_throughput(uep_dir, out_dir):
     thread_pts = [1, 2, 4, 8, 16]
     sfu_series = [
         ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm",
-         "UEP GF(2^8) Norm-Cauchy Encode (Warm)", "#004488", "-", "o"),
+         "UEP GF(2^8) Encode (Warm)", "#004488", "-", "o"),
         ("V2_UEP_GF16_M3", "Encode", "L1_L2_warm",
          "UEP GF(2^16) Cauchy Encode (Warm)", "#8E44AD", "-", "s"),
         ("V2_UEP_GF8_M1_Schur", "Encode", "Cold_SFU_32x",
@@ -438,7 +440,7 @@ def plot_uep_throughput(uep_dir, out_dir):
                 )
 
     ylim1 = max(14.3, math.ceil((max_y1 * 1.15) / 2.0) * 2.0)
-    ax1.set_title("(a) 1-Core UEP Encode Across 6 Backends (W = 128, Mean ± 95% CI)", pad=10)
+    ax1.set_title("(a) 1-Core UEP Encode Across 6 Backends (Priority W = 128, Mean ± 95% CI)", pad=10)
     ax1.set_ylabel("Offered Media Throughput (GB/s)")
     ax1.set_xticks(x1)
     ax1.set_xticklabels([lbl for _, lbl in isa_order])
@@ -504,8 +506,8 @@ def plot_uep_throughput(uep_dir, out_dir):
 
     fig.text(
         0.5, 0.015,
-        f"Source: simulations/uep_eval/results/{{r4_stage3_multi_isa_sr_ab,r4_stage1_sfu_multistream}}.csv "
-        f"({host_label}, W = 128, packet_bytes = 1200/1204, 24+4 cohorts [3 pkts dropped], "
+        f"Single-worker and relay benchmarks "
+        f"({host_label}, Priority W = 128, packet_bytes = 1200/1204, 24+4 cohorts [3 pkts dropped], "
         f"100% memcmp-verified on Decode & SFU_Relay).",
         ha="center", va="bottom", fontsize=8.1, color="#475569",
     )

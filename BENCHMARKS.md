@@ -292,7 +292,7 @@ A 60 fps video can freeze even after the network starts delivering every new pac
 
 ![Playable base-layer frames and reference-chain freeze across feedback timings, under the recorded 1.25× budget](docs/charts/serval_uep_video_protection.png)
 
-The [video results](simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv) use 24 held-out three-layer traces, 25% extra wire budget and modeled playout. At **100 ms deadline and 60 ms RTT**, the Priority schedule below can spend part of that budget on feedback and resends. The R4 row sends no resends. Each row covers 768 trials. Freeze is in seconds per minute and resends are totals.
+The [video simulation](simulations/uep_eval/results/r4_stage2_full_shootout_summary.csv) uses 24 three-layer traces, a 25% wire allowance and modeled playout. The table gives the **100 ms deadline, 60 ms RTT** case. Each row covers 768 trials. Freeze is in seconds per minute and resends are totals.
 
 | Schedule | Playable base | Playable all | Reference freeze | Display freeze | Resends |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -300,29 +300,12 @@ The [video results](simulations/uep_eval/results/r4_stage2_full_shootout_summary
 | Tuned expanding-window RS | 86.61% | 82.85% | 9.52 | 10.29 | 0 |
 | Time-paced expanding-window RS | 87.04% | 83.10% | 9.34 | 10.14 | 0 |
 | Time-paced RS with NACK | 87.29% | 82.13% | 9.73 | 10.72 | 112,412 |
-| Priority, wider field experiment | 87.59% | 83.32% | 8.65 | 10.01 | 110,369 |
-| Priority, byte field with Schur elimination | 87.75% | 83.48% | 8.55 | 9.91 | 110,396 |
 
-**These are measurements of particular schedules and framing assumptions.** The saved comparison budgets a 16-byte Priority header. The library's [Priority header](code_math.md#priority) is 20 bytes. The [trace guide](simulations/uep_eval/README.md) shows how to measure the current build and how the simulation charges source framing, repairs, NACKs, picture loss indications and resends.
+The chart compares General R4 with two expanding-window Reed–Solomon schedules. Adding negative acknowledgments to the paced schedule raises the playable base-layer fraction slightly here, but also increases both freeze measures.
 
-<details>
-<summary>What if a round trip takes longer than the deadline?</summary>
-
-The byte-field Priority schedule disables resends when the remaining time after RTT and a 5.5 ms margin is nonpositive. Here are its five closed-loop cases.
-
-| Deadline ms | RTT ms | Playable base | Reference s/min | Display s/min | Resends |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 33.3 | 60 | 89.93% | 7.71 | 8.87 | 0 |
-| 50 | 20 | 90.68% | 7.10 | 8.69 | 93,853 |
-| 50 | 60 | 85.91% | 9.85 | 11.02 | 0 |
-| 50 | 120 | 85.52% | 10.09 | 11.24 | 0 |
-| 100 | 60 | 87.75% | 8.55 | 9.91 | 110,396 |
-
-There is no universal winner. At a 50 ms deadline and 60 ms RTT, time-paced expanding-window Reed–Solomon records **10.87 s/min** of display freeze against **11.02** for Priority. The chart's right panel uses reference freeze, where the same rows give 9.86 and 9.85 s/min.
+For a Priority comparison, [run a trace](simulations/uep_eval/README.md) with the library’s [20-byte header](code_math.md#priority). Count each complete repair against the wire budget before scheduling it.
 
 The open-loop 50 ms case uses six channels and 1,152 trials per bar. Closed loop uses four channels. Comparing those bars changes both the controller and the channel mix.
-
-</details>
 
 ## How do I repeat a measurement?
 

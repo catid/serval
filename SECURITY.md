@@ -1,11 +1,5 @@
 # Security Policy
 
-## Supported Versions
-
-| Version | Supported |
-| ------- | --------- |
-| 1.0.x | Yes |
-
 ## Reporting a Vulnerability
 
 If you discover a memory safety issue, out-of-bounds read/write, integer overflow, undefined behavior, denial-of-service crash on untrusted wire input, or silent data-corruption bug in Serval (`catid/serval`) — including the C++20 core library, C99 ABI (`libserval`), wire framing parsers, or Rust/Go/Python bindings — please report it privately via GitHub Security Advisories at `https://github.com/catid/serval/security/advisories` rather than opening a public issue.

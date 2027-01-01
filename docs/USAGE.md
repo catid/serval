@@ -18,6 +18,8 @@ ctest --test-dir build --output-on-failure
 
 The [C program](../examples/stream_c_example.c) drops packets 20 through 25 and asks for six repairs. It checks all 64 payloads, including zero-length packets. The [C++ program](../examples/stream_example.cpp) interleaves repairs with 320 variable-length sources.
 
+CTest includes a [cyclic burst test](../tests/test_cyclic_burst.cpp). It sends 200 originals followed by 312 tail repairs with a 256-packet General window. Erasing 312 consecutive packets at each of the 512 circular starting positions leaves 200 packets. All starts recover with at most 200 live variables. This bound describes that test pattern.
+
 <details>
 <summary>How do I link a separate application?</summary>
 
@@ -40,6 +42,8 @@ target_compile_features(my_app PRIVATE cxx_std_20)
 ```
 
 `serval::serval` is static. Use `serval::serval_shared` if you built the shared library and want dynamic linking. For a C99 caller, omit the C++ compile feature and enable C++ in the project for the static link. With a manual build, compile the C file as C and link the static archive with the C++ driver. The install also provides `serval.pc` under the library directory’s `pkgconfig` folder.
+
+The default configuration uses `-DSERVAL_PGO_MODE=OFF` and `-DSERVAL_SVE2=OFF`. See the [dispatch guide](../simd_details.md) for the optional Linux Arm kernels.
 
 For multi-configuration generators, add `--config Release` to build and install commands and `-C Release` to CTest. The executable may live under `build/Release/`.
 
@@ -366,7 +370,9 @@ From the repository root, set `WASI_SDK_PATH` to your WASI SDK or provide a comp
 node bindings/wasm/test_node.mjs
 ```
 
-The default outputs are `build-wasm/dist/serval_simd128.wasm` and `build-wasm/dist/serval_scalar.wasm` (set `WASM_RELAXED_SIMD=ON` to also build `serval_relaxed_simd128.wasm`). Pass the selected module’s bytes or URL to `loadServalWasm`, or use `loadServalWasmAuto` to select the fastest supported tier automatically. The wrapper exposes `plan`, `createEncoder` and `createDecoder`. Use `bigint` for sequence numbers.
+The build option `SERVAL_WASM_RELAXED_SIMD` defaults to `OFF`. For TypeScript with NodeNext resolution, see [serval.d.mts](../bindings/wasm/serval.d.mts).
+
+The default outputs are `build-wasm/dist/serval_simd128.wasm` and `build-wasm/dist/serval_scalar.wasm` (set `WASM_RELAXED_SIMD=ON` to also build `serval_relaxed_simd128.wasm`). Pass the selected module’s bytes or URL to `loadServalWasm`, or use `loadServalWasmAuto` to probe relaxed SIMD128, SIMD128 and scalar in that order. The wrapper exposes `plan`, `createEncoder` and `createDecoder`. Use `bigint` for sequence numbers.
 
 The `View` methods borrow linear memory. Reusing scratch, growing memory or destroying a handle can invalidate a view. Use `emitRepairCopy` or copy a view before keeping it for asynchronous I/O. Release each handle with `destroy()`.
 

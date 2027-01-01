@@ -10,7 +10,7 @@ At a window of 1,024 packets, the Siamese results include **2.804 µs**, **2.869
 
 Pick the file before comparing numbers. The two progressive files also record time to the first recovery in a burst. The main matrix times recovery of the whole burst.
 
-The [environment record](environment.txt) identifies a Threadripper 9980X, Linux 6.8 and GCC 13.3. The three library revisions are Siamese `e19e75d`, CauchyCaterpillar `14b506a` and SWiF-Codec `5d86635`. See the [harness guide](../../bench/competitors/README.md) for build commands and packet schedules.
+The [environment record](environment.txt) identifies a Threadripper 9980X, Linux 6.8 and GCC 13.3. The [comparison driver](../../bench/competitors/scripts/run_all.sh) selects the Siamese, CauchyCaterpillar and SWiF-Codec sources. See the [harness guide](../../bench/competitors/README.md) for build commands and packet schedules.
 
 ## How much source traffic passes through one worker?
 

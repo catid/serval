@@ -108,7 +108,7 @@ Mandatory sources enter the ledger as they are released. The chronological exces
 
 For the Priority job above, source framing adds 9 bytes and repair framing adds 8 bytes to the complete Serval repair. Each NACK or picture loss indication (PLI) costs 16 bytes. The default excludes IP and UDP. Add `--udp-ip-overhead 28` to charge those bytes per datagram. See the separate [28-byte sensitivity results](results/r4_stage2_udpip28_sensitivity.csv).
 
-**Check the header size before comparing runs.** The saved video experiment (`git_sha` `483d87d95b01`) accounts for a 16-byte Priority header inside the repair. The [wire format](../../code_math.md#priority) uses **20 bytes**. The command above charges the actual frame returned by the library. A four-byte difference can change which repair fits.
+**Measure the complete repair.** Priority uses a [20-byte header](../../code_math.md#priority). Charge the actual frame returned by the library plus transport framing. Even a few extra bytes can decide whether a repair fits the deadline and budget.
 
 <details>
 <summary>When can a resend help?</summary>
