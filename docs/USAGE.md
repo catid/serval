@@ -372,7 +372,7 @@ node bindings/wasm/test_node.mjs
 
 The build option `SERVAL_WASM_RELAXED_SIMD` defaults to `OFF`. For TypeScript with NodeNext resolution, see [serval.d.mts](../bindings/wasm/serval.d.mts).
 
-The default outputs are `build-wasm/dist/serval_simd128.wasm` and `build-wasm/dist/serval_scalar.wasm` (set `WASM_RELAXED_SIMD=ON` to also build `serval_relaxed_simd128.wasm`). Pass the selected module’s bytes or URL to `loadServalWasm`, or use `loadServalWasmAuto` to probe relaxed SIMD128, SIMD128 and scalar in that order. The wrapper exposes `plan`, `createEncoder` and `createDecoder`. Use `bigint` for sequence numbers.
+The default outputs are `build-wasm/dist/serval_simd128.wasm` and `build-wasm/dist/serval_scalar.wasm` (set `WASM_RELAXED_SIMD=ON` to also build `serval_relaxed_simd128.wasm`). Pass module bytes, a browser URL or a Node file path to `loadServalWasm`. To probe Relaxed SIMD, SIMD128 and scalar in order, call `loadServalWasmAuto(readBytes)`. The callback takes a filename and returns bytes or `null` for a missing file. It may be asynchronous. The loader resolves to `{ tier, codec }`. The wrapper exposes `plan`, `createEncoder` and `createDecoder`. Use `bigint` for sequence numbers.
 
 The `View` methods borrow linear memory. Reusing scratch, growing memory or destroying a handle can invalidate a view. Use `emitRepairCopy` or copy a view before keeping it for asynchronous I/O. Release each handle with `destroy()`.
 

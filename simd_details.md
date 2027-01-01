@@ -14,6 +14,8 @@ Serval uses the same byte polynomial (`0x11D`) across the [field kernels](src/in
 
 On Linux AArch64, `SERVAL_SVE2` defaults to `OFF`. Enabling it adds [specialized operations](src/serval_sve2.cpp) behind NEON. The [feature check](src/serval_sve2.hpp) requires ASIMD, SHA3, AES, PMULL, SVE, SVE2, SVE-AES, SVE-PMULL and SVE-BITPERM.
 
+The [streaming kernels](src/internal/v2_stream/v2_stream_neon.cpp) can use SVE2 to scale at least 256 bytes by a byte coefficient greater than one. The five-row update also needs at least 256 bytes per row, a vector length of at least 32 bytes, five contiguous destinations, accumulation enabled and a first coefficient of one.
+
 The [Priority implementation](src/internal/v2_stream/uep_stream.cpp) dispatches four-plane conversion to AVX-512, AVX2, AVX128, SSSE3, NEON, WebAssembly SIMD128 or scalar code. A promoted row maps consecutive bytes to planes 0, 2, 1 and 3. Unpacking restores the payload order and validates the encoded length and tier.
 
 The [stack checker](scripts/verify_perf_gates.py) reads compiler frame reports. It accepts bounded stack realignment and rejects unbounded dynamic allocation. Frame limits are 1,824 bytes for M2-DEC, less than 4,096 for Priority and at most 12,288 across the library. Size the caller’s stack for nested calls as well.
@@ -92,7 +94,7 @@ Take the byte `9a`. It is `90 ⊕ 0a`. To multiply by `02`, double the two piece
 
 There are only 16 choices for each half of a byte. Make a table of 16 low-half products and a table of 16 high-half products. A byte shuffle looks up many entries at once. XOR the two results and you're done.
 
-The [x86 shuffle kernels](src/internal/v2_stream/v2_stream_nibble_impl.hpp) use this idea with `PSHUFB` or `VPSHUFB`. A wider register repeats the tables within its 128-bit lanes. [WebAssembly SIMD128](src/internal/kernels/wasm/wasm_nibble_ops.hpp) uses `i8x16.swizzle`.
+The [x86 shuffle kernels](src/internal/v2_stream/v2_stream_nibble_impl.hpp) use this idea with `PSHUFB` or `VPSHUFB`. A wider register repeats the tables within its 128-bit lanes. [WebAssembly SIMD128](src/internal/kernels/wasm/wasm_nibble_ops.hpp) uses `i8x16.swizzle`. The optional `-DSERVAL_WASM_RELAXED_SIMD=ON` build uses relaxed swizzles for masked indices. It defaults to `OFF`.
 
 ### What does GFNI save?
 

@@ -122,7 +122,7 @@ G_{\rm rebuilt}&=G_{\rm stream}\frac{371}{7{,}680}\\
 
 Here $`t_{\rm dec}`$ is in nanoseconds. For multiple workers the benchmark sums the longest worker time in each synchronized pass. Byte comparisons, sender work and network delay are outside this decoder timer.
 
-![Measured loss and reorder costs, repair-call latency versus Siamese, and Tiny burst timings](docs/charts/v2_streaming_m2_r4_tiny.png)
+![Measured loss and reorder costs, repair-call latency versus Siamese, and Tiny burst timings](docs/charts/serval_streaming_m2_r4_tiny.png)
 
 A delayed packet can look missing until it arrives. At `W = 128` and 5% loss, allowing a lag of up to 16 source positions changes throughput from 10.10 to **5.92 GB/s**, even with the same loss draws. A repair may reconstruct an original before its delayed copy arrives.
 
@@ -270,7 +270,7 @@ For this schedule the driver uses `max_active_erasures = 32` and `reorder_packet
 <details>
 <summary>How do field width and repair scope change encode speed?</summary>
 
-These **one-worker means** come from the separate [backend run](simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv). It includes AVX-128 in addition to the six backends plotted above. The first two columns compare one HIGH-only then three unrestricted repairs against four unrestricted repairs. The 16-bit case starts with HIGH too.
+These **one-worker means** come from the separate [backend run](simulations/uep_eval/results/r4_stage3_multi_isa_sr_ab.csv). The chart shows all seven backends. Both panels count 20,570 media bytes per group, excluding padding in General mode. The first two columns compare one HIGH-only then three unrestricted repairs against four unrestricted repairs. The 16-bit case starts with HIGH too.
 
 | Backend | Priority 8 HIGH first | Priority 8 full | Priority 16 | General media | General padded |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -282,7 +282,7 @@ These **one-worker means** come from the separate [backend run](simulations/uep_
 | SSSE3 | 6.80 | 7.09 | 3.99 | 1.85 | 2.61 |
 | Scalar | 2.00 | 1.92 | 0.78 | 0.45 | 0.63 |
 
-Both General columns process 24 fixed 1,204-byte sources. The first credits only media, the second credits all 28,896 padded bytes. The two rows are timed separately. The field labels in the chart identify benchmark configurations. The [Priority chapter](docs/math/03-priority.md) gives the actual row formulas, including the special 128-packet construction.
+Both General columns process 24 fixed 1,204-byte sources. The first credits only media, the second credits all 28,896 padded bytes. The two rows are timed separately. Priority 8 and Priority 16 identify benchmark configurations. The HIGH-first schedule can use a 16-bit fourth repair even in Priority 8. The [Priority chapter](docs/math/03-priority.md) gives the actual row formulas, including the special 128-packet construction.
 
 </details>
 

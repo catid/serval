@@ -365,14 +365,15 @@ def plot_uep_throughput(uep_dir, out_dir):
         ("Avx512", "AVX-512"),
         ("Avx2Gfni", "AVX2\n+GFNI"),
         ("Avx2", "AVX2"),
+        ("Avx128", "AVX-128"),
         ("Ssse3", "SSSE3"),
         ("Scalar", "Scalar"),
     ]
     isa_engines = [
-        ("V2_UEP_GF8_M1_Schur", "Priority UEP GF(2^8) (H-First)", "#004488"),
-        ("V2_UEP_GF8_M1_Schur_FullScope", "Priority UEP GF(2^8) (Full-Scope)", "#009988"),
-        ("V2_UEP_GF16_M3", "Priority UEP GF(2^16) Cauchy", "#8E44AD"),
-        ("V2_STREAM_R4_FullSlot1204", "General R4 Streaming (1,204 B Slot)", "#E67E00"),
+        ("V2_UEP_GF8_M1_Schur", "Priority 8 (H-First)", "#004488"),
+        ("V2_UEP_GF8_M1_Schur_FullScope", "Priority 8 (Full-Scope)", "#009988"),
+        ("V2_UEP_GF16_M3", "Priority 16", "#8E44AD"),
+        ("V2_STREAM_R4", "General R4 (media bytes)", "#E67E00"),
     ]
 
     isa_map = {}
@@ -394,17 +395,17 @@ def plot_uep_throughput(uep_dir, out_dir):
     thread_pts = [1, 2, 4, 8, 16]
     sfu_series = [
         ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm",
-         "UEP GF(2^8) Encode (Warm)", "#004488", "-", "o"),
+         "Priority 8 Encode (Warm)", "#004488", "-", "o"),
         ("V2_UEP_GF16_M3", "Encode", "L1_L2_warm",
-         "UEP GF(2^16) Cauchy Encode (Warm)", "#8E44AD", "-", "s"),
+         "Priority 16 Encode (Warm)", "#8E44AD", "-", "s"),
         ("V2_UEP_GF8_M1_Schur", "Encode", "Cold_SFU_32x",
-         "UEP GF(2^8) Encode (32 streams/core Cold)", "#117733", "--", "^"),
-        ("V2_STREAM_R4_FullSlot1204", "Encode", "L1_L2_warm",
-         "General R4 Encode (1,204 B Warm)", "#E67E00", "-", "D"),
+         "Priority 8 Encode (32 streams/core Cold)", "#117733", "--", "^"),
+        ("V2_STREAM_R4", "Encode", "L1_L2_warm",
+         "General R4 Encode (Warm, media bytes)", "#E67E00", "-", "D"),
         ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm",
-         "UEP GF(2^8) Decode->Re-Encode Relay (Warm)", "#009988", "-.", "P"),
+         "Priority 8 Decode->Re-Encode Relay (Warm)", "#009988", "-.", "P"),
         ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "Cold_SFU_32x",
-         "UEP GF(2^8) Decode->Re-Encode Relay (Cold)", "#CC3311", ":", "X"),
+         "Priority 8 Decode->Re-Encode Relay (Cold)", "#CC3311", ":", "X"),
     ]
     for eng, op, reg, _, _, _, _ in sfu_series:
         for t in thread_pts:
@@ -435,12 +436,12 @@ def plot_uep_throughput(uep_dir, out_dir):
         if eng == "V2_UEP_GF8_M1_Schur":
             for xi, v, c in zip(x1 + offs1[idx], means, cis):
                 ax1.text(
-                    xi - 0.022, v + c + max(0.28, max_y1 * 0.022), f"{v:.1f}", ha="center", va="bottom",
+                    xi - 0.075, v + c + max(0.28, max_y1 * 0.022), f"{v:.1f}", ha="center", va="bottom",
                     fontsize=7.0, fontweight="bold", color="#003366", zorder=5,
                 )
 
     ylim1 = max(14.3, math.ceil((max_y1 * 1.15) / 2.0) * 2.0)
-    ax1.set_title("(a) 1-Core UEP Encode Across 6 Backends (Priority W = 128, Mean ± 95% CI)", pad=10)
+    ax1.set_title(f"(a) 1-Core Encode Across {len(isa_order)} Backends (Priority W = 128, Mean ± 95% CI)", pad=10)
     ax1.set_ylabel("Offered Media Throughput (GB/s)")
     ax1.set_xticks(x1)
     ax1.set_xticklabels([lbl for _, lbl in isa_order])
@@ -468,7 +469,7 @@ def plot_uep_throughput(uep_dir, out_dir):
         ("V2_UEP_GF8_M1_Schur", "Encode", "L1_L2_warm", "#004488"),
         ("V2_UEP_GF16_M3", "Encode", "L1_L2_warm", "#6B21A8"),
         ("V2_UEP_GF8_M1_Schur", "Encode", "Cold_SFU_32x", "#117733"),
-        ("V2_STREAM_R4_FullSlot1204", "Encode", "L1_L2_warm", "#B45309"),
+        ("V2_STREAM_R4", "Encode", "L1_L2_warm", "#B45309"),
         ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "L1_L2_warm", "#007A6E"),
         ("V2_UEP_GF8_M1_Schur", "SFU_Relay", "Cold_SFU_32x", "#991B1B"),
     ]

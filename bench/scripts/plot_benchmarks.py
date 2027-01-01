@@ -4,7 +4,7 @@
 Reads exclusively from verified CSV files under `results/` and `results/competitors/`
 (zero hardcoded numbers) and writes crisp 200-DPI PNGs to `docs/charts/`:
   1. docs/charts/mode2_isa_and_competitors.png
-  2. docs/charts/v2_streaming_m2_r4_tiny.png
+  2. docs/charts/serval_streaming_m2_r4_tiny.png
 
 Strict data-integrity gates:
   - Rejects unverified (`verified != 1`) rows across ALL charts (never plots unverified data).
@@ -645,7 +645,7 @@ def _fmt_ns(y, _pos=None):
 
 # Chart 2: Low-Latency Causal Streaming (M2-DEC, R4 vs Siamese, Tiny 67-Byte Framing)
 # ============================================================================
-def plot_v2_streaming_m2_r4_tiny():
+def plot_serval_streaming_m2_r4_tiny():
     v2_path = os.path.join(RESULTS_DIR, "serval_v2_benchmarks.csv")
     siam_path = os.path.join(COMP_DIR, "siamese_progressive_fresh.csv")
 
@@ -1108,7 +1108,7 @@ def plot_v2_streaming_m2_r4_tiny():
         fontsize=13.5, fontweight="bold", y=0.993,
     )
     fig.tight_layout(rect=[0, 0.0, 1, 0.978])
-    save_fig(fig, "v2_streaming_m2_r4_tiny.png")
+    save_fig(fig, "serval_streaming_m2_r4_tiny.png")
 
 
 def main():
@@ -1125,7 +1125,7 @@ def main():
 
     configure_rc()
     plot_mode2_isa_and_competitors()
-    plot_v2_streaming_m2_r4_tiny()
+    plot_serval_streaming_m2_r4_tiny()
     print("[plot_benchmarks] All 2 streaming publication charts generated successfully.")
 
 

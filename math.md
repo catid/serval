@@ -105,3 +105,7 @@ Read the table after cancelling known contributions. Assume consistent data, the
 | Any mode | A packet can expire or exceed the decoder's limits before the required information arrives. |
 
 [All five chapters](math_details.md) · [29 Lean theorems and their limits](docs/math/04-proofs-and-bounds.md) · [Wire and memory reference](code_math.md) · [Using Serval](docs/USAGE.md)
+
+## Papers and supporting material
+
+Read the [paper](docs/papers/02_streaming_uep_fec.pdf) on [TDCommons](https://www.tdcommons.org/dpubs_series/14146/) or [Zenodo](https://doi.org/10.5281/zenodo.25472227), plus the [December 2026 addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576)).
