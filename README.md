@@ -9,7 +9,6 @@
 - **General** keeps running sums for windows of 64 to 16,384 packets. With 1,024 packets and one repair per four sources, the median repair call took **240 ns** on a Threadripper 9980X with AVX-512+GFNI.
 - **Tiny** protects voice and game updates of up to 64 bytes with **67-byte repairs**.
 - **Priority** lets you protect video reference frames first. A 16-worker relay rebuilt **6.58 GB/s** of missing media while forwarding a median 43.47 GB/s of media.
-- **Control memory.** Provide workspaces once. The native codec processes packets without heap allocations.
 - **Use it commercially.** The BSD-3-Clause codec comes with the author’s [royalty-free patent grant](PATENTS.md).
 
 ![General encode and decode rates across x86 backends and streaming library comparisons](docs/charts/mode2_isa_and_competitors.png)
