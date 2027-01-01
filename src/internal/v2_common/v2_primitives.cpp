@@ -32,51 +32,6 @@ inline void sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noe
 
 }  // namespace
 
-uint64_t siphash24(uint64_t k0, uint64_t k1, const uint8_t* msg, size_t len) noexcept {
-    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
-    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
-
-    const size_t full_blocks = len & ~size_t{7u};
-    for (size_t off = 0u; off < full_blocks; off += 8u) {
-        const uint64_t m = load_le64(msg + off);
-        v3 ^= m;
-        sipround(v0, v1, v2, v3);
-        sipround(v0, v1, v2, v3);
-        v0 ^= m;
-    }
-
-    uint64_t b = static_cast<uint64_t>(len & 0xFFu) << 56u;
-    const uint8_t* tail = msg + full_blocks;
-    switch (len & 7u) {
-        case 7u: b |= static_cast<uint64_t>(tail[6]) << 48u; [[fallthrough]];
-        case 6u: b |= static_cast<uint64_t>(tail[5]) << 40u; [[fallthrough]];
-        case 5u: b |= static_cast<uint64_t>(tail[4]) << 32u; [[fallthrough]];
-        case 4u: b |= static_cast<uint64_t>(tail[3]) << 24u; [[fallthrough]];
-        case 3u: b |= static_cast<uint64_t>(tail[2]) << 16u; [[fallthrough]];
-        case 2u: b |= static_cast<uint64_t>(tail[1]) << 8u;  [[fallthrough]];
-        case 1u: b |= static_cast<uint64_t>(tail[0]);        [[fallthrough]];
-        default: break;
-    }
-
-    v3 ^= b;
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    v0 ^= b;
-
-    v2 ^= 0xFFULL;
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    return v0 ^ v1 ^ v2 ^ v3;
-}
-
-uint64_t siphash24_key16(const uint8_t key[16], const uint8_t* msg, size_t len) noexcept {
-    return siphash24(load_le64(key), load_le64(key + 8u), msg, len);
-}
-
 bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
     if (w < 64u || w > 16384u) {
         return false;
@@ -112,22 +67,6 @@ bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept {
     return true;
 }
 
-uint32_t r4_bank_base_freq(const R4ProfileParams& p, uint64_t q_bank) noexcept {
-    if (p.B_period == 0u) {
-        return 0u;
-    }
-    uint32_t q_mod = 0u;
-    if (p.B_period == 16u) {
-        q_mod = static_cast<uint32_t>(q_bank) & 15u;
-    } else {
-        const uint32_t hi = static_cast<uint32_t>(q_bank >> 32u) % p.B_period;
-        const uint32_t rem_2_32 = static_cast<uint32_t>((UINT64_C(0x100000000)) % p.B_period);
-        const uint32_t lo = static_cast<uint32_t>(q_bank) % p.B_period;
-        q_mod = (hi * rem_2_32 + lo) % p.B_period;
-    }
-    return p.base_scale * (1u + q_mod);
-}
-
 uint32_t r4_freq(const R4ProfileParams& p, uint64_t repair_ord) noexcept {
     if (p.L == 0u) {
         return 0u;
@@ -145,7 +84,7 @@ uint32_t r4_freq(const R4ProfileParams& p, uint64_t repair_ord) noexcept {
 namespace {
 
 // 4-way ILP SipHash-2-4 sharing the 2-block (session_epoch, repair_ord) prefix across 4 tags!
-// Bit-for-bit identical to 4 calls to siphash24_key16(key, LE64(m0)||LE64(m1)||tag_i, 17).
+// Bit-for-bit identical to four SipHash-2-4 evaluations on LE64(m0)||LE64(m1)||tag_i.
 SERVAL_FORCE_INLINE void siphash24_prefix16_4tags(const uint8_t key[16],
                                                   uint64_t m0,
                                                   uint64_t m1,

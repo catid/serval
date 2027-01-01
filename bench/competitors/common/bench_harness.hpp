@@ -350,64 +350,6 @@ inline bool pin_current_thread_to_cpu_checked(int cpu_id, bool abort_on_fail = f
     return ok;
 }
 
-inline bool pin_current_thread_to_range(int first_cpu, int count) {
-#ifdef __linux__
-    // Warm process-initial topology cache BEFORE any thread alters affinity (P0-1)!
-    (void)initial_cpu_topology();
-    if (first_cpu < 0 || count <= 0) return false;
-    const size_t n = static_cast<size_t>(first_cpu) + static_cast<size_t>(count);
-    const size_t alloc = (n < 1024u) ? 1024u : n;
-    CpuSetGuard guard(alloc);
-    if (!guard.mask) return false;
-    for (int i = 0; i < count; ++i) {
-        CPU_SET_S(static_cast<size_t>(first_cpu) + static_cast<size_t>(i), guard.size, guard.mask);
-    }
-    #if defined(__ANDROID__)
-    return sched_setaffinity(0, guard.size, guard.mask) == 0;
-#else
-    return pthread_setaffinity_np(pthread_self(), guard.size, guard.mask) == 0;
-#endif
-#else
-    (void)first_cpu;
-    (void)count;
-    return false;
-#endif
-}
-
-inline bool pin_current_thread_to_cpus(const std::vector<int>& cpus, size_t count) {
-#ifdef __linux__
-    // Warm process-initial topology cache BEFORE any thread alters affinity (P0-1)!
-    (void)initial_cpu_topology();
-    if (cpus.empty() || count == 0u) return false;
-    const size_t use = std::min(count, cpus.size());
-    int max_cpu = -1;
-    for (size_t i = 0u; i < use; ++i) {
-        if (cpus[i] < 0) return false;
-        if (cpus[i] > max_cpu) max_cpu = cpus[i];
-    }
-    const size_t n = static_cast<size_t>(max_cpu) + 1u;
-    const size_t alloc = (n < 1024u) ? 1024u : n;
-    CpuSetGuard guard(alloc);
-    if (!guard.mask) return false;
-    for (size_t i = 0u; i < use; ++i) {
-        CPU_SET_S(static_cast<size_t>(cpus[i]), guard.size, guard.mask);
-    }
-    #if defined(__ANDROID__)
-    return sched_setaffinity(0, guard.size, guard.mask) == 0;
-#else
-    return pthread_setaffinity_np(pthread_self(), guard.size, guard.mask) == 0;
-#endif
-#else
-    (void)cpus;
-    (void)count;
-    return false;
-#endif
-}
-
-inline int physical_core_count() {
-    return static_cast<int>(initial_cpu_topology().phys_cpus.size());
-}
-
 // ============================================================================
 // High-Resolution Monotonic Clock & Summary Statistics
 // ============================================================================
@@ -500,54 +442,6 @@ inline LatencyStats run_timed_loop(Fn&& fn, const BenchBudget& budget = BenchBud
         auto s0 = Clock::now();
         fn();
         auto s1 = Clock::now();
-        double us = elapsed_us(s0, s1);
-        samples.push_back(us);
-        accum_ms += us * 1e-3;
-        if (i + 1 >= min_s && accum_ms >= budget.target_total_ms) break;
-        if (i + 1 >= 3 && accum_ms >= budget.max_total_ms) break;
-    }
-    return compute_stats(std::move(samples));
-}
-
-// Verified timed loop: runs pre_fn (e.g. 0xA5 poison) before and post_fn (e.g. memcmp + cleanup)
-// after EVERY single warmup and timed iteration strictly outside the timed region (P0-2).
-template <typename PreFn, typename TimedFn, typename PostFn>
-inline LatencyStats run_timed_verified_loop(
-    PreFn&& pre_fn,
-    TimedFn&& timed_fn,
-    PostFn&& post_fn,
-    const BenchBudget& budget = BenchBudget{})
-{
-    pre_fn();
-    auto t0 = Clock::now();
-    timed_fn();
-    auto t1 = Clock::now();
-    post_fn();
-    double first_ms = elapsed_us(t0, t1) * 1e-3;
-
-    int extra_warmup = (first_ms < 50.0) ? (budget.warmup_iters - 1)
-                     : (first_ms < 500.0 ? 1 : 0);
-    for (int w = 0; w < extra_warmup; ++w) {
-        pre_fn();
-        timed_fn();
-        post_fn();
-    }
-
-    int min_s = budget.min_samples;
-    if (first_ms > 1000.0) min_s = 3;
-    else if (first_ms > 200.0) min_s = 5;
-    else if (first_ms < 2.0) min_s = std::max(min_s, 101);
-
-    std::vector<double> samples;
-    samples.reserve(static_cast<size_t>(std::min(budget.max_samples, 512)));
-    double accum_ms = 0.0;
-
-    for (int i = 0; i < budget.max_samples; ++i) {
-        pre_fn();
-        auto s0 = Clock::now();
-        timed_fn();
-        auto s1 = Clock::now();
-        post_fn();
         double us = elapsed_us(s0, s1);
         samples.push_back(us);
         accum_ms += us * 1e-3;

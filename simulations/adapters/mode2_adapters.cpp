@@ -141,13 +141,6 @@ inline void put_le32(uint8_t* dst, uint32_t v) noexcept {
     dst[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
 }
 
-inline uint32_t get_le32(const uint8_t* src) noexcept {
-    return static_cast<uint32_t>(src[0]) |
-           (static_cast<uint32_t>(src[1]) << 8u) |
-           (static_cast<uint32_t>(src[2]) << 16u) |
-           (static_cast<uint32_t>(src[3]) << 24u);
-}
-
 inline void put_le64(uint8_t* dst, uint64_t v) noexcept {
     for (size_t i = 0u; i < 8u; ++i) {
         dst[i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);

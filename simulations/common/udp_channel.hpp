@@ -258,17 +258,6 @@ public:
         return digest;
     }
 
-    std::string final_hex() {
-        const auto d = finalize();
-        static constexpr char kHex[] = "0123456789abcdef";
-        std::string out(64u, '0');
-        for (size_t i = 0; i < 32u; ++i) {
-            out[i * 2u] = kHex[d[i] >> 4];
-            out[i * 2u + 1u] = kHex[d[i] & 0x0Fu];
-        }
-        return out;
-    }
-
 private:
     static constexpr uint32_t rotr(uint32_t x, unsigned n) noexcept {
         return (x >> n) | (x << (32u - n));
@@ -330,12 +319,6 @@ private:
     uint8_t buf_[64]{};
     size_t buf_len_ = 0u;
 };
-
-inline std::string sha256_hex(const uint8_t* data, size_t len) {
-    Sha256 h;
-    h.update(data, len);
-    return h.final_hex();
-}
 
 // Standard RFC 2104 HMAC-SHA256.
 inline std::array<uint8_t, 32> hmac_sha256(const uint8_t* key,
@@ -771,8 +754,6 @@ public:
     int fd() const noexcept { return fd_; }
     uint16_t local_port() const noexcept { return ntohs(local_addr_.sin_port); }
     const sockaddr_in& local_addr() const noexcept { return local_addr_; }
-    int effective_rcvbuf() const noexcept { return eff_rcvbuf_; }
-    int effective_sndbuf() const noexcept { return eff_sndbuf_; }
 
 private:
     int fd_ = -1;
@@ -1345,7 +1326,6 @@ public:
 
     double gilbert_p_gb() const noexcept { return p_gb_; }
     double gilbert_p_bg() const noexcept { return p_bg_; }
-    uint64_t effective_blackout_len() const noexcept { return effective_blackout_len_; }
 
 private:
     ChannelConfig cfg_{};
@@ -1608,13 +1588,6 @@ public:
             }
         }
         return true;
-    }
-
-    bool peek_paced_departure_us(size_t len,
-                                 uint64_t app_send_time_us,
-                                 uint64_t& out_departure_us,
-                                 std::string* err = nullptr) const {
-        return predict_departure_time_us(len, app_send_time_us, out_departure_us, err);
     }
 
     // Submit one pure application/codec UDP datagram (snapshotted immediately before return).
@@ -1924,20 +1897,6 @@ public:
         return true;
     }
 
-    bool flush_receiver(size_t rx_id, std::string* err = nullptr) {
-        if (rx_id >= receivers_.size()) {
-            if (err) {
-                *err = "rx_id out of range";
-            }
-            return false;
-        }
-        if (!pump_receiver(rx_id, std::numeric_limits<uint64_t>::max(), /*flush_all=*/true, err)) {
-            return false;
-        }
-        sleep_realtime_until(committed_time_us_);
-        return true;
-    }
-
     bool flush_all(std::string* err = nullptr) {
         for (size_t rx_id = 0; rx_id < receivers_.size(); ++rx_id) {
             if (!pump_receiver(rx_id, std::numeric_limits<uint64_t>::max(), /*flush_all=*/true, err)) {
@@ -2005,18 +1964,6 @@ public:
 
     bool last_send_dropped_late_join(size_t rx_id = 0u) const noexcept {
         return (rx_id < receivers_.size()) ? receivers_[rx_id].last_send_dropped_late_join : false;
-    }
-
-    size_t ready_count(size_t rx_id = 0u) const noexcept {
-        if (rx_id >= receivers_.size()) {
-            return 0u;
-        }
-        const auto& rx = receivers_[rx_id];
-        return (rx.ready.size() >= rx.ready_head) ? (rx.ready.size() - rx.ready_head) : 0u;
-    }
-
-    size_t pending_count(size_t rx_id = 0u) const noexcept {
-        return (rx_id < receivers_.size()) ? receivers_[rx_id].pending.size() : 0u;
     }
 
     // True iff the most recent send() failed strictly due to recoverable in-flight queue occupancy
@@ -2088,8 +2035,6 @@ public:
         return peek_next_pending_arrival_us(0u, out_arrival_us);
     }
 
-    size_t in_flight_bytes() const noexcept { return in_flight_bytes_; }
-    size_t in_flight_packets() const noexcept { return in_flight_packets_; }
     size_t max_in_flight_bytes() const noexcept { return cfg_.max_in_flight_bytes; }
     size_t max_in_flight_packets() const noexcept { return cfg_.max_in_flight_packets; }
 
@@ -2110,12 +2055,10 @@ public:
         return s;
     }
 
-    size_t receiver_count() const noexcept { return receivers_.size(); }
     uint16_t sender_port() const noexcept { return sender_sock_.local_port(); }
     uint16_t receiver_port(size_t rx_id = 0u) const noexcept {
         return (rx_id < receivers_.size()) ? receivers_[rx_id].sock.local_port() : 0u;
     }
-    const std::string& receiver_name(size_t rx_id) const { return receivers_.at(rx_id).spec.name; }
     uint64_t current_sim_time_us() const noexcept { return committed_time_us_; }
     const ChannelConfig& config() const noexcept { return cfg_; }
     double gilbert_p_gb() const noexcept { return shared_impairment_.gilbert_p_gb(); }
@@ -2869,12 +2812,6 @@ public:
         return *this;
     }
 
-    JsonLine& kv_i64(std::string_view key, int64_t val) {
-        sep();
-        oss_ << '"' << escape(key) << "\":" << val;
-        return *this;
-    }
-
     JsonLine& kv_u64(std::string_view key, uint64_t val) {
         sep();
         oss_ << '"' << escape(key) << "\":" << val;
@@ -2939,12 +2876,6 @@ public:
             return *this;
         }
         return kv_dbl_exact(key, val);
-    }
-
-    JsonLine& kv_raw(std::string_view key, std::string_view raw_json) {
-        sep();
-        oss_ << '"' << escape(key) << "\":" << raw_json;
-        return *this;
     }
 
     std::string str() const { return oss_.str() + "}"; }

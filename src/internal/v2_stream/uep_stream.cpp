@@ -1942,50 +1942,57 @@ SERVAL_NOINLINE void fused_dot_1dst_gf8_slots_to_gf32(StreamIsa s_isa,
             stream_uep_gf8_to_gf32_dot_1dst_avx512_gfni(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Avx512:
 #if defined(SERVAL_HAS_AVX512_KERNELS)
             stream_uep_gf8_to_gf32_dot_1dst_avx512(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Avx2Gfni:
 #if defined(SERVAL_HAS_AVX2_GFNI_KERNELS)
             stream_uep_gf8_to_gf32_dot_1dst_avx2_gfni(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Avx2:
 #if defined(SERVAL_HAS_AVX2_KERNELS)
             stream_uep_gf8_to_gf32_dot_1dst_avx2(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Avx128:
 #if defined(SERVAL_HAS_AVX128_KERNELS)
             stream_uep_gf8_to_gf32_dot_1dst_avx128(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Ssse3:
 #if defined(SERVAL_HAS_SSSE3_KERNELS)
             stream_uep_gf8_to_gf32_dot_1dst_ssse3(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Neon:
 #if defined(SERVAL_HAS_NEON_KERNELS) || (defined(SERVAL_SWIFTPM_BUILD) && (defined(__aarch64__) || defined(_M_ARM64)))
             stream_uep_gf8_to_gf32_dot_1dst_neon(
                 dst, srcs, src_qsimd8, coeffs, cnt, dst_plane_stride, dst_qwire, accumulate);
             return;
-#endif
+#else
             [[fallthrough]];
+#endif
         case serval::IsaLevel::Scalar:
         default:
             stream_uep_gf8_to_gf32_dot_1dst_scalar(

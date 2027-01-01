@@ -189,16 +189,6 @@ inline void store_le64(uint8_t* p, uint64_t v) noexcept {
     }
 }
 
-[[nodiscard]] inline uint16_t load_be16(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) |
-                                 static_cast<uint16_t>(p[1]));
-}
-
-inline void store_be16(uint8_t* p, uint16_t v) noexcept {
-    p[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
-    p[1] = static_cast<uint8_t>(v & 0xFFu);
-}
-
 [[nodiscard]] inline uint64_t load_be64(const uint8_t* p) noexcept {
     return (static_cast<uint64_t>(p[0]) << 56u) |
            (static_cast<uint64_t>(p[1]) << 48u) |
@@ -234,46 +224,11 @@ inline void store_be64(uint8_t* p, uint64_t v) noexcept {
 }
 
 // ============================================================================
-// 2. Non-AES Cryptographic PRFs: SipHash-2-4, SHAKE128, SHA-256 & HKDF-SHA256
-// ============================================================================
-
-[[nodiscard]] uint64_t siphash24(uint64_t k0, uint64_t k1, const uint8_t* msg, size_t len) noexcept;
-[[nodiscard]] uint64_t siphash24_key16(const uint8_t key[16], const uint8_t* msg, size_t len) noexcept;
-
-
-// ============================================================================
 // 3. Artin-Schreier Tower GF(2^8) -> GF(2^16) -> GF(2^32)
 //    Base GF(2^8) = 0x11D, GF(2^16) = u^2+u+0x20, GF(2^32) = v^2+v+0x2000.
 // ============================================================================
 
 inline constexpr uint32_t kT32ShiftT = 0x80000000u;
-
-// Fast runtime GF(2^16) & GF(2^32) helpers using canonical g = 0x0104 exp/log table.
-[[nodiscard]] inline uint16_t gf16_pow_fast(uint16_t base, uint32_t exp) noexcept {
-    if (exp == 0u) {
-        return 1u;
-    }
-    if (base == 0u) {
-        return 0u;
-    }
-    const auto& tbl = serval::gf16_log_exp_tables();
-    const uint32_t lg = tbl.log_table[base];
-    const uint32_t idx = static_cast<uint32_t>((static_cast<uint64_t>(lg) * exp) % 65535u);
-    return tbl.exp_table[idx];
-}
-
-// Multiply GF(2^32) scalar by GF(2^16) scalar (subfield action on lo16 & hi16).
-[[nodiscard]] inline uint32_t gf32_mul_gf16(const serval::Gf16LogExpTables& tbl,
-                                            uint32_t a32,
-                                            uint16_t b16) noexcept {
-    const uint16_t lo = serval::gf16_mul_log(tbl, static_cast<uint16_t>(a32), b16);
-    const uint16_t hi = serval::gf16_mul_log(tbl, static_cast<uint16_t>(a32 >> 16u), b16);
-    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16u);
-}
-
-[[nodiscard]] inline uint32_t gf32_mul_gf16(uint32_t a32, uint16_t b16) noexcept {
-    return gf32_mul_gf16(serval::gf16_log_exp_tables(), a32, b16);
-}
 
 // Exact constexpr lookup tables for T32 and 1-byte variable-length marker (0 .init_array).
 struct TinyTables {
@@ -966,7 +921,6 @@ struct R4ProfileParams {
 };
 
 [[nodiscard]] bool r4_get_profile_params(uint32_t w, R4ProfileParams& out) noexcept;
-[[nodiscard]] uint32_t r4_bank_base_freq(const R4ProfileParams& p, uint64_t q_bank) noexcept;
 [[nodiscard]] uint32_t r4_freq(const R4ProfileParams& p, uint64_t repair_ord) noexcept;
 
 

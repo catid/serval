@@ -81,12 +81,6 @@ struct Avx512NibbleOps {
         __m512i hi;
     };
 
-    static SERVAL_FORCE_INLINE Vec16 load_lut16(const uint8_t* p) noexcept {
-        return _mm_load_si128(reinterpret_cast<const __m128i*>(p));
-    }
-    static SERVAL_FORCE_INLINE Lut bcast_lut16(Vec16 lo16, Vec16 hi16) noexcept {
-        return Lut{_mm512_broadcast_i32x4(lo16), _mm512_broadcast_i32x4(hi16)};
-    }
     static SERVAL_FORCE_INLINE Lut load_lut(const uint8_t* lo, const uint8_t* hi) noexcept {
         return Lut{
             _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(lo))),

@@ -37,8 +37,6 @@ option(SIM_WARNINGS_AS_ERRORS "Treat compiler warnings in simulations/ as errors
 
 set(SIM_DEPS_DIR "${_sim_default_repo_root}/build-competitors/deps" CACHE PATH
     "Directory containing cloned third-party competitor repos (gitignored)")
-set(SIM_TOOLS_DIR "${_sim_default_repo_root}/build-competitors/tools" CACHE PATH
-    "Directory containing optional local toolchains (e.g., rust-1.93.0)")
 
 if(SIM_REQUIRE_COMPETITORS AND NOT SIM_ENABLE_COMPETITORS)
     message(FATAL_ERROR "[serval-sims] SIM_REQUIRE_COMPETITORS=ON conflicts with SIM_ENABLE_COMPETITORS=OFF")

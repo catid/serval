@@ -312,21 +312,6 @@ inline Mode2Trace generate_burst_tail_trace(
     return tr;
 }
 
-// Append `extra_repairs` intact trailing flush repairs at the end of a trace
-// (used for non-MDS codes like Siamese / RLC if the final packet needs +1..2 repairs).
-inline void append_trailing_repairs(Mode2Trace& tr, uint32_t extra_repairs) {
-    if (extra_repairs == 0 || tr.num_source_pkts == 0) return;
-    const uint32_t last_src = tr.num_source_pkts - 1;
-    for (uint32_t k = 0; k < extra_repairs; ++k) {
-        Mode2Event rep_ev;
-        rep_ev.is_repair = true;
-        rep_ev.seq = tr.num_repair_pkts++;
-        rep_ev.dropped = false;
-        rep_ev.window_end_seq = last_src;
-        tr.events.push_back(rep_ev);
-    }
-}
-
 // Allocate & deterministically fill `num_pkts` contiguous 64-byte-aligned packets of size `S`.
 struct SourcePayloadStore {
     AlignedBuffer buf;

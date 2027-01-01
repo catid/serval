@@ -17,8 +17,6 @@ find_package(Threads REQUIRED)
 # Configurable paths to fetched third-party deps (strictly inside gitignored build dir).
 set(COMPETITOR_DEPS_DIR "${CMAKE_BINARY_DIR}/deps" CACHE PATH
     "Directory containing cloned third-party streaming competitor repos (gitignored)")
-set(COMPETITOR_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
-    "Path to bench/competitors common headers")
 
 # Fallback: if deps live in repo's standard build-competitors/deps when included from another build dir
 get_filename_component(_serval_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)

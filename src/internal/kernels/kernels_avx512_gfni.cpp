@@ -87,13 +87,8 @@ namespace serval {
 
 namespace {
 
-constexpr uint32_t kLocalTowerDim = 32u;
 constexpr uint8_t kLocalAlpha = 0x20u;
 constexpr uint16_t kLocalBeta = 0x2000u;
-
-constexpr uint8_t kLocalCantor8[8] = {
-    0x01u, 0xD7u, 0x4Eu, 0x0Au, 0xC5u, 0x48u, 0x09u, 0xFAu,
-};
 
 constexpr uint8_t local_gf8_mul_slow(uint8_t a, uint8_t b) noexcept {
     uint8_t acc = 0u;
@@ -114,9 +109,7 @@ constexpr uint8_t local_gf8_mul_slow(uint8_t a, uint8_t b) noexcept {
 struct LocalGf8Tables {
     uint8_t exp[512]{};
     uint8_t log[256]{};
-    uint8_t sq[256]{};
     uint8_t alpha_mul[256]{};  // 0x20 * x in GF(2^8)
-    uint8_t omega8[256]{};
 };
 
 constexpr LocalGf8Tables make_local_gf8_tables() noexcept {
@@ -133,15 +126,7 @@ constexpr LocalGf8Tables make_local_gf8_tables() noexcept {
     t.log[0] = 0u;
     for (uint32_t a = 0u; a < 256u; ++a) {
         const uint8_t x = static_cast<uint8_t>(a);
-        t.sq[a] = local_gf8_mul_slow(x, x);
         t.alpha_mul[a] = local_gf8_mul_slow(kLocalAlpha, x);
-        uint8_t om = 0u;
-        for (uint32_t b = 0u; b < 8u; ++b) {
-            if (((a >> b) & 1u) != 0u) {
-                om = static_cast<uint8_t>(om ^ kLocalCantor8[b]);
-            }
-        }
-        t.omega8[a] = om;
     }
     return t;
 }
@@ -180,72 +165,8 @@ constexpr uint16_t l_gf16_mul(uint16_t a, uint16_t b) noexcept {
                                  (static_cast<uint16_t>(p0 ^ p2) << 8u));
 }
 
-constexpr uint16_t l_gf16_sq(uint16_t a) noexcept {
-    const uint8_t a0_sq = kLocalGf8.sq[a & 0xFFu];
-    const uint8_t a1_sq = kLocalGf8.sq[a >> 8u];
-    return static_cast<uint16_t>(
-        static_cast<uint16_t>(a0_sq ^ kLocalGf8.alpha_mul[a1_sq]) |
-        (static_cast<uint16_t>(a1_sq) << 8u));
-}
-
-constexpr uint32_t l_gf32_sq(uint32_t a) noexcept {
-    const uint16_t a0_sq = l_gf16_sq(static_cast<uint16_t>(a & 0xFFFFu));
-    const uint16_t a1_sq = l_gf16_sq(static_cast<uint16_t>(a >> 16u));
-    const uint16_t lo = static_cast<uint16_t>(a0_sq ^ l_gf16_mul(kLocalBeta, a1_sq));
-    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(a1_sq) << 16u);
-}
-
-struct LocalTowerTables {
-    uint32_t basis[kLocalTowerDim]{};
-    uint32_t s_basis[kLocalTowerDim][kLocalTowerDim]{};
-    uint32_t tw_diff[kLocalTowerDim][kLocalTowerDim]{};
-};
-
-constexpr LocalTowerTables make_local_tower_tables() noexcept {
-    LocalTowerTables t{};
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        t.basis[j] = static_cast<uint32_t>(kLocalCantor8[j]);
-        t.basis[8u + j] = static_cast<uint32_t>(kLocalCantor8[j]) << 8u;
-        t.basis[16u + j] = static_cast<uint32_t>(kLocalCantor8[j]) << 16u;
-        t.basis[24u + j] = static_cast<uint32_t>(kLocalCantor8[j]) << 24u;
-    }
-    for (uint32_t k = 0u; k < kLocalTowerDim; ++k) {
-        t.s_basis[0][k] = t.basis[k];
-    }
-    for (uint32_t j = 0u; j + 1u < kLocalTowerDim; ++j) {
-        for (uint32_t k = 0u; k < kLocalTowerDim; ++k) {
-            const uint32_t sv = t.s_basis[j][k];
-            t.s_basis[j + 1u][k] = l_gf32_sq(sv) ^ sv;
-        }
-    }
-    for (uint32_t st = 0u; st < kLocalTowerDim; ++st) {
-        uint32_t pref = 0u;
-        for (uint32_t m = 0u; st + 1u + m < kLocalTowerDim; ++m) {
-            pref ^= t.s_basis[st][st + 1u + m];
-            t.tw_diff[st][m] = pref;
-        }
-    }
-    return t;
-}
-
-inline constexpr LocalTowerTables kLocalTower = make_local_tower_tables();
-
 // ============================================================================
 // Local Scalar & Descriptor Utilities (Zero External Inline Calls)
-[[maybe_unused]] SERVAL_FORCE_INLINE uint32_t ctz32_local(uint32_t x) noexcept {
-    if (x == 0u) {
-        return 32u;
-    }
-#if defined(_MSC_VER) && !defined(__clang__)
-    unsigned long idx = 0ul;
-    _BitScanForward(&idx, static_cast<unsigned long>(x));
-    return static_cast<uint32_t>(idx);
-#else
-    uint32_t r = 0u;
-    __asm__("{bsfl %1, %0|bsf %0, %1}" : "=r"(r) : "rm"(x) : "cc");
-    return r;
-#endif
-}
 // ============================================================================
 
 SERVAL_FORCE_INLINE size_t min_sz(size_t a, size_t b) noexcept {
@@ -520,87 +441,6 @@ SERVAL_FORCE_INLINE void gf32_mac_kind_zmm(__m512i& x0,
             x2 = zmm_xor3(x2, p2_0, p2_1);
             const __m512i p2_2 = zmm_gfmul(_mm512_xor_si512(u0, u1), v.k22);
             x3 = zmm_xor3(x3, p2_0, p2_2);
-        }
-    }
-}
-
-// Dual streamed GF(2^32) MAC sharing one tw: (xa += w*ya, xb += w*yb). Each of the 9 twiddle bytes is
-// broadcast once (vgf2p8mulb has no embedded-broadcast form) and reused for both row pairs:
-// 16 data + 3 broadcasts + <= 4 temps live, vs 2x the vpbroadcastb traffic of two separate MACs.
-template <Tw32Kind Kind = Tw32Kind::General>
-SERVAL_FORCE_INLINE void gf32_mac_streamed_dual_zmm(__m512i& xa0, __m512i& xa1, __m512i& xa2,
-                                                     __m512i& xa3, __m512i ya0, __m512i ya1,
-                                                     __m512i ya2, __m512i ya3, __m512i& xb0,
-                                                     __m512i& xb1, __m512i& xb2, __m512i& xb3,
-                                                     __m512i yb0, __m512i yb1, __m512i yb2,
-                                                     __m512i yb3, const Tw32Bytes* tw) noexcept {
-    const uint8_t* tk = tw->k;
-    if constexpr (Kind != Tw32Kind::ImaginaryV) {
-        AVX512_ASM_BARRIER("+r"(tk));
-        const __m512i c0 = zmm_bcast8(tk[0]);
-        const __m512i c1 = zmm_bcast8(tk[1]);
-        const __m512i c2 = zmm_bcast8(tk[2]);
-        {
-            const __m512i p0 = zmm_gfmul(ya0, c0);
-            const __m512i p1 = zmm_gfmul(ya1, c1);
-            xa0 = zmm_xor3(xa0, p0, p1);
-            xa2 = zmm_xor3(xa2, p0, p1);
-            const __m512i p2 = zmm_gfmul(_mm512_xor_si512(ya0, ya1), c2);
-            xa1 = zmm_xor3(xa1, p0, p2);
-            xa3 = zmm_xor3(xa3, p0, p2);
-        }
-        {
-            const __m512i p0 = zmm_gfmul(yb0, c0);
-            const __m512i p1 = zmm_gfmul(yb1, c1);
-            xb0 = zmm_xor3(xb0, p0, p1);
-            xb2 = zmm_xor3(xb2, p0, p1);
-            const __m512i p2 = zmm_gfmul(_mm512_xor_si512(yb0, yb1), c2);
-            xb1 = zmm_xor3(xb1, p0, p2);
-            xb3 = zmm_xor3(xb3, p0, p2);
-        }
-    }
-    AVX512_ASM_BARRIER("+r"(tk));
-    {
-        const __m512i c3 = zmm_bcast8(tk[3]);
-        const __m512i c4 = zmm_bcast8(tk[4]);
-        const __m512i c5 = zmm_bcast8(tk[5]);
-        {
-            const __m512i p0 = zmm_gfmul(ya2, c3);
-            const __m512i p1 = zmm_gfmul(ya3, c4);
-            xa0 = zmm_xor3(xa0, p0, p1);
-            const __m512i p2 = zmm_gfmul(_mm512_xor_si512(ya2, ya3), c5);
-            xa1 = zmm_xor3(xa1, p0, p2);
-        }
-        {
-            const __m512i p0 = zmm_gfmul(yb2, c3);
-            const __m512i p1 = zmm_gfmul(yb3, c4);
-            xb0 = zmm_xor3(xb0, p0, p1);
-            const __m512i p2 = zmm_gfmul(_mm512_xor_si512(yb2, yb3), c5);
-            xb1 = zmm_xor3(xb1, p0, p2);
-        }
-    }
-    if constexpr (Kind != Tw32Kind::DiagonalV) {
-        AVX512_ASM_BARRIER("+r"(tk));
-        const __m512i c6 = zmm_bcast8(tk[6]);
-        const __m512i c7 = zmm_bcast8(tk[7]);
-        const __m512i c8 = zmm_bcast8(tk[8]);
-        {
-            const __m512i u0 = _mm512_xor_si512(ya0, ya2);
-            const __m512i u1 = _mm512_xor_si512(ya1, ya3);
-            const __m512i p0 = zmm_gfmul(u0, c6);
-            const __m512i p1 = zmm_gfmul(u1, c7);
-            xa2 = zmm_xor3(xa2, p0, p1);
-            const __m512i p2 = zmm_gfmul(_mm512_xor_si512(u0, u1), c8);
-            xa3 = zmm_xor3(xa3, p0, p2);
-        }
-        {
-            const __m512i u0 = _mm512_xor_si512(yb0, yb2);
-            const __m512i u1 = _mm512_xor_si512(yb1, yb3);
-            const __m512i p0 = zmm_gfmul(u0, c6);
-            const __m512i p1 = zmm_gfmul(u1, c7);
-            xb2 = zmm_xor3(xb2, p0, p1);
-            const __m512i p2 = zmm_gfmul(_mm512_xor_si512(u0, u1), c8);
-            xb3 = zmm_xor3(xb3, p0, p2);
         }
     }
 }
@@ -1877,131 +1717,6 @@ void gfni512_matmul_gf16(PlaneRows dsts,
         cb += jb;
     }
 }
-
-template <class F>
-struct EvShort {
-    uint32_t p;  // top level
-    uint32_t q;  // tail level
-    typename F::K alpha;
-    typename F::K gamma;
-};
-
-template <class F>
-SERVAL_FORCE_INLINE void ev_make_short(EvShort<F>& sh,
-                                        const typename F::E (&tw)[F::kMaxDim],
-                                        uint32_t p,
-                                        uint32_t q) noexcept {
-    using E = typename F::E;
-    const E alpha = static_cast<E>(1u ^ tw[p]);
-    E gamma = tw[p];
-    for (uint32_t s = q; s < p; ++s) {
-        const E sb_sp = static_cast<E>(kLocalTower.s_basis[s][p]);
-        gamma = F::mul(gamma, static_cast<E>(1u ^ sb_sp ^ tw[s]));
-    }
-    sh.alpha = F::make(alpha);
-    sh.gamma = F::make(gamma);
-}
-
-// --- 10b. eval_subcoset_small: low-stack (<= 3 KiB total frame) packed high-stage-first contraction ---
-
-// Streaming nonzero group-weight generator for arbitrary bands (full or shortened 1d+P5).
-// Zero-weight groups are skipped completely so their source rows are never touched.
-template <class F>
-struct EvSubWeightGen {
-    using E = typename F::E;
-    uint32_t band_base[3]{};
-    uint32_t band_cnt[3]{};
-    uint32_t band_dim[3]{};
-    E band_scale[3]{};
-    uint32_t num_bands = 0u;
-    uint32_t c = 0u;
-    const E* tw = nullptr;
-    uint32_t bi = 0u;
-    uint32_t j = 0u;
-    E prod[F::kMaxDim + 1u]{};
-
-    SERVAL_FORCE_INLINE void add(uint32_t base, uint32_t cnt, uint32_t dim_w, E scale) noexcept {
-        if (scale == 0u || cnt == 0u) return;
-        band_base[num_bands] = base;
-        band_cnt[num_bands] = cnt;
-        band_dim[num_bands] = dim_w;
-        band_scale[num_bands] = scale;
-        ++num_bands;
-    }
-
-    SERVAL_FORCE_INLINE void init_band() noexcept {
-        const uint32_t d = band_dim[bi];
-        const E sc = band_scale[bi];
-        for (uint32_t k = 0u; k <= d; ++k) prod[k] = sc;
-        j = 0u;
-    }
-
-    SERVAL_FORCE_INLINE void reset() noexcept {
-        bi = 0u;
-        j = 0u;
-        if (num_bands != 0u) init_band();
-    }
-
-    SERVAL_FORCE_INLINE bool done() const noexcept { return bi >= num_bands; }
-
-    uint32_t fill(uint32_t* out_row, E* out_w, uint32_t cap) noexcept {
-        uint32_t n = 0u;
-        while (bi < num_bands && n < cap) {
-            const E wj = prod[0];
-            if (wj != 0u) {
-                out_row[n] = (band_base[bi] + j) << c;
-                out_w[n] = wj;
-                ++n;
-            }
-            if (j + 1u < band_cnt[bi]) {
-                const uint32_t tz = ctz32_local(j + 1u);
-                const E nv = F::mul(prod[tz + 1u], tw[c + tz]);
-                for (uint32_t k = 0u; k <= tz; ++k) prod[k] = nv;
-                ++j;
-            } else {
-                ++bi;
-                if (bi < num_bands) init_band();
-            }
-        }
-        return n;
-    }
-};
-
-template <class F>
-SERVAL_FORCE_INLINE void ev_sub_init_bands(EvSubWeightGen<F>& gen,
-                                            const typename F::E (&tw)[F::kMaxDim],
-                                            uint32_t log_n,
-                                            uint32_t c,
-                                            uint32_t shortened_log_q) noexcept {
-    using E = typename F::E;
-    gen.c = c;
-    gen.tw = tw;
-    const bool use_shortened =
-        (log_n >= 2u) && (shortened_log_q <= log_n - 2u) && (c <= shortened_log_q);
-    if (!use_shortened) {
-        const uint32_t d_hi = log_n - c;
-        gen.add(0u, uint32_t{1u} << d_hi, d_hi, E{1u});
-        return;
-    }
-    const uint32_t p = log_n - 1u;
-    const uint32_t d_hi_p = p - c;
-    const uint32_t q_hi = shortened_log_q - c;
-    const uint32_t h_grp = uint32_t{1u} << d_hi_p;
-    const uint32_t q_grp = uint32_t{1u} << q_hi;
-    const E alpha = static_cast<E>(1u ^ tw[p]);
-    E gamma = tw[p];
-    E w_hi_tail = E{1u};
-    for (uint32_t s = shortened_log_q; s < p; ++s) {
-        const E sb_sp = static_cast<E>(kLocalTower.s_basis[s][p]);
-        gamma = F::mul(gamma, static_cast<E>(1u ^ sb_sp ^ tw[s]));
-        w_hi_tail = F::mul(w_hi_tail, tw[s]);
-    }
-    const E beta_a = static_cast<E>(F::mul(alpha, w_hi_tail) ^ gamma);
-    gen.add(0u, h_grp - q_grp, d_hi_p, alpha);
-    gen.add(h_grp - q_grp, q_grp, q_hi, beta_a);
-    gen.add(2u * h_grp - q_grp, q_grp, q_hi, gamma);
-}
-
 
 constexpr KernelTable kAvx512GfniKernelTable{
     IsaLevel::Avx512Gfni,

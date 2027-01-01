@@ -822,19 +822,6 @@ SERVAL_SCALAR_NO_VEC void stream_v3_add_src_slide_scalar(uint8_t* raw_p,
     std::memcpy(raw_p, data, coded_bytes);
 }
 
-[[maybe_unused]] static inline SERVAL_SCALAR_NO_VEC void scalar_xor3_range(uint8_t* dst, const uint8_t* sa, const uint8_t* sb, size_t n) noexcept {
-    size_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
-        store_u64(dst + i, load_u64(dst + i) ^ load_u64(sa + i) ^ load_u64(sb + i));
-    }
-#if defined(__clang__)
-#pragma clang loop vectorize(disable)
-#endif
-    for (; i < n; ++i) {
-        dst[i] ^= static_cast<uint8_t>(sa[i] ^ sb[i]);
-    }
-}
-
 SERVAL_SCALAR_NO_VEC void stream_v3_patch_cache_batch_scalar(uint8_t* crt_base,
                                                              uint8_t* mom_base,
                                                              const uint8_t* const* srcs,

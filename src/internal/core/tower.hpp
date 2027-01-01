@@ -102,14 +102,6 @@ namespace serval {
     return r;
 }
 
-[[nodiscard]] constexpr uint32_t baseline_ctz_size(size_t x) noexcept {
-    if constexpr (sizeof(size_t) <= sizeof(uint32_t)) {
-        return baseline_ctz32(static_cast<uint32_t>(x));
-    } else {
-        return baseline_ctz64(static_cast<uint64_t>(x));
-    }
-}
-
 // ============================================================================
 // 1. Base Field GF(2^8) = F_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) (0x11D)
 //    Standard primitive RS polynomial (ord(0x02) = 255, Tr(0x20) = 1).
@@ -119,14 +111,6 @@ inline constexpr uint16_t kGf8Poly = 0x11Du;
 inline constexpr uint8_t kGf8Generator = 0x02u;  // Primitive element (order 255)
 inline constexpr uint32_t kMod255 = 255u;
 inline constexpr uint32_t kMod65535 = 65535u;
-
-[[nodiscard]] constexpr uint8_t gf8_add(uint8_t a, uint8_t b) noexcept {
-    return static_cast<uint8_t>(a ^ b);
-}
-
-[[nodiscard]] constexpr uint8_t gf8_sub(uint8_t a, uint8_t b) noexcept {
-    return static_cast<uint8_t>(a ^ b);
-}
 
 [[nodiscard]] constexpr uint8_t gf8_mul_slow(uint8_t a, uint8_t b) noexcept {
     uint8_t acc = 0u;
@@ -142,26 +126,6 @@ inline constexpr uint32_t kMod65535 = 65535u;
         }
     }
     return acc;
-}
-
-[[nodiscard]] constexpr uint8_t gf8_pow_slow(uint8_t base, uint32_t exp) noexcept {
-    if (exp == 0u) {
-        return 1u;
-    }
-    if (base == 0u) {
-        return 0u;
-    }
-    exp %= kMod255;
-    uint8_t result = 1u;
-    uint8_t cur = base;
-    while (exp > 0u) {
-        if ((exp & 1u) != 0u) {
-            result = gf8_mul_slow(result, cur);
-        }
-        cur = gf8_mul_slow(cur, cur);
-        exp >>= 1u;
-    }
-    return result;
 }
 
 [[nodiscard]] constexpr uint8_t gf8_trace_slow(uint8_t a) noexcept {
@@ -311,16 +275,6 @@ inline constexpr uint64_t kGf8AffineIdentity = 0x0102040810204080ull;
     return mat;
 }
 
-[[nodiscard]] constexpr std::array<uint8_t, 8> gf8_affine_mat_to_rows(uint64_t mat) noexcept {
-    std::array<uint8_t, 8> rows{};
-    for (int out_bit = 0; out_bit < 8; ++out_bit) {
-        const int byte_idx = 7 - out_bit;
-        rows[static_cast<size_t>(out_bit)] =
-            static_cast<uint8_t>((mat >> (8 * byte_idx)) & 0xFFu);
-    }
-    return rows;
-}
-
 [[nodiscard]] constexpr uint64_t gf8_cols_to_affine_mat(const std::array<uint8_t, 8>& cols) noexcept {
     std::array<uint8_t, 8> rows{};
     for (int out_bit = 0; out_bit < 8; ++out_bit) {
@@ -428,20 +382,11 @@ static_assert(gf8_trace(kTowerAlpha) == 1u);
     return static_cast<uint16_t>(a ^ b);
 }
 
-[[nodiscard]] constexpr uint16_t gf16_sub(uint16_t a, uint16_t b) noexcept {
-    return static_cast<uint16_t>(a ^ b);
-}
-
 // Frobenius endomorphism phi_8(a) = a^{2^8} = (a0 ^ a1) + a1*u (since u^{2^8} = u + 1).
 [[nodiscard]] constexpr uint16_t gf16_frobenius(uint16_t a) noexcept {
     const uint8_t a0 = gf16_lo(a);
     const uint8_t a1 = gf16_hi(a);
     return gf16_pack(static_cast<uint8_t>(a0 ^ a1), a1);
-}
-
-// Relative trace Tr_{GF(2^16)/GF(2^8)}(a) = a + phi_8(a) = a1.
-[[nodiscard]] constexpr uint8_t gf16_trace_rel(uint16_t a) noexcept {
-    return gf16_hi(a);
 }
 
 // Absolute trace Tr_{GF(2^16)/F_2}(a) = Tr_{GF(2^8)/F_2}(a1).
@@ -756,10 +701,6 @@ static_assert(gf16_trace_abs(kTower32Beta) == 1u);
 }
 
 [[nodiscard]] constexpr uint32_t gf32_add(uint32_t a, uint32_t b) noexcept {
-    return a ^ b;
-}
-
-[[nodiscard]] constexpr uint32_t gf32_sub(uint32_t a, uint32_t b) noexcept {
     return a ^ b;
 }
 

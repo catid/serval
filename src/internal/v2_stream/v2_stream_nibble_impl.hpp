@@ -304,35 +304,6 @@ static inline void vec_xor_range(uint8_t* dst, const uint8_t* src, size_t n) noe
 }
 
 template <typename Ops>
-static inline void vec_xor3_range(uint8_t* dst, const uint8_t* sa, const uint8_t* sb, size_t n) noexcept {
-    size_t off = 0u;
-    for (; off + 2u * Ops::kW <= n; off += 2u * Ops::kW) {
-        const auto v0 = Ops::vxor3(Ops::loadu(dst + off), Ops::loadu(sa + off), Ops::loadu(sb + off));
-        const auto v1 = Ops::vxor3(Ops::loadu(dst + off + Ops::kW), Ops::loadu(sa + off + Ops::kW), Ops::loadu(sb + off + Ops::kW));
-        Ops::storeu(dst + off, v0);
-        Ops::storeu(dst + off + Ops::kW, v1);
-    }
-    for (; off + Ops::kW <= n; off += Ops::kW) {
-        Ops::storeu(dst + off, Ops::vxor3(Ops::loadu(dst + off), Ops::loadu(sa + off), Ops::loadu(sb + off)));
-    }
-    if constexpr (Ops::kHasMaskedTail) {
-        if (off < n) {
-            const auto m = Ops::tail_mask(n - off);
-            Ops::mask_storeu(dst + off, m, Ops::vxor3(Ops::maskz_loadu(m, dst + off), Ops::maskz_loadu(m, sa + off), Ops::maskz_loadu(m, sb + off)));
-        }
-    } else {
-#if defined(SERVAL_AVX128_NOVEC_LOOP)
-        SERVAL_AVX128_NOVEC_LOOP
-#elif defined(__clang__)
-        _Pragma("clang loop vectorize(disable)")
-#elif defined(__GNUC__) && (__GNUC__ >= 14)
-        _Pragma("GCC novector")
-#endif
-        for (; off < n; ++off) dst[off] ^= static_cast<uint8_t>(sa[off] ^ sb[off]);
-    }
-}
-
-template <typename Ops>
 static SERVAL_NOINLINE void vec_mul_gf8_tail_noinline(uint8_t* dst, const uint8_t* src,
                                                       uint8_t c, size_t rem,
                                                       bool accumulate) noexcept {

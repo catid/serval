@@ -61,10 +61,8 @@ struct CausalWireBudget {
     uint64_t overhead_den = 1000u;
     uint64_t released_media_bytes = 0u;
     uint64_t spent_wire_bytes = 0u;
-    uint64_t extra_spent_bytes = 0u;
     bool has_last_event_ = false;
     double last_event_t_ms_ = -1e18;
-    uint8_t last_event_is_extra_ = 0u;
     uint64_t backdated_events = 0u;
     std::vector<LedgerEvent> events_;
 
@@ -73,10 +71,8 @@ struct CausalWireBudget {
         overhead_den = 1000u;
         released_media_bytes = 0u;
         spent_wire_bytes = 0u;
-        extra_spent_bytes = 0u;
         has_last_event_ = false;
         last_event_t_ms_ = -1e18;
-        last_event_is_extra_ = 0u;
         backdated_events = 0u;
         events_.clear();
         events_.reserve(2048u);
@@ -138,14 +134,9 @@ struct CausalWireBudget {
         }
         has_last_event_ = true;
         last_event_t_ms_ = t_ms;
-        last_event_is_extra_ = 0u;
         released_media_bytes += media_bytes;
         spent_wire_bytes += src_wire_bytes;
         insert_event(t_ms, 0u, media_bytes, src_wire_bytes);
-    }
-
-    uint64_t max_allowed_wire() const noexcept {
-        return (released_media_bytes * overhead_num) / overhead_den;
     }
 
     uint64_t available_extra_at(double t_ms) const noexcept {
@@ -162,11 +153,6 @@ struct CausalWireBudget {
             if (av_j < min_avail) min_avail = av_j;
         }
         return min_avail;
-    }
-
-    uint64_t available_extra() const noexcept {
-        const uint64_t lim = max_allowed_wire();
-        return (lim > spent_wire_bytes) ? (lim - spent_wire_bytes) : 0u;
     }
 
     bool can_spend_extra_at(double t_ms, uint64_t extra_bytes, uint64_t reserve_bytes = 0u) const noexcept {
@@ -202,9 +188,7 @@ struct CausalWireBudget {
         }
         has_last_event_ = true;
         last_event_t_ms_ = t_ms;
-        last_event_is_extra_ = 1u;
         spent_wire_bytes += extra_bytes;
-        extra_spent_bytes += extra_bytes;
         insert_event(t_ms, 1u, 0u, extra_bytes);
         return true;
     }
