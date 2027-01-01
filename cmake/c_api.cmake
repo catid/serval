@@ -46,6 +46,7 @@ if(SERVAL_BUILD_TESTS AND BUILD_TESTING)
         test_adversarial_api
         test_stream
         test_frozen_window
+        test_cyclic_burst
         test_algebraic_theorems
         test_fuzz_differential
     )
